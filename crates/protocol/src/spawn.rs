@@ -1,10 +1,13 @@
 //! Starting a new agent from the phone: `GET /v1/projects` (what may be
-//! started) and `POST /v1/agents` (start one).
+//! started), `POST /v1/agents` (start one) and `POST /v1/projects` (make
+//! a new, empty project to start in, when the bridge allows it).
 //!
 //! The phone never names a path, a command or a flag. It picks a project
 //! by [`ProjectName`] from the bridge's allowlist (`[spawn] projects` in the
-//! bridge config) and a [`SpawnKind`]; the bridge maps both to fixed herdr
-//! arguments from its config. Wire shape of the request (inbound, strict):
+//! bridge config, plus every git repository directly under
+//! `[spawn] projects_root`) and a [`SpawnKind`]; the bridge maps both to
+//! fixed herdr arguments from its config. Wire shape of the request
+//! (inbound, strict):
 //!
 //! ```json
 //! {
@@ -127,19 +130,27 @@ pub struct SpawnRequest {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", from = "SpawnOptionsWire")]
 pub struct SpawnOptions {
-    /// The allowlisted projects, in config order. Empty when the bridge has
-    /// no `[spawn]` table: starting agents is off.
+    /// The allowlisted projects: the configured ones in config order, then
+    /// the repositories found under the projects root, by name. Empty when
+    /// the bridge has no `[spawn]` table: starting agents is off.
     pub projects: Vec<ProjectName>,
     /// The kinds the bridge allows, in display order.
     pub kinds: Vec<SpawnKind>,
+    /// Whether this device may make a new project (`POST /v1/projects`).
+    /// False from a bridge that predates it.
+    #[serde(default)]
+    pub can_create: bool,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SpawnOptionsWire {
     #[serde(default)]
     projects: Vec<String>,
     #[serde(default)]
     kinds: Vec<String>,
+    #[serde(default)]
+    can_create: bool,
 }
 
 impl From<SpawnOptionsWire> for SpawnOptions {
@@ -155,8 +166,62 @@ impl From<SpawnOptionsWire> for SpawnOptions {
                 .iter()
                 .filter_map(|kind| SpawnKind::ALL.into_iter().find(|k| k.as_str() == kind))
                 .collect(),
+            can_create: wire.can_create,
         }
     }
+}
+
+/// The body of `POST /v1/projects`: make a new, empty project (a folder
+/// under the bridge's projects root, with `git init` run in it) that
+/// agents may then start in. Inbound: strict. Only the name crosses the
+/// wire; the bridge picks the folder.
+///
+/// ```json
+/// { "name": "garden-planner" }
+/// ```
+///
+/// Not idempotent by key: a retry after a lost answer is refused as
+/// [`SpawnRefusal::ProjectExists`], and the project is listed by then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateProjectRequest {
+    /// The new project's name, which is also its folder's.
+    pub name: ProjectName,
+}
+
+/// What happened to a [`CreateProjectRequest`], tagged by `"status"`.
+/// Outbound: tolerant, like [`SpawnResult`] (and parsed through the same
+/// flat struct, for the WASM size budget).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "status",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    from = "SpawnResultWire"
+)]
+pub enum CreateProjectResult {
+    /// The project exists now, empty, and agents may start in it.
+    Created {
+        /// Its name, as [`SpawnOptions::projects`] will list it.
+        project: ProjectName,
+    },
+    /// The bridge refused. Nothing was made.
+    Refused {
+        /// Machine-readable reason.
+        reason: SpawnRefusal,
+        /// Human-readable text. Empty if a bridge omits it.
+        #[serde(default)]
+        message: String,
+    },
+    /// Making the folder or the repository failed.
+    Failed {
+        /// Human-readable error. Empty if a bridge omits it.
+        #[serde(default)]
+        message: String,
+    },
+    /// A status this app predates; treat as failed.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What happened to a [`SpawnRequest`], tagged by `"status"`. Outbound:
@@ -207,12 +272,15 @@ pub enum SpawnResult {
     Unknown,
 }
 
+/// The flat wire shape of [`SpawnResult`] and [`CreateProjectResult`].
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SpawnResultWire {
     status: String,
     #[serde(default)]
     agent_id: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
     #[serde(default)]
     replayed: bool,
     #[serde(default)]
@@ -248,11 +316,34 @@ impl From<SpawnResultWire> for SpawnResult {
     }
 }
 
-/// Why a spawn was [`SpawnResult::Refused`].
+impl From<SpawnResultWire> for CreateProjectResult {
+    fn from(wire: SpawnResultWire) -> Self {
+        let message = wire.message.unwrap_or_default();
+        match wire.status.as_str() {
+            "created" => match wire.project.and_then(|name| ProjectName::new(name).ok()) {
+                Some(project) => Self::Created { project },
+                None => Self::Unknown,
+            },
+            "refused" => Self::Refused {
+                reason: wire
+                    .reason
+                    .as_deref()
+                    .map_or(SpawnRefusal::Other, SpawnRefusal::from_wire),
+                message,
+            },
+            "failed" => Self::Failed { message },
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Why a spawn was [`SpawnResult::Refused`], or a new project
+/// [`CreateProjectResult::Refused`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpawnRefusal {
-    /// The bridge has no `[spawn]` projects: starting agents is off.
+    /// The bridge has no `[spawn]` table (starting agents is off), or, for
+    /// a new project, does not allow making them.
     Disabled,
     /// The project is not in the allowlist. Permanent.
     UnknownProject,
@@ -267,6 +358,9 @@ pub enum SpawnRefusal {
     IdempotencyConflict,
     /// The body failed validation. Permanent.
     InvalidRequest,
+    /// A new project's name is taken: a project or folder by that name
+    /// exists already. Permanent.
+    ProjectExists,
     /// A reason this app predates. Treated as permanent.
     #[serde(other)]
     Other,
@@ -274,7 +368,7 @@ pub enum SpawnRefusal {
 
 impl SpawnRefusal {
     /// Every known reason.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Disabled,
         Self::UnknownProject,
         Self::UnknownKind,
@@ -282,6 +376,7 @@ impl SpawnRefusal {
         Self::RateLimited,
         Self::IdempotencyConflict,
         Self::InvalidRequest,
+        Self::ProjectExists,
     ];
 
     /// The reason's wire name, as serde writes it.
@@ -295,6 +390,7 @@ impl SpawnRefusal {
             Self::RateLimited => "rate_limited",
             Self::IdempotencyConflict => "idempotency_conflict",
             Self::InvalidRequest => "invalid_request",
+            Self::ProjectExists => "project_exists",
             Self::Other => "other",
         }
     }
@@ -379,6 +475,15 @@ mod tests {
                 .unwrap();
         assert_eq!(options.projects, [ProjectName::new("web").unwrap()]);
         assert_eq!(options.kinds, [SpawnKind::Codex]);
+        assert!(!options.can_create, "off unless the bridge says so");
+        let creating: SpawnOptions =
+            serde_json::from_str(r#"{"projects":[],"kinds":["claude"],"canCreate":true}"#).unwrap();
+        assert!(creating.can_create);
+        assert_eq!(
+            serde_json::to_value(&creating).unwrap()["canCreate"],
+            true,
+            "the bridge writes what the app reads"
+        );
         assert_eq!(
             serde_json::from_str::<SpawnOptions>("{}").unwrap(),
             SpawnOptions::default()
@@ -428,6 +533,58 @@ mod tests {
     }
 
     #[test]
+    fn create_requests_are_strict() {
+        let parsed: CreateProjectRequest =
+            serde_json::from_str(r#"{"name":"garden-planner"}"#).unwrap();
+        assert_eq!(parsed.name.as_str(), "garden-planner");
+        for bad in [
+            r#"{"name":"../etc"}"#,
+            r#"{"name":"/home/me"}"#,
+            r#"{"name":"Garden"}"#,
+            r#"{"name":"a","path":"/tmp"}"#,
+            "{}",
+        ] {
+            assert!(
+                serde_json::from_str::<CreateProjectRequest>(bad).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_results_are_tolerant_and_round_trip() {
+        let created = CreateProjectResult::Created {
+            project: ProjectName::new("web").unwrap(),
+        };
+        let wire = serde_json::to_string(&created).unwrap();
+        assert_eq!(wire, r#"{"status":"created","project":"web"}"#);
+        assert_eq!(
+            serde_json::from_str::<CreateProjectResult>(&wire).unwrap(),
+            created
+        );
+        let refused = CreateProjectResult::Refused {
+            reason: SpawnRefusal::ProjectExists,
+            message: "taken".into(),
+        };
+        let wire = serde_json::to_string(&refused).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CreateProjectResult>(&wire).unwrap(),
+            refused
+        );
+        for unknown in [
+            r#"{"status":"queued"}"#,
+            r#"{"status":"created","project":"Bad Name"}"#,
+            r#"{"status":"created"}"#,
+        ] {
+            assert_eq!(
+                serde_json::from_str::<CreateProjectResult>(unknown).unwrap(),
+                CreateProjectResult::Unknown,
+                "{unknown}"
+            );
+        }
+    }
+
+    #[test]
     fn wire_names_match_serde() {
         for reason in SpawnRefusal::ALL.into_iter().chain([SpawnRefusal::Other]) {
             let serde = serde_json::to_value(reason).unwrap();
@@ -447,6 +604,7 @@ mod tests {
             SpawnRefusal::UnknownKind,
             SpawnRefusal::IdempotencyConflict,
             SpawnRefusal::InvalidRequest,
+            SpawnRefusal::ProjectExists,
             SpawnRefusal::Other,
         ] {
             assert!(!permanent.is_transient(), "{permanent:?}");

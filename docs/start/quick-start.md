@@ -114,7 +114,7 @@ whisper and push show `off` until you set them up. See
 | --- | --- | --- |
 | Notifications | `passporter-bridge push-keygen` and a `[push]` table | [Push](../operations/push.md) |
 | Dictation | Build `whisper-server` with `deploy/whisper/build.sh` (CUDA or CPU) | [Speech-to-text](../operations/whisper.md) |
-| New agents from the phone | A `[spawn]` table listing allowed project folders | [New agents](../app/new-agents.md) |
+| New agents from the phone | A `[spawn]` table: allowed project folders, or a folder of git repos (`projects_root`) | [New agents](../app/new-agents.md) |
 | Runbooks | `[[runbooks]]` tables naming fixed commands | [Runbooks](../app/runbooks.md) |
 | Summaries | The `claude` CLI, logged in, on the same machine | [TL;DR and summaries](../app/summaries.md) |
 | Fuller dialog text | Install the Claude Code hook | [Claude Code hooks](../hooks.md) |

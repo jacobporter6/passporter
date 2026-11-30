@@ -1,10 +1,11 @@
-//! The audit lines of a spawn, in the action audit log (design §8): an
+//! The audit lines of a spawn (and of a new project, [`ProjectEntry`]),
+//! in the action audit log (design §8): an
 //! `execute` line written and synced **before** herdr is asked for
 //! anything, and a `result` line once the request is decided. The first
 //! prompt is truncated like an action's; project paths and herdr arguments
 //! come from the config and are not repeated.
 
-use protocol::{SpawnRequest, SpawnResult, Timestamp};
+use protocol::{CreateProjectResult, ProjectName, SpawnRequest, SpawnResult, Timestamp};
 use serde::Serialize;
 
 use crate::actions::audit::{Phase, excerpt};
@@ -56,6 +57,51 @@ impl<'a> SpawnEntry<'a> {
                 _ => None,
             },
             outcome: result.map(outcome),
+        }
+    }
+}
+
+/// One audit line for a new project (`POST /v1/projects`): an `execute`
+/// line before the folder is made, and a `result` line once it is (or is
+/// not). The folder is the projects root plus the name, so the line names
+/// only the project.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectEntry<'a> {
+    at: Timestamp,
+    phase: Phase,
+    device: &'a str,
+    /// Always `"project_create"`: tells these lines from spawns'.
+    kind: &'static str,
+    project: &'a str,
+    /// The result's status (and refusal reason), for `result` lines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outcome: Option<String>,
+}
+
+impl<'a> ProjectEntry<'a> {
+    /// A line for making `project` from `device`; `result` only for
+    /// [`Phase::Result`].
+    pub(crate) fn new(
+        phase: Phase,
+        device: &'a str,
+        project: &'a ProjectName,
+        result: Option<&CreateProjectResult>,
+    ) -> Self {
+        Self {
+            at: crate::registry::now(),
+            phase,
+            device,
+            kind: "project_create",
+            project: project.as_str(),
+            outcome: result.map(|result| match result {
+                CreateProjectResult::Created { .. } => "created".to_owned(),
+                CreateProjectResult::Refused { reason, .. } => {
+                    format!("refused: {}", reason.as_str())
+                }
+                CreateProjectResult::Failed { .. } => "failed".to_owned(),
+                CreateProjectResult::Unknown => "unknown".to_owned(),
+            }),
         }
     }
 }
@@ -135,5 +181,40 @@ mod tests {
         ))
         .expect("json");
         assert_eq!(line["outcome"], "refused: unknown_project");
+    }
+
+    #[test]
+    fn project_lines_name_the_project_and_never_a_path() {
+        let name = ProjectName::new("garden").expect("name");
+        let line = serde_json::to_value(ProjectEntry::new(Phase::Execute, "dev", &name, None))
+            .expect("json");
+        assert_eq!(line["phase"], "execute");
+        assert_eq!(line["kind"], "project_create");
+        assert_eq!(line["project"], "garden");
+        assert_eq!(line["device"], "dev");
+        assert!(line.get("outcome").is_none());
+        let created = CreateProjectResult::Created {
+            project: name.clone(),
+        };
+        let line = serde_json::to_value(ProjectEntry::new(
+            Phase::Result,
+            "dev",
+            &name,
+            Some(&created),
+        ))
+        .expect("json");
+        assert_eq!(line["outcome"], "created");
+        let exists = CreateProjectResult::Refused {
+            reason: SpawnRefusal::ProjectExists,
+            message: String::new(),
+        };
+        let line = serde_json::to_value(ProjectEntry::new(
+            Phase::Result,
+            "dev",
+            &name,
+            Some(&exists),
+        ))
+        .expect("json");
+        assert_eq!(line["outcome"], "refused: project_exists");
     }
 }

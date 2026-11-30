@@ -16,12 +16,12 @@ use protocol::keys::Digit;
 use protocol::{
     Action, ActionKind, ActionResult, Agent, AgentEvent, AgentId, AgentKind, AgentStatus,
     AllowedKey, AttachmentId, Attachments, AudioId, CarRefusal, ChoosePayload, Confidence,
-    FeedbackText, IdempotencyKey, InterruptPayload, KeySequence, KeysPayload, OptionId, Origin,
-    PendingId, PendingInput, PendingKind, PendingOption, PendingOptions, PendingSource,
-    ProjectName, PromptPayload, PromptText, RefusalReason, Risk, ScreenTail, Seq, SpawnKind,
-    SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult, StatusLine, StepUpReason, ThreadContent,
-    ThreadCursor, ThreadEpoch, ThreadItem, ThreadPage, Timestamp, Tldr, ToolStatus, Transcript,
-    TurnHeadline, TurnIndex,
+    CreateProjectRequest, CreateProjectResult, FeedbackText, IdempotencyKey, InterruptPayload,
+    KeySequence, KeysPayload, OptionId, Origin, PendingId, PendingInput, PendingKind,
+    PendingOption, PendingOptions, PendingSource, ProjectName, PromptPayload, PromptText,
+    RefusalReason, Risk, ScreenTail, Seq, SpawnKind, SpawnOptions, SpawnRefusal, SpawnRequest,
+    SpawnResult, StatusLine, StepUpReason, ThreadContent, ThreadCursor, ThreadEpoch, ThreadItem,
+    ThreadPage, Timestamp, Tldr, ToolStatus, Transcript, TurnHeadline, TurnIndex,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -491,10 +491,18 @@ fn golden_spawn() {
         include_str!("golden/spawn_request.json"),
         &requests,
     );
-    let options = vec![SpawnOptions {
-        projects: vec![ProjectName::new("passporter").unwrap()],
-        kinds: SpawnKind::ALL.to_vec(),
-    }];
+    let options = vec![
+        SpawnOptions {
+            projects: vec![ProjectName::new("passporter").unwrap()],
+            kinds: SpawnKind::ALL.to_vec(),
+            can_create: false,
+        },
+        SpawnOptions {
+            projects: Vec::new(),
+            kinds: vec![SpawnKind::Claude],
+            can_create: true,
+        },
+    ];
     check(
         "spawn_options.json",
         include_str!("golden/spawn_options.json"),
@@ -523,6 +531,31 @@ fn golden_spawn() {
         "spawn_result.json",
         include_str!("golden/spawn_result.json"),
         &results,
+    );
+    let create_requests = vec![CreateProjectRequest {
+        name: ProjectName::new("garden-planner").unwrap(),
+    }];
+    check(
+        "project_create_request.json",
+        include_str!("golden/project_create_request.json"),
+        &create_requests,
+    );
+    let create_results = vec![
+        CreateProjectResult::Created {
+            project: ProjectName::new("garden-planner").unwrap(),
+        },
+        CreateProjectResult::Refused {
+            reason: SpawnRefusal::ProjectExists,
+            message: "There is already a project or folder called garden-planner.".into(),
+        },
+        CreateProjectResult::Failed {
+            message: "git init failed.".into(),
+        },
+    ];
+    check(
+        "project_create_result.json",
+        include_str!("golden/project_create_result.json"),
+        &create_results,
     );
 }
 

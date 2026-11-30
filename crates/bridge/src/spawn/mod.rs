@@ -1,8 +1,11 @@
 //! Starting a new agent from the phone: `GET /v1/projects` and
 //! `POST /v1/agents` (protocol `spawn`).
 //!
-//! The phone names a project from the `[spawn]` allowlist and an agent
-//! kind; everything herdr is asked to do comes from the config. Order:
+//! The phone names a project from the `[spawn]` allowlist (the configured
+//! projects and the repositories under the projects root, see
+//! [`projects`]) and an agent kind; everything herdr is asked to do comes
+//! from the config. `POST /v1/projects` makes a new project there, when
+//! the config allows it. Order:
 //! parse (400 `invalid_request`) → off without `[spawn]` (404 `disabled`)
 //! → idempotency ledger (replay, in flight or `idempotency_conflict`) →
 //! per-device rate limit for a fresh key (429 `rate_limited`, key
@@ -35,6 +38,7 @@
 
 mod audit;
 pub mod control;
+pub(crate) mod projects;
 pub(crate) mod tabs;
 
 use std::sync::Arc;
@@ -50,6 +54,7 @@ use protocol::{AgentId, SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult};
 
 use self::audit::SpawnEntry;
 pub use self::control::SpawnControl;
+pub use self::projects::Init;
 use self::tabs::Tabs;
 use crate::actions::Budget;
 use crate::actions::audit::{AuditLog, Phase};
@@ -79,6 +84,10 @@ pub struct SpawnSettings {
     pub idempotency_capacity: usize,
     /// Spawns each device may ask for (design §8: per-device rate limits).
     pub rate: RateLimit,
+    /// New projects each device may make.
+    pub create_rate: RateLimit,
+    /// How a new project's repository is made.
+    pub init: Init,
     /// How long a new tab's shell may take to reach its prompt.
     pub shell: ShellWait,
     /// herdr's startup timeout for the agent (`agent.start`).
@@ -99,8 +108,9 @@ pub struct SpawnSettings {
 }
 
 impl SpawnSettings {
-    /// Defaults: remember 256 results; 6 spawns per 10 minutes per device
-    /// (far above what a person starts, far below a runaway client); a
+    /// Defaults: remember 256 results; 6 spawns per 10 minutes and 10 new
+    /// projects per hour per device (far above what a person starts, far
+    /// below a runaway client); a
     /// 30 s shell wait, herdr's 30 s startup timeout, 60 s for the agent to
     /// settle and 5 s for the registry.
     #[must_use]
@@ -116,6 +126,11 @@ impl SpawnSettings {
                 requests: 6,
                 window: Duration::from_secs(600),
             },
+            create_rate: RateLimit {
+                requests: 10,
+                window: Duration::from_secs(3600),
+            },
+            init: Init::default(),
             shell,
             start_timeout,
             ready_wait,
@@ -171,6 +186,8 @@ pub struct Spawner {
     control: Arc<dyn SpawnControl>,
     ledger: Arc<Ledger<SpawnRequest>>,
     limit: RateLimiter<Budget>,
+    /// Per-device budget for new projects.
+    create_limit: RateLimiter<Budget>,
     audit: Arc<AuditLog>,
     /// Tabs in the spawn workspace, shared with runbook runs.
     tabs: Arc<Tabs>,
@@ -197,6 +214,7 @@ impl Spawner {
         Self {
             ledger: Ledger::new(settings.idempotency_capacity),
             limit: RateLimiter::new(settings.rate),
+            create_limit: RateLimiter::new(settings.create_rate),
             settings,
             control,
             audit,
@@ -210,21 +228,41 @@ impl Spawner {
         &self.settings
     }
 
+    /// What the phone may start, looking in the projects root now.
+    /// Blocking.
     fn options(&self) -> SpawnOptions {
         self.settings
             .config
             .as_ref()
             .map_or_else(SpawnOptions::default, |config| SpawnOptions {
-                projects: config.projects.iter().map(|p| p.name.clone()).collect(),
+                projects: projects::names(config),
                 kinds: config.kinds.clone(),
+                can_create: config.create_projects,
             })
     }
 }
 
-/// `GET /v1/projects`: the projects and kinds this device may start; both
-/// empty when spawning is off.
-pub(crate) async fn options(State(state): State<AppState>) -> Json<SpawnOptions> {
-    Json(state.spawner.options())
+/// `GET /v1/projects`: the projects and kinds this device may start, and
+/// whether it may make a project; all empty when spawning is off.
+pub(crate) async fn options(State(state): State<AppState>) -> Response {
+    let spawner = Arc::clone(&state.spawner);
+    match tokio::task::spawn_blocking(move || spawner.options()).await {
+        Ok(options) => Json(options).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "listing spawn projects failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// The project `name` names now ([`projects::resolve`], off the runtime).
+async fn resolve(config: &SpawnConfig, name: &protocol::ProjectName) -> Option<SpawnProject> {
+    let config = config.clone();
+    let name = name.clone();
+    tokio::task::spawn_blocking(move || projects::resolve(&config, &name))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// An outcome plus whether it is final for the key.
@@ -358,7 +396,7 @@ async fn decide_and_spawn(
     request: &SpawnRequest,
 ) -> Outcome {
     let spawner = &state.spawner;
-    let Some(project) = config.projects.iter().find(|p| p.name == request.project) else {
+    let Some(project) = resolve(config, &request.project).await else {
         return Outcome::decided(refused(
             SpawnRefusal::UnknownProject,
             "The bridge has no project by that name.",
@@ -401,7 +439,7 @@ async fn decide_and_spawn(
         tracing::error!(%error, "cannot write the audit log; refusing to spawn");
         return Outcome::undecided("The audit log is unavailable; nothing was started.");
     }
-    spawn_agent(state, project, request).await
+    spawn_agent(state, &project, request).await
 }
 
 /// herdr's part: tab, agent, first prompt, listing.
