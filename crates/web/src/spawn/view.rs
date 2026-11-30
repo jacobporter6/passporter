@@ -8,11 +8,11 @@ use core::cell::RefCell;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use protocol::{ProjectName, SpawnKind, SpawnOptions};
+use protocol::{CreateProjectRequest, ProjectName, SpawnKind, SpawnOptions};
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::HtmlElement;
 
-use super::sheet::{self, Attempt, Form, Next};
+use super::sheet::{self, Attempt, Form, Made, Next};
 use crate::extras::mount::{self, Mounted};
 use crate::extras::{Ask, Surface};
 use crate::idgen::random_key;
@@ -69,7 +69,10 @@ fn Sheet(form: RwSignal<Form>) -> impl IntoView {
         // start in it.
         focus_by_id("new-agent-sheet");
         match mount::api().spawn_options().await {
-            Ok(loaded) if loaded.projects.is_empty() || loaded.kinds.is_empty() => {
+            Ok(loaded)
+                if (loaded.projects.is_empty() && !loaded.can_create)
+                    || loaded.kinds.is_empty() =>
+            {
                 let _ = notice.try_set(Some(
                     "Starting agents is off: the bridge config has no [spawn] projects.".to_owned(),
                 ));
@@ -194,7 +197,12 @@ fn SpawnForm(options: SpawnOptions, form: RwSignal<Form>, phase: RwSignal<Phase>
             mount::ask(Ask::MountDictation, &strip, &mic);
         }
     });
-    let projects = options.projects.into_iter().map(Choice::Project).collect();
+    // A project made here joins the list without redrawing the rest (the
+    // prompt's dictation keeps going).
+    let projects = RwSignal::new(options.projects);
+    let new_project = options
+        .can_create
+        .then(|| view! { <NewProject projects=projects form=form phase=phase /> });
     // One kind needs no picker: it is picked already.
     let kinds = (options.kinds.len() > 1).then(|| {
         choices(
@@ -205,7 +213,11 @@ fn SpawnForm(options: SpawnOptions, form: RwSignal<Form>, phase: RwSignal<Phase>
         )
     });
     view! {
-        {choices("Project", projects, form, phase)}
+        {move || {
+            let listed = projects.get().into_iter().map(Choice::Project).collect();
+            choices("Project", listed, form, phase)
+        }}
+        {new_project}
         {kinds}
         <div class="sheet-group">
             <label class="field-label" for="new-agent-prompt">"First prompt (optional)"</label>
@@ -222,6 +234,127 @@ fn SpawnForm(options: SpawnOptions, form: RwSignal<Form>, phase: RwSignal<Phase>
                 ></textarea>
                 <div class="slot" node_ref=mic></div>
             </div>
+        </div>
+    }
+}
+
+/// "New project…": a name, then Create, which makes an empty repository
+/// on the bridge (`POST /v1/projects`), lists it and picks it. Only the
+/// name is sent; the bridge decides where it goes.
+#[component]
+fn NewProject(
+    projects: RwSignal<Vec<ProjectName>>,
+    form: RwSignal<Form>,
+    phase: RwSignal<Phase>,
+) -> impl IntoView {
+    let open = RwSignal::new(false);
+    let typed = RwSignal::new(String::new());
+    let creating = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let pick = move |project: ProjectName| {
+        let _ = projects.try_update(|all| {
+            if !all.contains(&project) {
+                all.push(project.clone());
+            }
+        });
+        let _ = form.try_update(|f| f.project = Some(project));
+        let _ = typed.try_set(String::new());
+        let _ = open.try_set(false);
+    };
+    let create = move || {
+        if creating.get_untracked() {
+            return;
+        }
+        let name = match sheet::project_name(&typed.get_untracked()) {
+            Ok(name) => name,
+            Err(why) => {
+                error.set(Some(why.to_owned()));
+                return;
+            }
+        };
+        creating.set(true);
+        error.set(None);
+        spawn_local(async move {
+            let request = CreateProjectRequest { name: name.clone() };
+            match sheet::made(mount::api().create_project(&request).await) {
+                Made::Created(project) => pick(project),
+                Made::Exists(message) => {
+                    // Listed now (an earlier try made it, or it was there
+                    // all along): pick it; else say why not.
+                    match mount::api().spawn_options().await {
+                        Ok(loaded) if loaded.projects.contains(&name) => {
+                            let _ = projects.try_set(loaded.projects);
+                            pick(name);
+                        }
+                        _ => {
+                            let _ = error.try_set(Some(message));
+                        }
+                    }
+                }
+                Made::Show(message) => {
+                    let _ = error.try_set(Some(message));
+                }
+            }
+            let _ = creating.try_set(false);
+        });
+    };
+    let toggle = move |_| {
+        open.update(|o| *o = !*o);
+        error.set(None);
+    };
+    view! {
+        <div class="sheet-group">
+            <button
+                type="button"
+                class="option-chip new-project-toggle"
+                aria-expanded=move || open.get().to_string()
+                aria-controls="new-project-form"
+                disabled=move || phase.get() != Phase::Idle
+                on:click=toggle
+            >
+                "New project…"
+            </button>
+            <form
+                id="new-project-form"
+                class="sheet-group new-project-form"
+                hidden=move || !open.get()
+                novalidate=true
+                on:submit=move |ev| {
+                    ev.prevent_default();
+                    create();
+                }
+            >
+                <label class="field-label" for="new-project-name">
+                    "New project (an empty git repository on the bridge)"
+                </label>
+                <div class="code-row">
+                    <input
+                        id="new-project-name"
+                        class="field"
+                        type="text"
+                        autocomplete="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                        maxlength=protocol::MAX_PROJECT_NAME_LEN.to_string()
+                        placeholder="garden-planner"
+                        aria-invalid=move || error.with(Option::is_some).to_string()
+                        aria-describedby="new-project-error"
+                        disabled=move || creating.get() || phase.get() != Phase::Idle
+                        prop:value=move || typed.get()
+                        on:input=move |ev| typed.set(event_target_value(&ev))
+                    />
+                    <button
+                        type="submit"
+                        class="button button-secondary"
+                        disabled=move || creating.get() || phase.get() != Phase::Idle
+                    >
+                        {move || if creating.get() { "Creating…" } else { "Create" }}
+                    </button>
+                </div>
+                <p id="new-project-error" class="field-error" role="alert">
+                    {move || error.get()}
+                </p>
+            </form>
         </div>
     }
 }

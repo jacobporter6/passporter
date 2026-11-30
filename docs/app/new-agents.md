@@ -5,19 +5,24 @@ sidebar:
 sources:
   - crates/web/src/spawn/mod.rs
   - crates/bridge/src/spawn/mod.rs
+  - crates/bridge/src/spawn/projects.rs
   - crates/bridge/src/config.rs
 ---
 
 # New agents
 
 The `+` beside the triage segments starts a new agent, but only in project
-folders the bridge lists. It is off until the bridge config has a `[spawn]`
-table.
+folders the bridge lists: ones named in its config, and the git
+repositories in its projects folder (say, `~/git`). It is off until the
+bridge config has a `[spawn]` table.
 
 ## Using it
 
 1. Tap `+`. A sheet lists the projects the bridge offers, by name.
-2. Pick a project and the agent kind (Claude or Codex).
+2. Pick a project and the agent kind (Claude or Codex). If the bridge
+   allows it, **New project…** takes a name (lowercase letters, digits and
+   `-`) and makes an empty git repository by that name in the projects
+   folder, then picks it.
 3. Optionally type or dictate a first prompt.
 4. **Start.** Once the agent appears in the live list, the app opens it.
 
@@ -48,7 +53,8 @@ sequenceDiagram
 ```
 
 - The phone sends only a project **name** and a kind the bridge offered;
-  never a path or a flag. Nothing it sends reaches a command line.
+  never a path or a flag. Nothing it sends reaches a command line. A new
+  project, likewise, is only a name: the bridge picks the folder.
 - Claude starts in its normal permission mode, never with permission
   checks bypassed.
 - Each device may start 6 agents per 10 minutes. Every spawn is in the audit
@@ -59,13 +65,16 @@ sequenceDiagram
 
 ```toml
 [spawn]
-projects = [                         # the only folders an agent may start in
-  { name = "passporter", path = "/home/you/git/passporter" },
-]
+projects_root = "/home/you/git"      # every git repo directly in here
+# projects = [                       # and folders elsewhere, by name
+#   { name = "web", path = "/srv/web" },
+# ]
+# create_projects = true             # offer "New project…" (git init in projects_root)
 # workspace = "passporter"           # default; the herdr workspace (by label)
 # kinds = ["claude", "codex"]        # default
 ```
 
 Then `systemctl --user restart passporter-bridge`. Names are short lowercase
-slugs, unique; paths must be absolute. Full rules:
+slugs, unique; paths must be absolute. A repository whose folder name is not
+such a slug is not offered. Full rules:
 [Deploy › New agents from the phone](../deploy.md#new-agents-from-the-phone-spawn).

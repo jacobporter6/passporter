@@ -435,15 +435,16 @@ actions; everything else answers 403.
 ### New agents from the phone (`[spawn]`)
 
 The phone can start a new Claude or Codex agent (the `+` beside the triage
-segments), but only in folders you list. It is off until the config has a
-`[spawn]` table with at least one project:
+segments), but only in folders you list, or in the git repositories of one
+folder you name. It is off until the config has a `[spawn]` table:
 
 ```toml
 [spawn]
-projects = [                         # the only folders an agent may start in
-  { name = "passporter", path = "/home/you/git/passporter" },
-  { name = "web", path = "/home/you/git/web" },
+projects_root = "/home/you/git"      # every git repo directly in here is a project
+projects = [                         # and these folders, by name
+  { name = "web", path = "/srv/web" },
 ]
+# create_projects = false            # default; true lets the phone make a new repo in projects_root
 # workspace = "passporter"           # default; the herdr workspace (by label) they start in
 # kinds = ["claude", "codex"]        # default; the agent kinds the phone may pick
 ```
@@ -452,6 +453,24 @@ Then `systemctl --user restart passporter-bridge`. Project names are short
 lowercase slugs (`a-z`, `0-9`, `-`, at most 20 characters, starting with a
 letter) and must be unique; paths must be absolute. The phone sees only the
 names, never the paths.
+
+With `projects_root`, the bridge looks in that folder each time the phone
+opens the sheet, so a repository you clone there shows up without a
+restart. A subfolder counts if it holds a `.git` (a directory, or a
+worktree's file), is a real folder rather than a symlink, and its name is a
+valid project name: `My_Repo` or a name over 20 characters is skipped, not
+renamed (list it under `projects` with a name of your choosing instead). A
+listed project of the same name wins, and at most 200 repositories are
+offered. Everything in the root becomes somewhere an agent may start, so
+keep only repositories you trust there.
+
+`create_projects = true` (it needs `projects_root`) adds **New project…** to
+the sheet: the phone sends a name, and the bridge makes
+`<projects_root>/<name>` and runs `git init` in it. It refuses a name that
+anything in the root already has, never follows or replaces what is there,
+allows 10 new projects per hour per device, and writes each to the audit
+log (`"kind": "project_create"`) before making the folder. A failed
+`git init` removes the folder again.
 
 Each new agent gets its own unfocused tab in the `workspace` (created on
 first use), with its shell in the project folder. Once that shell is at its

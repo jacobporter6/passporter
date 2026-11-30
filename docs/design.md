@@ -148,6 +148,9 @@ POST /v1/agents/:id/car-reply         → CarReply           (Android Auto's utt
 POST /v1/audio                        → { audioId }        (chunked/resumable upload)
 GET  /v1/audio/:id/transcript         → Transcript
 POST /v1/attachments                  → AttachmentReceipt  (one image; re-encoded, metadata stripped)
+GET  /v1/projects                     → SpawnOptions       (project names an agent may start in: [spawn] projects, plus the git repos under projects_root)
+POST /v1/agents                       → SpawnResult        (start an agent in a project, by name only)
+POST /v1/projects                     → CreateProjectResult (opt-in: a new, empty git repo in projects_root, by name only)
 WS   /v1/stream                       → AgentEvent stream (state changes, new thread items, pending inputs)
 ```
 
@@ -427,7 +430,7 @@ third-party push or CDN service; and **malicious content in agent output**
 | Step-up (planned) | Elevated actions (*Always allow*, interrupt, any option tagged elevated) are to require device biometric unlock (WebAuthn user verification / BiometricPrompt). Not built yet: today they are refused, except raw keys and interrupt from the app, which go through without step-up (the keypad is the only way to answer a dialog, and an interrupt is one of its keys; see docs/security.md, known gaps). Never available from the car. |
 | Session scope | Every session has a scope chosen when it is made: `app` or `car`. The action origin is derived from it (a car session is always `car`; an app session's claim can only narrow), and car sessions reach only the car-safe endpoints (§6.6). |
 | App lock (planned) | Optional biometric lock on app open, with a configurable timeout. Not built: rely on the phone's own lock. |
-| Least privilege | Fixed verbs only (§5). No arbitrary command endpoint. Input size limits. Per-device rate limits. |
+| Least privilege | Fixed verbs only (§5). No arbitrary command endpoint. Input size limits. Per-device rate limits. New agents and new projects are named, never located: the phone sends a project name and the bridge maps it to a folder it allows (a configured one, or a real directory directly under `projects_root`). |
 | Audit | Append-only log of every action: device, origin (app/notification/car, as derived from the session's scope), agent, payload, result (`audit.jsonl` in the state dir; an in-app viewer is planned). |
 | Untrusted rendering | Agent output is rendered as sanitized Markdown with **no raw HTML**. Strict CSP (`default-src 'self'`, no inline scripts). Links show the full URL and need confirmation. |
 | Untrusted summarizing | TL;DR and suggestion models get no tools and a fixed output schema. Their output is shown, never executed. Suggestions are only ever *offered* (a tap sends one), never auto-sent (except the explicit high-confidence "yes" auto-send setting, which only maps to low-risk options). |
