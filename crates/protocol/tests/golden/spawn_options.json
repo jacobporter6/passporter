@@ -6,6 +6,14 @@
     "kinds": [
       "claude",
       "codex"
-    ]
+    ],
+    "canCreate": false
+  },
+  {
+    "projects": [],
+    "kinds": [
+      "claude"
+    ],
+    "canCreate": true
   }
 ]

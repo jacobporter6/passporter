@@ -3263,8 +3263,15 @@ details[open] > .tool-summary::before {
   border-radius: var(--radius-md);
 }
 
-.new-agent-sheet .field-error:empty {
+.new-agent-sheet .field-error:empty,
+.new-project-form[hidden] {
   display: none;
+}
+
+/* "New project…" sits under the project chips, as a chip of its own. */
+.new-project-toggle {
+  align-self: flex-start;
+  border-style: dashed;
 }
 
 /* ---------- Runbooks ---------- */

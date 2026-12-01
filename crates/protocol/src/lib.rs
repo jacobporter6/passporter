@@ -27,7 +27,8 @@
 //! - [`action`], [`result`]: the single mutating endpoint, `POST /v1/actions`.
 //! - [`attachment`]: photo uploads, `POST /v1/attachments`.
 //! - [`audio`]: dictation uploads, `POST`/`PATCH /v1/audio`.
-//! - [`spawn`]: starting a new agent, `GET /v1/projects` and `POST /v1/agents`.
+//! - [`spawn`]: starting a new agent, `GET /v1/projects` and `POST /v1/agents`;
+//!   creating a project, `POST /v1/projects`.
 //! - [`runbook`]: preconfigured operations, `GET /v1/runbooks` and
 //!   `POST /v1/runbooks/:name/run`.
 //! - [`command`]: commands the agent asks the user to run (terminal mode),
@@ -121,8 +122,8 @@ pub use runbook::{
 };
 pub use screen::{AgentScreen, MAX_SCREEN_LINES, StreamAuth};
 pub use spawn::{
-    MAX_PROJECT_NAME_LEN, ProjectName, SpawnKind, SpawnOptions, SpawnRefusal, SpawnRequest,
-    SpawnResult,
+    CreateProjectRequest, CreateProjectResult, MAX_PROJECT_NAME_LEN, ProjectName, SpawnKind,
+    SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult,
 };
 pub use status_line::{MAX_STATUS_LINE_CHARS, StatusLine};
 pub use suggestion::{MAX_SUGGESTION_CHARS, MAX_SUGGESTIONS, SuggestionRejected, suggestion};

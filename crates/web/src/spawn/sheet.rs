@@ -5,8 +5,8 @@
 use core::fmt;
 
 use protocol::{
-    AgentId, IdempotencyKey, ProjectName, PromptText, SpawnKind, SpawnOptions, SpawnRequest,
-    SpawnResult, Timestamp, ValidationError,
+    AgentId, CreateProjectResult, IdempotencyKey, ProjectName, PromptText, SpawnKind, SpawnOptions,
+    SpawnRefusal, SpawnRequest, SpawnResult, Timestamp, ValidationError,
 };
 
 use crate::api::ApiError;
@@ -233,6 +233,46 @@ pub fn next(outcome: Result<SpawnResult, ApiError>, prompt: Option<PromptText>) 
     }
 }
 
+/// The name typed for a new project, as the bridge will take it:
+/// trimmed and lowercased (phone keyboards capitalize), else why not.
+pub fn project_name(typed: &str) -> Result<ProjectName, &'static str> {
+    ProjectName::new(typed.trim().to_ascii_lowercase()).map_err(|e| match e {
+        ValidationError::Empty { .. } => "Name the project.",
+        ValidationError::TooLong { .. } => "Project names are at most 20 characters.",
+        _ => "Use lowercase letters, digits and -, starting with a letter.",
+    })
+}
+
+/// What the sheet does with the answer to "New project".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Made {
+    /// The project exists now: list it and pick it.
+    Created(ProjectName),
+    /// The name is taken: pick it if the bridge lists it (an earlier try
+    /// whose answer was lost made it, or it was there already), else show
+    /// the message.
+    Exists(String),
+    /// Nothing made: show the message.
+    Show(String),
+}
+
+/// Maps `POST /v1/projects`'s outcome to what the sheet does.
+#[must_use]
+pub fn made(outcome: Result<CreateProjectResult, ApiError>) -> Made {
+    match outcome {
+        Ok(CreateProjectResult::Created { project }) => Made::Created(project),
+        Ok(CreateProjectResult::Refused {
+            reason: SpawnRefusal::ProjectExists,
+            message,
+        }) => Made::Exists(message),
+        Ok(
+            CreateProjectResult::Refused { message, .. } | CreateProjectResult::Failed { message },
+        ) if !message.is_empty() => Made::Show(message),
+        Ok(_) => Made::Show("The bridge couldn't make the project.".to_owned()),
+        Err(error) => Made::Show(format!("Couldn't make the project: {error}")),
+    }
+}
+
 /// HTTP 408: a timeout in front of the handler.
 const REQUEST_TIMEOUT: u16 = 408;
 /// HTTP 504: the edge gave up waiting for the bridge.
@@ -240,8 +280,6 @@ const GATEWAY_TIMEOUT: u16 = 504;
 
 #[cfg(test)]
 mod tests {
-    use protocol::SpawnRefusal;
-
     use super::*;
 
     fn next(outcome: Result<SpawnResult, ApiError>) -> Next {
@@ -283,7 +321,62 @@ mod tests {
         SpawnOptions {
             projects: projects.iter().map(|p| name(p)).collect(),
             kinds: kinds.to_vec(),
+            can_create: false,
         }
+    }
+
+    #[test]
+    fn a_new_project_name_is_trimmed_and_lowercased_or_explained() {
+        assert_eq!(
+            project_name("  Garden-Planner "),
+            Ok(name("garden-planner"))
+        );
+        assert_eq!(project_name(" "), Err("Name the project."));
+        assert!(project_name("a".repeat(21).as_str()).is_err_and(|why| why.contains("20")));
+        for bad in ["../etc", "my project", "2fast", "a_b"] {
+            assert!(
+                project_name(bad).is_err_and(|why| why.contains("lowercase")),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn made_picks_a_new_project_and_explains_the_rest() {
+        assert_eq!(
+            made(Ok(CreateProjectResult::Created {
+                project: name("web")
+            })),
+            Made::Created(name("web"))
+        );
+        assert_eq!(
+            made(Ok(CreateProjectResult::Refused {
+                reason: SpawnRefusal::ProjectExists,
+                message: "taken".into(),
+            })),
+            Made::Exists("taken".into())
+        );
+        assert_eq!(
+            made(Ok(CreateProjectResult::Refused {
+                reason: SpawnRefusal::Disabled,
+                message: "off".into(),
+            })),
+            Made::Show("off".into())
+        );
+        assert!(matches!(
+            made(Ok(CreateProjectResult::Failed {
+                message: String::new()
+            })),
+            Made::Show(why) if !why.is_empty()
+        ));
+        assert!(matches!(
+            made(Ok(CreateProjectResult::Unknown)),
+            Made::Show(_)
+        ));
+        assert!(matches!(
+            made(Err(ApiError::Transport("offline".into()))),
+            Made::Show(why) if why.contains("offline")
+        ));
     }
 
     fn form(project: &str, prompt: &str) -> Form {

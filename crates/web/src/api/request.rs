@@ -3,8 +3,8 @@
 //! tested on the host.
 
 use protocol::{
-    Action, AgentId, CommandRunRequest, PaneId, RunbookName, RunbookRunRequest, SpawnRequest,
-    TerminalKeysRequest, ThreadCursor, TurnIndex,
+    Action, AgentId, CommandRunRequest, CreateProjectRequest, PaneId, RunbookName,
+    RunbookRunRequest, SpawnRequest, TerminalKeysRequest, ThreadCursor, TurnIndex,
 };
 
 use super::auth::BearerToken;
@@ -184,6 +184,20 @@ pub fn post_spawn(
     Ok(HttpRequest {
         method: Method::Post,
         path: SPAWN_PATH.to_owned(),
+        headers: vec![ACCEPT_JSON, CONTENT_JSON],
+        auth,
+        body: Some(serde_json::to_string(request)?),
+    })
+}
+
+/// Builds the `POST /v1/projects` that makes the project `request` names.
+pub fn post_project(
+    request: &CreateProjectRequest,
+    auth: Option<BearerToken>,
+) -> Result<HttpRequest, serde_json::Error> {
+    Ok(HttpRequest {
+        method: Method::Post,
+        path: "/v1/projects".to_owned(),
         headers: vec![ACCEPT_JSON, CONTENT_JSON],
         auth,
         body: Some(serde_json::to_string(request)?),

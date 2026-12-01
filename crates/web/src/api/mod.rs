@@ -19,9 +19,10 @@ use core::future::Future;
 
 use protocol::{
     Action, Agent, AgentId, AgentScreen, BridgeVersion, CommandList, CommandResult,
-    CommandRunRequest, PaneId, PendingInput, PushKey, PushSubscriptions, RunbookList, RunbookName,
-    RunbookResult, RunbookRunRequest, SpawnOptions, SpawnRequest, SpawnResult, TerminalKeysRequest,
-    TerminalScreen, ThreadCursor, ThreadPage, TurnIndex,
+    CommandRunRequest, CreateProjectRequest, CreateProjectResult, PaneId, PendingInput, PushKey,
+    PushSubscriptions, RunbookList, RunbookName, RunbookResult, RunbookRunRequest, SpawnOptions,
+    SpawnRequest, SpawnResult, TerminalKeysRequest, TerminalScreen, ThreadCursor, ThreadPage,
+    TurnIndex,
 };
 use serde::de::DeserializeOwned;
 
@@ -133,6 +134,18 @@ impl<T: Transport, A: TokenSource> ApiClient<T, A> {
             .map_err(|e| ApiError::Encode(e.to_string()))?;
         let response = self.send(request).await?;
         response::spawn_outcome(&response)
+    }
+
+    /// `POST /v1/projects`: makes a new, empty project to start agents in.
+    /// Refusals come back as [`CreateProjectResult`] values, not errors.
+    pub async fn create_project(
+        &self,
+        request: &CreateProjectRequest,
+    ) -> Result<CreateProjectResult, ApiError> {
+        let request = request::post_project(request, self.auth.current())
+            .map_err(|e| ApiError::Encode(e.to_string()))?;
+        let response = self.send(request).await?;
+        response::project_outcome(&response)
     }
 
     /// `GET /v1/runbooks`: the runbooks this device may run, each with its
@@ -424,5 +437,26 @@ mod tests {
                 .unwrap()
                 .contains(r#""project":"web""#)
         );
+    }
+
+    #[test]
+    fn making_a_project_posts_only_its_name() {
+        let fake =
+            FakeTransport::answering(409, r#"{"status":"refused","reason":"project_exists"}"#);
+        let client = ApiClient::new(&fake, MemoryToken::new(BearerToken::new("t").unwrap()));
+        let request = CreateProjectRequest {
+            name: protocol::ProjectName::new("garden").unwrap(),
+        };
+        assert!(matches!(
+            now(client.create_project(&request)),
+            Ok(CreateProjectResult::Refused {
+                reason: protocol::SpawnRefusal::ProjectExists,
+                ..
+            })
+        ));
+        let sent = fake.sent.borrow();
+        assert_eq!(sent[0].method, Method::Post);
+        assert_eq!(sent[0].path, "/v1/projects");
+        assert_eq!(sent[0].body.as_deref(), Some(r#"{"name":"garden"}"#));
     }
 }

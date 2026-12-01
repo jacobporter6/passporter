@@ -260,7 +260,10 @@ fn router(state: AppState) -> Router {
         .route("/agents/{id}/commands/run", post(crate::commands::run))
         .route("/terminals/{pane}/screen", get(crate::commands::screen))
         .route("/terminals/{pane}/keys", post(crate::commands::keys))
-        .route("/projects", get(crate::spawn::options))
+        .route(
+            "/projects",
+            get(crate::spawn::options).post(crate::spawn::projects::post),
+        )
         .route("/runbooks", get(crate::runbooks::list))
         .route("/runbooks/{name}/run", post(crate::runbooks::run))
         .route("/push/key", get(push::key))

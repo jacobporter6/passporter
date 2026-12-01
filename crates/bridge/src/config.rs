@@ -52,9 +52,12 @@
 //! [spawn]                             # new agents from the phone (crate::spawn)
 //! workspace = "passporter"            # default; the herdr workspace they start in
 //! kinds = ["claude", "codex"]         # default; the agent kinds the phone may pick
-//! projects = [                        # the only folders an agent may start in
+//! projects = [                        # folders an agent may start in, by name
 //!   { name = "passporter", path = "/home/me/git/passporter" },
 //! ]
+//! projects_root = "/home/me/git"      # also every git repo directly in here (default none)
+//! create_projects = false             # default; true lets the phone make a new
+//!                                     # repo in projects_root (git init)
 //!
 //! [[runbooks]]                        # operations the phone may run (crate::runbooks)
 //! name = "Deploy bridge"
@@ -209,8 +212,17 @@ pub struct SpawnConfig {
     /// first use. Never one of `push.quiet_done_workspaces`: agents the
     /// user starts ping when they finish, like the user's own.
     pub workspace: String,
-    /// The allowlist, in the order the phone shows it.
+    /// The configured projects, in the order the phone shows them.
     pub projects: Vec<SpawnProject>,
+    /// A folder whose git repositories (its direct subfolders that hold a
+    /// `.git`, named as a [`ProjectName`]) are projects too, found when
+    /// asked, so a new clone shows up without a restart. A configured
+    /// project of the same name wins. Absolute.
+    pub projects_root: Option<PathBuf>,
+    /// Whether the phone may make a new project in
+    /// [`projects_root`](Self::projects_root) (`POST /v1/projects`). Off by
+    /// default; needs a root.
+    pub create_projects: bool,
     /// The kinds the phone may pick, in display order.
     pub kinds: Vec<SpawnKind>,
 }
@@ -236,6 +248,9 @@ struct RawSpawn {
     workspace: Option<String>,
     #[serde(default)]
     projects: Vec<RawSpawnProject>,
+    projects_root: Option<PathBuf>,
+    #[serde(default)]
+    create_projects: bool,
     kinds: Option<Vec<SpawnKind>>,
 }
 
@@ -274,6 +289,16 @@ impl RawSpawn {
                 path: project.path,
             });
         }
+        if self
+            .projects_root
+            .as_ref()
+            .is_some_and(|r| !r.is_absolute())
+        {
+            return Err(ParseError::SpawnRelativeRoot);
+        }
+        if self.create_projects && self.projects_root.is_none() {
+            return Err(ParseError::SpawnCreateWithoutRoot);
+        }
         let mut kinds = self.kinds.unwrap_or_else(|| SpawnKind::ALL.to_vec());
         let mut unique = BTreeSet::new();
         kinds.retain(|kind| unique.insert(*kind));
@@ -283,6 +308,8 @@ impl RawSpawn {
         Ok(SpawnConfig {
             workspace,
             projects,
+            projects_root: self.projects_root,
+            create_projects: self.create_projects,
             kinds,
         })
     }
@@ -742,6 +769,14 @@ pub enum ParseError {
     /// A `[spawn]` project path is relative.
     #[error("spawn.projects {0:?}: path must be absolute")]
     SpawnRelativePath(String),
+    /// `spawn.projects_root` is relative.
+    #[error("spawn.projects_root must be an absolute path")]
+    SpawnRelativeRoot,
+    /// `spawn.create_projects` is on without a root to make them in.
+    #[error(
+        "spawn.create_projects = true needs spawn.projects_root: the folder new projects go in"
+    )]
+    SpawnCreateWithoutRoot,
     /// `spawn.kinds` is empty.
     #[error("spawn.kinds must name at least one kind (\"claude\", \"codex\"), or be left out")]
     SpawnNoKinds,
@@ -1525,6 +1560,16 @@ state_dir = "/home/me/.local/state/passporter"
                 .expect("spawn");
         assert_eq!(only_claude.workspace, "phone");
         assert_eq!(only_claude.kinds, [SpawnKind::Claude], "deduplicated");
+        assert_eq!(only_claude.projects_root, None);
+        assert!(!only_claude.create_projects, "off by default");
+
+        let rooted =
+            Config::parse("[spawn]\nprojects_root = \"/home/me/git\"\ncreate_projects = true")
+                .expect("parses")
+                .spawn
+                .expect("spawn");
+        assert_eq!(rooted.projects_root, Some(PathBuf::from("/home/me/git")));
+        assert!(rooted.create_projects);
     }
 
     #[test]
@@ -1553,6 +1598,8 @@ state_dir = "/home/me/.local/state/passporter"
                 "[spawn]\nargs = [\"--dangerously-skip-permissions\"]",
                 "no args",
             ),
+            ("[spawn]\nprojects_root = \"git\"", "relative root"),
+            ("[spawn]\ncreate_projects = true", "create without a root"),
         ];
         for (text, what) in cases {
             assert!(Config::parse(text).is_err(), "{what}");

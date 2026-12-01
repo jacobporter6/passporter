@@ -1,0 +1,15 @@
+[
+  {
+    "status": "created",
+    "project": "garden-planner"
+  },
+  {
+    "status": "refused",
+    "reason": "project_exists",
+    "message": "There is already a project or folder called garden-planner."
+  },
+  {
+    "status": "failed",
+    "message": "git init failed."
+  }
+]

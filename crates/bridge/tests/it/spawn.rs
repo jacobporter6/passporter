@@ -1,5 +1,6 @@
-//! `GET /v1/projects` and `POST /v1/agents`: new agents from the phone's
-//! project allowlist, against `FakeHerdr`.
+//! `GET /v1/projects`, `POST /v1/agents` and `POST /v1/projects`: new
+//! agents from the phone's project allowlist (configured, and found under
+//! the projects root), and new projects, against `FakeHerdr`.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -8,7 +9,9 @@ use bridge::auth::RateLimit;
 use bridge::config::{SpawnConfig, SpawnProject};
 use bridge::spawn::SpawnSettings;
 use herdr::{AgentSession, AgentStatus, Call, Herdr, PaneId, Target};
-use protocol::{ProjectName, SpawnKind, SpawnOptions, SpawnRefusal, SpawnResult};
+use protocol::{
+    CreateProjectResult, ProjectName, SpawnKind, SpawnOptions, SpawnRefusal, SpawnResult,
+};
 use serde_json::{Value, json};
 
 use crate::harness::{Bridge, CuttableHerdr, HttpResponse, PATIENCE};
@@ -19,11 +22,12 @@ const KEY3: &str = "00000000-0000-4000-8000-000000000003";
 
 const NO_CALLS: [Call; 0] = [];
 const NO_WORKSPACES: [herdr::Workspace; 0] = [];
+const NO_LINES: [Value; 0] = [];
 
 struct Fixture {
     bridge: Bridge,
     audit: PathBuf,
-    _tmp: tempfile::TempDir,
+    tmp: tempfile::TempDir,
 }
 
 /// A bridge whose allowlist has `web` and `api` (real folders) and `gone`
@@ -36,7 +40,14 @@ async fn fixture_with(
     prepare: impl FnOnce(&herdr::FakeHerdr),
     adjust: impl FnOnce(&mut SpawnSettings),
 ) -> Fixture {
-    let tmp = tempfile::tempdir().expect("tmp");
+    fixture_in(tempfile::tempdir().expect("tmp"), prepare, adjust).await
+}
+
+async fn fixture_in(
+    tmp: tempfile::TempDir,
+    prepare: impl FnOnce(&herdr::FakeHerdr),
+    adjust: impl FnOnce(&mut SpawnSettings),
+) -> Fixture {
     let web = tmp.path().join("repos/web");
     std::fs::create_dir_all(&web).expect("project dir");
     let api = tmp.path().join("repos/api");
@@ -58,6 +69,8 @@ async fn fixture_with(
                 path: api,
             },
         ],
+        projects_root: None,
+        create_projects: false,
         kinds: vec![SpawnKind::Claude],
     };
     let herdr = CuttableHerdr::new();
@@ -69,11 +82,36 @@ async fn fixture_with(
         adjust(&mut settings.spawn);
     })
     .await;
-    Fixture {
-        bridge,
-        audit,
-        _tmp: tmp,
-    }
+    Fixture { bridge, audit, tmp }
+}
+
+/// Makes `dir` a git repository (as far as the bridge looks: a `.git`).
+fn repo(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir.join(".git")).expect("repo");
+}
+
+/// [`fixture`] plus a projects root, `git/`, holding the repository
+/// `garden`, a plain folder `plain` and a symlink `link` to a repository
+/// outside the root; `create` turns on making projects there.
+async fn rooted(create: bool, adjust: impl FnOnce(&mut SpawnSettings)) -> Fixture {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root = tmp.path().join("git");
+    repo(&root.join("garden"));
+    std::fs::create_dir_all(root.join("plain")).expect("plain folder");
+    let outside = tmp.path().join("outside");
+    repo(&outside);
+    std::os::unix::fs::symlink(&outside, root.join("link")).expect("symlink");
+    fixture_in(
+        tmp,
+        |_| {},
+        move |spawn| {
+            let config = spawn.config.as_mut().expect("spawn config");
+            config.projects_root = Some(root);
+            config.create_projects = create;
+            adjust(spawn);
+        },
+    )
+    .await
 }
 
 fn body(key: &str, project: &str, kind: &str, prompt: Option<&str>) -> String {
@@ -90,6 +128,29 @@ fn body(key: &str, project: &str, kind: &str, prompt: Option<&str>) -> String {
 }
 
 impl Fixture {
+    fn root(&self) -> PathBuf {
+        self.tmp.path().join("git")
+    }
+
+    async fn projects(&self) -> Vec<String> {
+        let response = self.bridge.get_authed("/v1/projects").await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert!(
+            !response.body.contains(&*self.tmp.path().to_string_lossy()),
+            "never a path: {}",
+            response.body
+        );
+        let options: SpawnOptions = serde_json::from_str(&response.body).expect("options");
+        options.projects.iter().map(ToString::to_string).collect()
+    }
+
+    async fn create(&self, body: &str) -> (u16, CreateProjectResult) {
+        let response = self.bridge.post_authed("/v1/projects", body).await;
+        let result = serde_json::from_str(&response.body)
+            .unwrap_or_else(|e| panic!("{e}: {}", response.body));
+        (response.status, result)
+    }
+
     async fn post_raw(&self, body: &str) -> HttpResponse {
         self.bridge.post_authed("/v1/agents", body).await
     }
@@ -580,5 +641,168 @@ async fn a_first_prompt_gives_up_when_the_agent_never_settles() {
         "{result:?}"
     );
     assert_eq!(f.prompts(), NO_CALLS);
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn repositories_under_the_projects_root_are_offered_and_found_when_asked() {
+    let f = rooted(false, |_| {}).await;
+    assert_eq!(f.projects().await, ["web", "gone", "api", "garden"]);
+    // A clone made while the bridge runs shows up without a restart.
+    repo(&f.root().join("almanac"));
+    assert_eq!(
+        f.projects().await,
+        ["web", "gone", "api", "almanac", "garden"]
+    );
+    let options: SpawnOptions =
+        serde_json::from_str(&f.bridge.get_authed("/v1/projects").await.body).expect("options");
+    assert!(!options.can_create, "off unless configured");
+
+    let (status, result) = f.post(&body(KEY1, "garden", "claude", None)).await;
+    assert_eq!(status, 200, "{result:?}");
+    let pane = f.started_pane().await;
+    let agent = f
+        .bridge
+        .fake()
+        .agent(&Target::from(&pane))
+        .await
+        .expect("agent");
+    assert!(
+        agent
+            .cwd
+            .as_ref()
+            .is_some_and(|cwd| cwd.ends_with("git/garden")),
+        "{:?}",
+        agent.cwd
+    );
+    // Not a repository, a symlink out of the root, or a traversal.
+    for (key, project) in [(KEY2, "plain"), (KEY3, "link")] {
+        let (status, result) = f.post(&body(key, project, "claude", None)).await;
+        assert_eq!(
+            (status, refusal(&result)),
+            (422, Some(SpawnRefusal::UnknownProject)),
+            "{project}"
+        );
+    }
+    let (status, result) = f.post(&body(KEY3, "../outside", "claude", None)).await;
+    assert_eq!(
+        (status, refusal(&result)),
+        (400, Some(SpawnRefusal::InvalidRequest))
+    );
+    assert_eq!(f.starts().len(), 1);
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn making_projects_is_off_unless_configured() {
+    for f in [fixture().await, rooted(false, |_| {}).await] {
+        let (status, result) = f.create(r#"{"name":"fresh"}"#).await;
+        assert_eq!(status, 404, "{result:?}");
+        assert!(
+            matches!(
+                result,
+                CreateProjectResult::Refused {
+                    reason: SpawnRefusal::Disabled,
+                    ..
+                }
+            ),
+            "{result:?}"
+        );
+        assert!(!f.root().join("fresh").exists());
+        assert_eq!(f.audit_lines(), NO_LINES);
+        f.bridge.stop().await.expect("clean stop");
+    }
+}
+
+#[tokio::test]
+async fn the_phone_makes_a_new_repository_then_starts_an_agent_in_it() {
+    let f = rooted(true, |_| {}).await;
+    let options: SpawnOptions =
+        serde_json::from_str(&f.bridge.get_authed("/v1/projects").await.body).expect("options");
+    assert!(options.can_create);
+
+    let (status, result) = f.create(r#"{"name":"fresh"}"#).await;
+    assert_eq!(status, 200, "{result:?}");
+    assert_eq!(
+        result,
+        CreateProjectResult::Created {
+            project: ProjectName::new("fresh").expect("name")
+        }
+    );
+    assert!(f.root().join("fresh/.git").is_dir(), "git init ran");
+    assert!(f.projects().await.contains(&"fresh".to_owned()));
+    let (status, spawned) = f.post(&body(KEY1, "fresh", "claude", None)).await;
+    assert_eq!(status, 200, "{spawned:?}");
+
+    // Audited before the folder is made, and with its outcome after.
+    let lines: Vec<Value> = f
+        .audit_lines()
+        .into_iter()
+        .filter(|l| l["kind"] == "project_create")
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["phase"], "execute");
+    assert_eq!(lines[0]["project"], "fresh");
+    assert_eq!(lines[0]["device"], "test-device");
+    assert_eq!(lines[1]["outcome"], "created");
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn a_new_project_never_takes_an_existing_name_or_a_path() {
+    let f = rooted(true, |_| {}).await;
+    // A repository, a plain folder, a symlink, a configured project.
+    for taken in ["garden", "plain", "link", "web"] {
+        let (status, result) = f.create(&json!({ "name": taken }).to_string()).await;
+        assert_eq!(status, 409, "{taken}: {result:?}");
+        assert!(
+            matches!(
+                result,
+                CreateProjectResult::Refused {
+                    reason: SpawnRefusal::ProjectExists,
+                    ..
+                }
+            ),
+            "{taken}: {result:?}"
+        );
+    }
+    assert!(!f.root().join("web").exists(), "nothing made for web");
+    for bad in [
+        json!({ "name": "../escape" }),
+        json!({ "name": "/tmp/x" }),
+        json!({ "name": "Upper" }),
+        json!({ "name": "ok", "path": "/tmp" }),
+    ] {
+        let (status, result) = f.create(&bad.to_string()).await;
+        assert_eq!(status, 400, "{bad}: {result:?}");
+    }
+    assert!(!f.tmp.path().join("escape").exists());
+    assert_eq!(f.audit_lines(), NO_LINES, "refusals make nothing to audit");
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn new_projects_are_rate_limited_per_device_and_need_the_audit_log() {
+    let f = rooted(true, |spawn| spawn.create_rate = RateLimit::per_minute(2)).await;
+    // A refusal never spends the budget.
+    let _ = f.create(r#"{"name":"garden"}"#).await;
+    // An unwritable log makes nothing (and spends the budget).
+    std::fs::create_dir_all(&f.audit).expect("block the log");
+    let response = f
+        .bridge
+        .post_authed("/v1/projects", r#"{"name":"one"}"#)
+        .await;
+    assert_eq!(response.status, 503, "{}", response.body);
+    assert!(!f.root().join("one").exists());
+    std::fs::remove_dir(&f.audit).expect("unblock");
+    let (status, _) = f.create(r#"{"name":"two"}"#).await;
+    assert_eq!(status, 200);
+    let response = f
+        .bridge
+        .post_authed("/v1/projects", r#"{"name":"three"}"#)
+        .await;
+    assert_eq!(response.status, 429, "{}", response.body);
+    assert!(response.header("retry-after").is_some());
+    assert!(!f.root().join("three").exists());
     f.bridge.stop().await.expect("clean stop");
 }

@@ -6,7 +6,9 @@
 //! mid-read, a 5xx the bridge didn't answer) is the only thing worth
 //! retrying with the same key.
 
-use protocol::{ActionResult, CommandResult, RunbookResult, SpawnResult, Tldr};
+use protocol::{
+    ActionResult, CommandResult, CreateProjectResult, RunbookResult, SpawnResult, Tldr,
+};
 use serde::de::DeserializeOwned;
 
 /// A response as the transport saw it.
@@ -250,6 +252,13 @@ pub fn action_outcome(response: &HttpResponse) -> Result<ActionOutcome, ApiError
 /// never starts a second agent).
 pub fn spawn_outcome(response: &HttpResponse) -> Result<SpawnResult, ApiError> {
     decided_outcome(response, SpawnResult::Unknown)
+}
+
+/// Interprets the response to `POST /v1/projects`, by the same rules as
+/// [`spawn_outcome`]. A retry after no answer is safe: the bridge refuses
+/// a name that exists as `project_exists`, never making it twice.
+pub fn project_outcome(response: &HttpResponse) -> Result<CreateProjectResult, ApiError> {
+    decided_outcome(response, CreateProjectResult::Unknown)
 }
 
 /// Interprets the response to `POST /v1/runbooks/:name/run`, by the same
