@@ -3453,7 +3453,7 @@ details[open] > .tool-summary::before {
   }
 }
 
-/* ---------- Photo attachments (composer) ---------- */
+/* ---------- Attachments (composer) ---------- */
 
 .attach-button {
   cursor: pointer;
@@ -3511,6 +3511,7 @@ details[open] > .tool-summary::before {
   flex: 1;
   min-width: 0;
   margin: 0;
+  overflow-wrap: anywhere;
   color: var(--c-text-2);
   font-size: var(--text-sm);
 }
@@ -3523,7 +3524,7 @@ details[open] > .tool-summary::before {
   color: var(--c-danger);
 }
 
-/* Send waits for the photo's upload: dimmed, not gone. */
+/* Send waits for the attachment's upload: dimmed, not gone. */
 .send-button.send-waiting:disabled {
   opacity: 0.55;
 }

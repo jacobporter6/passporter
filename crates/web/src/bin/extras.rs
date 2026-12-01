@@ -54,8 +54,9 @@ pub fn extras_unmount(surface: &str) {
     }
 }
 
-/// [`attach::preview::attach`]: draws photo `id`'s preview in `slot`, then
-/// shrinks and uploads `file`; `removed` is called if the user removes it.
+/// [`attach::preview::attach`]: draws attachment `id`'s preview in `slot`,
+/// then uploads `file` (a photo shrunk first); `removed` is called if the
+/// user removes it.
 /// A promise of `undefined` once it is on the bridge, or of the failure's
 /// text.
 #[wasm_bindgen]
@@ -70,7 +71,7 @@ pub fn extras_attach(id: &str, file: File, slot: HtmlElement, removed: Function)
     })
 }
 
-/// [`attach::preview::clear`]: removes the photo's preview.
+/// [`attach::preview::clear`]: removes the attachment's preview.
 #[wasm_bindgen]
 pub fn extras_attach_clear() {
     attach::preview::clear();

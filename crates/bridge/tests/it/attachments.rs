@@ -1,6 +1,6 @@
-//! `POST /v1/attachments` and prompts that carry photos: validation, the
-//! metadata strip, idempotency, device scoping, the car, and what the
-//! agent is sent.
+//! `POST /v1/attachments` and prompts that carry photos and files:
+//! validation, the metadata strip, idempotency, device scoping, the car,
+//! and what the agent is sent.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use bridge::server::{AuthFuture, AuthRejection, AuthRequest, Authenticator, Prin
 use herdr::{AgentStatus, Call, Herdr, PaneId, Target};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, Rgb, RgbImage};
-use protocol::{ActionResult, AttachmentReceipt, ImageType, RefusalReason};
+use protocol::{ActionResult, AttachmentContent, AttachmentReceipt, ImageType, RefusalReason};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
@@ -19,6 +19,7 @@ const PHONE: &str = "dev-00000000000000aa";
 const TABLET: &str = "dev-00000000000000bb";
 const PHOTO: &str = "00000000-0000-4000-8000-00000000a771";
 const OTHER: &str = "00000000-0000-4000-8000-00000000a772";
+const DOC: &str = "00000000-0000-4000-8000-00000000d0c1";
 const KEY1: &str = "00000000-0000-4000-8000-000000000001";
 const KEY2: &str = "00000000-0000-4000-8000-000000000002";
 const KEY3: &str = "00000000-0000-4000-8000-000000000003";
@@ -243,8 +244,14 @@ async fn a_photo_is_stored_without_its_metadata_and_replayed_idempotently() {
     assert_eq!(created.status, 201, "{}", created.body);
     let receipt: AttachmentReceipt = serde_json::from_str(&created.body).expect("receipt");
     assert_eq!(receipt.attachment_id.as_str(), PHOTO);
-    assert_eq!(receipt.media_type, ImageType::Jpeg);
-    assert_eq!((receipt.width, receipt.height), (64, 48));
+    assert_eq!(
+        receipt.content,
+        AttachmentContent::Image {
+            media_type: ImageType::Jpeg,
+            width: 64,
+            height: 48
+        }
+    );
 
     let stored_path = f.dir.join(format!("{PHOTO}.jpg"));
     let stored = std::fs::read(&stored_path).expect("stored");
@@ -298,11 +305,21 @@ async fn uploads_are_validated_by_their_bytes_and_capped() {
         .upload(PHONE, PHOTO, "image/png", b"<script>alert(1)</script>")
         .await;
     assert_eq!(decoy.status, 415, "{}", decoy.body);
-    // Declared as something other than an image, whatever the bytes.
+    // Declared as something other than a photo, without a file name.
     for declared in ["text/html", "image/svg+xml", "application/octet-stream"] {
         let refused = f.upload(PHONE, PHOTO, declared, &photo).await;
         assert_eq!(refused.status, 415, "{declared}: {}", refused.body);
     }
+    // A file name with nothing usable in it.
+    let headers = [
+        ("idempotency-key", PHOTO),
+        ("content-type", "text/plain"),
+        ("attachment-name", "..%2F.."),
+    ];
+    let nameless = f
+        .send(PHONE, "POST", "/v1/attachments", &headers, b"hi")
+        .await;
+    assert_eq!(nameless.status, 400, "{}", nameless.body);
     // Looks like a JPEG, does not decode.
     let truncated = &photo[..photo.len() / 3];
     assert_eq!(
@@ -365,7 +382,7 @@ async fn a_prompt_names_the_photo_and_the_audit_lists_it() {
     assert_eq!(
         f.prompts(),
         [format!(
-            "What is this error?\n\nAttached image: @{}",
+            "Attached image: @{}\n\nWhat is this error?",
             path.display()
         )]
     );
@@ -386,6 +403,48 @@ async fn a_prompt_names_the_photo_and_the_audit_lists_it() {
 }
 
 #[tokio::test]
+async fn a_file_is_stored_as_sent_under_its_safe_name_and_named_in_the_prompt() {
+    let f = fixture("claude", |_| {}).await;
+    let body = b"%PDF-1.4\n% a tiny document\n";
+    let headers = [
+        ("idempotency-key", DOC),
+        ("content-type", "application/pdf"),
+        ("attachment-name", "..%2FQ3%20report.pdf"),
+    ];
+    let created = f
+        .send(PHONE, "POST", "/v1/attachments", &headers, body)
+        .await;
+    assert_eq!(created.status, 201, "{}", created.body);
+    let receipt: AttachmentReceipt = serde_json::from_str(&created.body).expect("receipt");
+    assert_eq!(receipt.bytes, body.len() as u64);
+    let AttachmentContent::File { name } = &receipt.content else {
+        panic!("a file: {receipt:?}");
+    };
+    assert_eq!(name.as_str(), "Q3_report.pdf");
+    let stored = f.dir.join(format!("{DOC}--Q3_report.pdf"));
+    assert_eq!(std::fs::read(&stored).expect("stored"), body);
+    assert_eq!(mode(&stored), 0o600);
+
+    let (status, result) = f.prompt(PHONE, KEY1, "Summarise this", &[DOC], "app").await;
+    assert_eq!(status, 200, "{result:?}");
+    let path = std::fs::canonicalize(&stored).expect("path");
+    assert_eq!(
+        f.prompts(),
+        [format!(
+            "Attached file: @{}\n\nSummarise this",
+            path.display()
+        )]
+    );
+    let audit = f.audit_lines();
+    assert_eq!(
+        audit[0]["attachments"],
+        json!([{"id": DOC, "bytes": body.len()}]),
+        "a file's name is not audited"
+    );
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
 async fn codex_gets_the_plain_path() {
     let f = fixture("codex", |_| {}).await;
     let created = f
@@ -397,7 +456,7 @@ async fn codex_gets_the_plain_path() {
     let path = std::fs::canonicalize(f.dir.join(format!("{PHOTO}.jpg"))).expect("path");
     assert_eq!(
         f.prompts(),
-        [format!("Look\n\nAttached image: {}", path.display())]
+        [format!("Attached image: {}\n\nLook", path.display())]
     );
     f.bridge.stop().await.expect("clean stop");
 }

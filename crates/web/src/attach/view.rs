@@ -1,7 +1,7 @@
-//! The page's side of a photo: the attach button, the slot its preview
-//! is drawn into, and the state Send depends on. The preview itself (the
-//! thumbnail, the upload's progress, the remove button) and the work
-//! behind it run in the extras module ([`super::preview`],
+//! The page's side of an attachment: the attach button, the slot its
+//! preview is drawn into, and the state Send depends on. The preview itself
+//! (the thumbnail or file name, the upload's progress, the remove button)
+//! and the work behind it run in the extras module ([`super::preview`],
 //! [`super::upload`]), keeping them out of the app's WASM.
 
 use leptos::html::Div;
@@ -12,24 +12,23 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
 use web_sys::{File, HtmlInputElement};
 
-use super::state::Photo;
+use super::state::{Attachment, Kind};
 use crate::extras::page::Exports;
 use crate::idgen::random_key;
 use crate::ui::AppState;
 use crate::ui::icons::{Icon, Paths};
 
-/// A camera.
-const CAMERA: Paths = &[
-    "M4 8.5h3l1.8-2.5h6.4L17 8.5h3V19H4z",
-    "M12 16.5a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4z",
+/// A paperclip.
+const PAPERCLIP: Paths = &[
+    "M20 11.5l-7.8 7.8a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8",
 ];
 
-/// One reply bar's photo: its state, the slot its preview is drawn in,
-/// and the module that draws and sends it.
+/// One reply bar's attachment: its state, the slot its preview is drawn
+/// in, and the module that draws and sends it.
 #[derive(Debug, Clone, Copy)]
 pub struct Attach {
-    /// The attached photo, if any.
-    pub photo: RwSignal<Option<Photo>>,
+    /// The attached photo or file, if any.
+    pub attached: RwSignal<Option<Attachment>>,
     /// Where the extras module draws the preview.
     pub slot: NodeRef<Div>,
     /// What the preview's remove button calls.
@@ -39,17 +38,17 @@ pub struct Attach {
 }
 
 impl Attach {
-    /// No photo yet. Made in a component, for the app's handles; the
-    /// preview is dropped with it.
+    /// Nothing attached yet. Made in a component, for the app's handles;
+    /// the preview is dropped with it.
     #[must_use]
     pub fn new(app: AppState) -> Self {
-        let photo = RwSignal::new(None);
+        let attached = RwSignal::new(None);
         let removed = Closure::<dyn Fn()>::new(move || {
-            let _ = photo.try_set(None);
+            let _ = attached.try_set(None);
         })
         .into_js_value();
         let attach = Self {
-            photo,
+            attached,
             slot: NodeRef::new(),
             removed: StoredValue::new_local(removed),
             exports: Exports::current(),
@@ -59,8 +58,8 @@ impl Attach {
         attach
     }
 
-    /// The user picked `file`: it replaces any photo, and its preview and
-    /// upload start in the extras module.
+    /// The user picked `file`: it replaces any attachment, and its preview
+    /// and upload start in the extras module.
     fn pick(self, file: &File) {
         let Some(id) = random_key().and_then(|key| AttachmentId::new(key.as_str()).ok()) else {
             self.app
@@ -70,7 +69,8 @@ impl Attach {
         let Some(slot) = self.slot.get_untracked() else {
             return;
         };
-        self.photo.set(Some(Photo::new(id.clone())));
+        let kind = Kind::of(&file.type_(), &file.name());
+        self.attached.set(Some(Attachment::new(id.clone(), kind)));
         let args = js_sys::Array::of4(
             &JsValue::from_str(id.as_str()),
             file,
@@ -81,26 +81,26 @@ impl Attach {
             let outcome = match self.exports.call("extras_attach", &args).await {
                 Ok(answer) => answer.as_string().map_or(Ok(()), Err),
                 Err(error) => {
-                    crate::platform::log_error("could not attach the photo", &error);
+                    crate::platform::log_error("could not attach the file", &error);
                     Err("Couldn't start the upload. Check the connection and try again.".to_owned())
                 }
             };
-            self.photo.try_update(|photo| {
-                if let Some(photo) = photo {
-                    photo.settle(&id, outcome);
+            self.attached.try_update(|attached| {
+                if let Some(attached) = attached {
+                    attached.settle(&id, outcome);
                 }
             });
         });
     }
 
-    /// Photo `id` is safe in the outbox: off the composer, unless another
-    /// one replaced it meanwhile.
+    /// Attachment `id` is safe in the outbox: off the composer, unless
+    /// another one replaced it meanwhile.
     pub fn sent(self, id: &AttachmentId) {
         let same = self
-            .photo
-            .try_with_untracked(|photo| photo.as_ref().is_some_and(|p| &p.id == id));
+            .attached
+            .try_with_untracked(|attached| attached.as_ref().is_some_and(|a| &a.id == id));
         if same == Some(true) {
-            let _ = self.photo.try_set(None);
+            let _ = self.attached.try_set(None);
             self.clear();
         }
     }
@@ -111,7 +111,8 @@ impl Attach {
     }
 }
 
-/// The composer's attach button: the phone offers its camera or gallery.
+/// The composer's attach button: the phone offers its files, gallery and
+/// (on most phones) camera.
 #[component]
 pub fn AttachButton(attach: Attach) -> impl IntoView {
     let on_change = move |ev: leptos::ev::Event| {
@@ -123,15 +124,14 @@ pub fn AttachButton(attach: Attach) -> impl IntoView {
         input.set_value("");
     };
     view! {
-        <label class="icon-button attach-button" title="Attach a photo">
+        <label class="icon-button attach-button" title="Attach a photo or file">
             <input
                 type="file"
-                accept="image/*"
                 class="visually-hidden"
-                aria-label="Attach a photo"
+                aria-label="Attach a photo or file"
                 on:change=on_change
             />
-            <Icon paths=CAMERA />
+            <Icon paths=PAPERCLIP />
         </label>
     }
 }
