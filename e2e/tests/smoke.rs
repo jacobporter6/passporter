@@ -348,6 +348,64 @@ async fn versions(page: &Page<'_>, bridge: &Bridge) {
 /// What the new agent is asked first.
 const NEW_AGENT_PROMPT: &str = "Add a changelog entry for the gizmo fix.";
 
+/// Simulate an OS keyboard that shrinks the visual viewport while leaving
+/// the layout viewport alone, then check typing and submitting.
+async fn keyboard_layout(page: &Page<'_>, bridge: &Bridge, field: &str, button: &str) {
+    page.eval(&format!(
+        r"document.querySelector({}).focus();
+          Object.defineProperty(visualViewport, 'height', {{configurable: true, value: 300}});
+          visualViewport.dispatchEvent(new Event('resize'));",
+        js(field)
+    ))
+    .await
+    .expect("opens simulated keyboard");
+    let above_keyboard = |selector| {
+        format!(
+            r"(() => {{
+                const box = document.querySelector({}).getBoundingClientRect();
+                return box.top >= visualViewport.offsetTop && box.bottom <=
+                    visualViewport.offsetTop + visualViewport.height;
+            }})()",
+            js(selector)
+        )
+    };
+    expect(
+        page,
+        bridge,
+        &above_keyboard(field),
+        "the focused field is above the keyboard",
+    )
+    .await;
+    // In a short viewport the sheet can scroll to Start.
+    page.eval(&format!(
+        "document.querySelector({}).closest('.sheet')?.scrollBy(0, 300);",
+        js(button)
+    ))
+    .await
+    .expect("scrolls the sheet, if present");
+    expect(
+        page,
+        bridge,
+        &above_keyboard(button),
+        "submit is reachable above the keyboard",
+    )
+    .await;
+    page.eval(
+        "document.activeElement.blur();
+         delete visualViewport.height;
+         visualViewport.dispatchEvent(new Event('resize'));",
+    )
+    .await
+    .expect("closes simulated keyboard");
+    expect(
+        page,
+        bridge,
+        "getComputedStyle(document.documentElement).getPropertyValue('--viewport-bottom-inset') === '0px'",
+        "the viewport inset clears when the keyboard closes",
+    )
+    .await;
+}
+
 /// Starts a new agent from triage: the `+` beside the segments opens the
 /// sheet with the bridge's lone project picked, a typed first prompt goes
 /// with it, and the app opens the new agent. The fake herdr saw one start
@@ -375,6 +433,7 @@ async fn new_agent(page: &Page<'_>, bridge: &Bridge, herdr: &FakeHerdr, world: &
     )
     .await;
     fits_narrow(page, bridge, "new agent sheet").await;
+    keyboard_layout(page, bridge, "#new-agent-prompt", ".new-agent-start").await;
     page.eval("document.querySelector('#new-agent-prompt').focus()")
         .await
         .expect("focus");
@@ -767,6 +826,7 @@ async fn phone_smoke() {
     triage(&page, bridge).await;
     folder_matched_thread(&page, bridge).await;
     thread(&page, bridge).await;
+    keyboard_layout(&page, bridge, "#reply-text", ".composer .send-button").await;
     summarise(&page, bridge).await;
     blocked_chips(&page, bridge).await;
     chips_survive_background(&page, bridge).await;
