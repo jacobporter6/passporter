@@ -49,8 +49,12 @@ class SystemBarsTest {
     }
 
     @Test
-    fun theKeyboardDoesNotAddASecondBottomInset() {
-        dispatch(Insets.of(0, 28, 0, 24), keyboard = 320)
-        assertEquals(listOf(0, 28, 0, 24), margins())
+    fun theKeyboardResizesTheViewportAndClosingItRestoresTheNavigationInset() {
+        val bars = Insets.of(0, 28, 0, 24)
+        val cutout = Insets.of(16, 0, 0, 0)
+        dispatch(bars, cutout, keyboard = 320)
+        assertEquals(listOf(16, 28, 0, 320), margins())
+        dispatch(bars, cutout)
+        assertEquals(listOf(16, 28, 0, 24), margins())
     }
 }

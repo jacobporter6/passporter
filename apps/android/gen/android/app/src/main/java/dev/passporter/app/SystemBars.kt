@@ -6,20 +6,19 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updateLayoutParams
 
-/** Keep the entire web viewport inside system bars and camera cutouts, including
- * sticky headers and fixed close buttons. WebView safe-area CSS is not reliable
- * across Android versions. IME resizing remains the window's responsibility.
- */
+/** Fit the WebView inside system bars, display cutouts and the on-screen keyboard. */
 internal object SystemBars {
     fun fit(view: View) {
         ViewCompat.setOnApplyWindowInsetsListener(view) { content, insets ->
-            val bars = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            val occupied = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
             )
             content.updateLayoutParams<MarginLayoutParams> {
-                setMargins(bars.left, bars.top, bars.right, bars.bottom)
+                setMargins(occupied.left, occupied.top, occupied.right, occupied.bottom)
             }
-            insets
+            // The margins already resize the WebView for these insets.
+            WindowInsetsCompat.CONSUMED
         }
         ViewCompat.requestApplyInsets(view)
     }
