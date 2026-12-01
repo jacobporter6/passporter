@@ -15,6 +15,8 @@
 }
 
 html {
+  --viewport-bottom-inset: 0px;
+  scroll-padding-bottom: calc(var(--viewport-bottom-inset) + var(--space-3));
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
   background: var(--c-bg);
@@ -118,7 +120,7 @@ body:has(.app) .boot {
   max-width: var(--content-max);
   margin-inline: auto;
   padding: calc(var(--safe-t) + var(--space-3)) var(--space-4)
-    calc(var(--dock-h) + var(--safe-b) + var(--space-6));
+    calc(var(--viewport-bottom-inset) + var(--dock-h) + var(--safe-b) + var(--space-6));
 }
 
 .page {
@@ -126,7 +128,8 @@ body:has(.app) .boot {
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
-  animation: page-in var(--dur-3) var(--ease-out) both;
+  /* Release the transform after entry so fixed sheets use the viewport. */
+  animation: page-in var(--dur-3) var(--ease-out) backwards;
 }
 
 @keyframes page-in {
@@ -193,7 +196,7 @@ body:has(.app) .boot {
 .dock {
   position: fixed;
   inset-inline: 0;
-  bottom: 0;
+  bottom: var(--viewport-bottom-inset);
   z-index: 10;
   display: grid;
   grid-template-columns: 1fr var(--fab) 1fr;
@@ -330,7 +333,7 @@ body:has(.app) .boot {
 .toast-host {
   position: fixed;
   inset-inline: 0;
-  bottom: calc(var(--dock-h) + var(--safe-b) + var(--space-5));
+  bottom: calc(var(--viewport-bottom-inset) + var(--dock-h) + var(--safe-b) + var(--space-5));
   z-index: 20;
   display: flex;
   justify-content: center;
@@ -2293,7 +2296,7 @@ details[open] > .tool-summary::before {
 /* The reply bar sticks to the bottom; "jump to latest" floats above it. */
 .reply-dock {
   position: sticky;
-  bottom: calc(var(--dock-h) + var(--safe-b) + var(--space-2));
+  bottom: calc(var(--viewport-bottom-inset) + var(--dock-h) + var(--safe-b) + var(--space-2));
   z-index: 3;
 }
 
@@ -2725,22 +2728,22 @@ details[open] > .tool-summary::before {
   color: var(--c-text-3);
 }
 
-/* While the composer has focus the dock steps aside, so the composer and
-   Send stay just above the on-screen keyboard. */
-.app-composing .dock {
+/* While typing, the dock steps aside to leave room for the field. */
+.app-composing .dock,
+.app:has(.field:focus) .dock {
   display: none;
 }
 
 .app-composing .main {
-  padding-bottom: calc(var(--safe-b) + var(--space-3));
+  padding-bottom: calc(var(--viewport-bottom-inset) + var(--safe-b) + var(--space-3));
 }
 
 .app-composing .reply-dock {
-  bottom: calc(var(--safe-b) + var(--space-2));
+  bottom: calc(var(--viewport-bottom-inset) + var(--safe-b) + var(--space-2));
 }
 
 .app-composing .toast-host {
-  bottom: calc(var(--safe-b) + var(--space-5));
+  bottom: calc(var(--viewport-bottom-inset) + var(--safe-b) + var(--space-5));
 }
 
 /* ---------- Reduced motion ---------- */
@@ -3173,14 +3176,14 @@ details[open] > .tool-summary::before {
 .sheet {
   position: fixed;
   inset-inline: 0;
-  bottom: 0;
+  bottom: var(--viewport-bottom-inset);
   z-index: 41;
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
   width: 100%;
   max-width: var(--content-max);
-  max-height: calc(100dvh - var(--safe-t) - var(--space-8));
+  max-height: max(0px, calc(var(--visible-height, 100dvh) - var(--safe-t) - var(--space-8)));
   margin-inline: auto;
   padding: var(--space-3) var(--space-4) calc(var(--safe-b) + var(--space-4));
   overflow-y: auto;
@@ -3419,7 +3422,7 @@ details[open] > .tool-summary::before {
 .extra-status-float {
   position: fixed;
   inset-inline: var(--space-4);
-  bottom: calc(var(--dock-h) + var(--safe-b) + var(--space-5));
+  bottom: calc(var(--viewport-bottom-inset) + var(--dock-h) + var(--safe-b) + var(--space-5));
   z-index: 42;
   margin: 0;
   box-shadow: var(--shadow-1);
