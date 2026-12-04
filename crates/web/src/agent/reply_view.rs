@@ -47,7 +47,7 @@ use super::pending::PendingFeed;
 use super::reply::{Dictated, Draft, FollowStep, FollowUp, Pad, build_action, keypad};
 use super::suggest::{self, Tap};
 use crate::attach;
-use crate::attach::state::{Gate as SendGate, Photo};
+use crate::attach::state::{Attachment, Gate as SendGate};
 use crate::attach::view::{Attach, AttachButton};
 use crate::idgen::random_key;
 use crate::live::{Live, use_live};
@@ -117,7 +117,7 @@ struct Sender {
     note: RwSignal<Option<FollowUp>>,
     /// Saved drafts, for notes given back once this bar is gone.
     live: Live,
-    /// The composer's photo.
+    /// The composer's attachment.
     attach: Attach,
 }
 
@@ -135,9 +135,9 @@ impl Sender {
         self.submit_with(draft, None)
     }
 
-    /// [`Self::submit`], a prompt carrying `photo` (once it is on the
-    /// bridge); the photo leaves the composer with the text.
-    fn submit_with(&self, draft: &Draft, photo: Option<&Photo>) -> Option<Action> {
+    /// [`Self::submit`], a prompt carrying `attached` (once it is on the
+    /// bridge); the attachment leaves the composer with the text.
+    fn submit_with(&self, draft: &Draft, attached: Option<&Attachment>) -> Option<Action> {
         // Interrupts never wait: they are the emergency control.
         let answers = matches!(draft, Draft::Keys(_) | Draft::Choose { .. });
         if answers && self.busy() {
@@ -163,7 +163,7 @@ impl Sender {
         };
         let action = attach::state::attach(
             build_action(self.id.clone(), seq, draft, dialog.as_ref(), key, now()),
-            photo,
+            attached,
         );
         let label = match draft {
             Draft::Choose { label, .. } => Some(label.clone()),
@@ -178,10 +178,10 @@ impl Sender {
         };
         let sender = self.clone();
         let decided = action.clone();
-        let photo = photo.map(|photo| photo.id.clone());
+        let attached = attached.map(|attached| attached.id.clone());
         let queued = Box::new(move || {
-            if let Some(photo) = &photo {
-                sender.attach.sent(photo);
+            if let Some(attached) = &attached {
+                sender.attach.sent(attached);
             }
             // Safe in the outbox now. Only clear what was sent, not what
             // was typed since.
@@ -661,18 +661,19 @@ fn Composer(
     let text = sender.text;
     let attach = sender.attach;
     let invalid = RwSignal::new(None::<String>);
-    let gate = move || text.with(|t| attach.photo.with(|p| attach::state::gate(t, p.as_ref())));
+    let gate = move || text.with(|t| attach.attached.with(|a| attach::state::gate(t, a.as_ref())));
     let submit = {
         let sender = sender.clone();
         move || {
             if gate() != SendGate::Ready {
                 return;
             }
-            let photo = attach.photo.get_untracked();
-            match attach::state::prompt_text(&text.get_untracked(), photo.is_some()) {
+            let attached = attach.attached.get_untracked();
+            let kind = attached.as_ref().map(|a| &a.kind);
+            match attach::state::prompt_text(&text.get_untracked(), kind) {
                 Ok(prompt) => {
                     invalid.set(None);
-                    sender.submit_with(&Draft::Prompt(prompt), photo.as_ref());
+                    sender.submit_with(&Draft::Prompt(prompt), attached.as_ref());
                 }
                 Err(e) => invalid.set(Some(format!("Can't send this: {e}"))),
             }

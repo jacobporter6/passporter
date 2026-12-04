@@ -1,14 +1,17 @@
-//! The extras module's side of a photo (`extras_attach`): decode the
-//! picked file, draw its thumbnail into the composer, shrink it to
-//! [`MAX_EDGE`] as a JPEG and upload it to `POST /v1/attachments`.
+//! The extras module's side of an attachment (`extras_attach`): upload it
+//! to `POST /v1/attachments`.
 //!
-//! The browser decodes the file (`createImageBitmap` honours its EXIF
-//! orientation) and the canvas re-encodes the pixels, so the upload
-//! already carries no camera metadata; the bridge strips it again anyway,
-//! since it never trusts what a client sends.
+//! A photo is decoded, its thumbnail drawn into the composer, and shrunk
+//! to [`MAX_EDGE`] as a JPEG. The browser decodes the file
+//! (`createImageBitmap` honours its EXIF orientation) and the canvas
+//! re-encodes the pixels, so the upload already carries no camera
+//! metadata; the bridge strips it again anyway, since it never trusts what
+//! a client sends. A photo this browser cannot decode goes as a file.
+//!
+//! A file goes as it is, named in the [`ATTACHMENT_NAME_HEADER`].
 
 use js_sys::{Promise, Reflect};
-use protocol::{AttachmentId, IDEMPOTENCY_KEY_HEADER};
+use protocol::{ATTACHMENT_NAME_HEADER, AttachmentId, IDEMPOTENCY_KEY_HEADER};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
@@ -16,7 +19,7 @@ use web_sys::{
     OffscreenCanvas, OffscreenCanvasRenderingContext2d,
 };
 
-use super::state::{JPEG_QUALITY, MAX_EDGE, THUMB_EDGE, failure_text, fit};
+use super::state::{JPEG_QUALITY, Kind, MAX_EDGE, THUMB_EDGE, failure_text, fit};
 use crate::api::{RawRequest, TokenSource, fetch_raw};
 use crate::extras::mount::HostToken;
 
@@ -25,30 +28,40 @@ const UPLOAD_TIMEOUT_MS: u32 = 120_000;
 /// Waits before retrying an upload the network dropped.
 const RETRY_DELAYS_MS: [i32; 2] = [1_000, 4_000];
 
-/// Attaches `file` as photo `id`, drawing its thumbnail into `thumb`.
-/// Runs in the extras module, for [`super::preview::attach`].
+/// Attaches `file`, a `kind`, as attachment `id`, drawing a photo's
+/// thumbnail into `thumb`. Runs in the extras module, for
+/// [`super::preview::attach`].
 ///
 /// # Errors
 ///
-/// What to tell the user: the file is not an image the browser can
-/// decode, or the upload failed.
+/// What to tell the user: the upload failed.
 pub async fn attach(
     id: &AttachmentId,
     file: &File,
+    kind: &Kind,
     thumb: Option<&HtmlCanvasElement>,
 ) -> Result<(), String> {
-    let unreadable = |error: JsValue| {
-        crate::platform::log_error("could not read the photo", &error);
-        "That file isn't a photo this browser can read.".to_owned()
-    };
-    let bitmap = decode(file).await.map_err(unreadable)?;
+    if kind.is_photo() {
+        match photo_jpeg(file, thumb).await {
+            Ok(jpeg) => return upload(id, &jpeg, None).await,
+            Err(error) => {
+                crate::platform::log_error("could not read the photo; sending the file", &error);
+            }
+        }
+    }
+    upload(id, file, Some(&file.name())).await
+}
+
+/// `file` decoded, its thumbnail drawn into `thumb`, and shrunk to a JPEG.
+async fn photo_jpeg(file: &File, thumb: Option<&HtmlCanvasElement>) -> Result<Blob, JsValue> {
+    let bitmap = decode(file).await?;
     // The thumbnail is a nicety: a failure there never stops the upload.
     if let Some(Err(error)) = thumb.map(|thumb| draw_thumb(&bitmap, thumb)) {
         crate::platform::log_error("could not draw the thumbnail", &error);
     }
     let jpeg = shrink(&bitmap).await;
     bitmap.close();
-    upload(id, &jpeg.map_err(unreadable)?).await
+    jpeg
 }
 
 async fn decode(file: &File) -> Result<ImageBitmap, JsValue> {
@@ -117,15 +130,28 @@ async fn shrink(bitmap: &ImageBitmap) -> Result<Blob, JsValue> {
     JsFuture::from(blob).await?.dyn_into()
 }
 
-/// Sends `jpeg` as photo `id`, retrying a dropped connection: the id is
-/// the idempotency key, so a retry after a lost reply is harmless.
-async fn upload(id: &AttachmentId, jpeg: &Blob) -> Result<(), String> {
-    let body: JsValue = jpeg.into();
-    let headers = [
-        ("Content-Type", "image/jpeg"),
+/// Sends `body` as attachment `id`: a JPEG photo, or the file `name`
+/// names. Retries a dropped connection: the id is the idempotency key, so
+/// a retry after a lost reply is harmless.
+async fn upload(id: &AttachmentId, body: &Blob, name: Option<&str>) -> Result<(), String> {
+    let photo = name.is_none();
+    let encoded = name.map(|name| String::from(js_sys::encode_uri_component(name)));
+    let body: JsValue = body.into();
+    let mut headers = vec![
+        (
+            "Content-Type",
+            if photo {
+                "image/jpeg"
+            } else {
+                "application/octet-stream"
+            },
+        ),
         ("Accept", "application/json"),
         (IDEMPOTENCY_KEY_HEADER, id.as_str()),
     ];
+    if let Some(encoded) = &encoded {
+        headers.push((ATTACHMENT_NAME_HEADER, encoded));
+    }
     let mut delays = RETRY_DELAYS_MS.into_iter();
     loop {
         let token = HostToken.current();
@@ -146,14 +172,14 @@ async fn upload(id: &AttachmentId, jpeg: &Blob) -> Result<(), String> {
                 {
                     HostToken.unauthorized(token);
                 }
-                return Err(failure_text(Some(response.status)).to_owned());
+                return Err(failure_text(Some(response.status), photo).to_owned());
             }
             Err(error) => {
                 if let Some(delay) = delays.next() {
                     crate::pair::scanner::sleep(delay).await;
                 } else {
-                    crate::platform::log_error("could not upload the photo", &error);
-                    return Err(failure_text(None).to_owned());
+                    crate::platform::log_error("could not upload the attachment", &error);
+                    return Err(failure_text(None, photo).to_owned());
                 }
             }
         }

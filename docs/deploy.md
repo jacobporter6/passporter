@@ -317,7 +317,7 @@ tail -f ~/.local/state/passporter/audit.jsonl     # every action a phone sent
 | `…/state/passporter/admin.sock` | `0600` | how `passporter pair` / `devices` reach the running bridge |
 | `…/state/passporter/push-subscriptions.json` | `0600` | push subscriptions per device |
 | `…/state/passporter/audio/` | `0700` | dictation clips (see Transcription) |
-| `…/state/passporter/attachments/` | `0700` | photos sent with prompts, re-encoded without metadata, `0600` each (see Photo attachments) |
+| `…/state/passporter/attachments/` | `0700` | photos (re-encoded without metadata) and files sent with prompts, `0600` each (see Attachments) |
 
 
 ### Pairing and devices
@@ -644,11 +644,11 @@ healthy quick-start deployment reports no failures; whisper and push show
 `off` until you set them up. An MVP-mode deployment warns about the listen
 address, the static token and the missing HTTPS.
 
-## Photo attachments
+## Attachments
 
-The composer's camera button sends a photo with a prompt (a screenshot of
-an error, a board on the bench). Nothing to configure: the defaults are
-fixed in `AttachmentSettings` (`crates/bridge/src/attachments/mod.rs`).
+The composer's paperclip sends a photo or any file with a prompt (a
+screenshot of an error, a PDF, a log). Nothing to configure: the defaults
+are fixed in `AttachmentSettings` (`crates/bridge/src/attachments/mod.rs`).
 
 ### How a photo flows
 
@@ -663,23 +663,40 @@ fixed in `AttachmentSettings` (`crates/bridge/src/attachments/mod.rs`).
    EXIF orientation, shrinks anything over 4096 px and encodes the pixels
    afresh: JPEG for photos, PNG for PNGs and anything with transparency.
    EXIF, GPS, XMP, ICC profiles and comments are never written. Answers
-   `201` with `{attachmentId, mediaType, bytes, width, height}`; the same
+   `201` with `{attachmentId, bytes, mediaType, width, height}`; the same
    upload again is `200` with the same answer; another device's id, or
    other bytes under the same id, `409`.
 3. Send queues the prompt in the outbox as usual, with
    `"attachments": ["<uuid>"]` in its payload. The bridge checks every id
    belongs to the sending device and still exists (`422`
    `unknown_attachment` otherwise), audits the prompt (the attachment's id,
-   type and size; never its path or pixels) and types the text followed by
-   one line per photo:
+   type and size; never its path, name or contents) and types one line
+   per attachment, then the text (last, so the Enter that submits it never lands on Claude
+   Code's `@` file completion):
 
    ```text
-   What is this error?
-
    Attached image: @/home/you/.local/state/passporter/attachments/<uuid>.jpg
+
+   What is this error?
    ```
 
-### How agents see the photo
+### How a file flows
+
+Anything the phone can't treat as a photo goes as a file:
+
+1. `POST /v1/attachments`, the raw bytes as the body, `Content-Type:
+   application/octet-stream`, `Idempotency-Key: <uuid>` and
+   `Attachment-Name: <name>` (the phone's file name, percent-encoded
+   UTF-8). Without a photo type or a name the upload is `415`.
+2. The bridge makes the name safe: the last path component, every
+   character other than a letter, digit, `.`, `-` or `_` as `_`, leading
+   dots dropped, at most 96 bytes keeping a short extension (`400` if
+   nothing usable is left). The bytes are stored as sent, `0600`, as
+   `<uuid>--<name>`, without decoding or inspecting them. Answers `201`
+   with `{attachmentId, bytes, name}`; replays and conflicts as for photos.
+3. A prompt naming it gets `Attached file: @/abs/path/<uuid>--<name>`.
+
+### How agents see an attachment
 
 The path is absolute and the files are `0600`, owned by the bridge's user,
 so an agent must run as that user (as herdr's agents do) to read them.
@@ -703,7 +720,7 @@ with a symlink.
 
 ### Limits and retention
 
-- 10 MiB per upload (`413` beyond it), two minutes to send it;
+- 25 MiB per upload (`413` beyond it), two minutes to send it;
 - 30 uploads per device per 10 minutes (`429` with `Retry-After`; replays
   are free);
 - at most 512 stored at once (`507` beyond it);

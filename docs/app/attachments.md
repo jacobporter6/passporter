@@ -1,5 +1,5 @@
 ---
-description: Sending a photo with a prompt. Shrunk on the phone, re-encoded on the bridge with every bit of metadata dropped, and handed to the agent as a file path.
+description: Sending a photo or any file with a prompt. Photos are shrunk on the phone and re-encoded on the bridge with every bit of metadata dropped; files go as they are. Either way the agent gets a file path.
 sidebar:
   order: 6
 sources:
@@ -8,10 +8,11 @@ sources:
   - crates/bridge/src/attachments/image.rs
 ---
 
-# Photo attachments
+# Attachments
 
-The composer's camera button sends a photo with a prompt: a screenshot of an
-error, a whiteboard, a board on the bench. Nothing to configure.
+The composer's paperclip sends a photo or a file with a prompt: a
+screenshot of an error, a whiteboard, a PDF datasheet, a log file, a CSV.
+Nothing to configure.
 
 ```mermaid
 sequenceDiagram
@@ -20,32 +21,42 @@ sequenceDiagram
   participant B as Bridge
   participant S as State dir (0600 files)
   participant A as Agent
-  Note over P: pick a photo<br/>shrink to 2048 px · JPEG
-  P->>B: POST /v1/attachments (Idempotency-Key)
-  Note over B: sniff the bytes · decode under limits<br/>apply orientation · re-encode<br/>drop EXIF, GPS, XMP, ICC, comments
-  B->>S: store ID.jpg or ID.png
-  B-->>P: 201 {attachmentId, width, height}
+  Note over P: photo: shrink to 2048 px · JPEG<br/>file: as it is
+  P->>B: POST /v1/attachments (Idempotency-Key, Attachment-Name for a file)
+  Note over B: photo: sniff · decode under limits · re-encode<br/>drop EXIF, GPS, XMP, ICC, comments<br/>file: make the name safe
+  B->>S: store ID.jpg, ID.png or ID--NAME
+  B-->>P: 201 {attachmentId, bytes, …}
   P->>B: POST /v1/actions prompt + attachments: [id]
   Note over B: id belongs to this device?<br/>audit (id, type, size)
-  B->>A: the text, then "Attached image: @PATH"
+  B->>A: "Attached image/file: @PATH", then the text
 ```
 
 ## Using it
 
-1. Tap the camera button and pick a photo, or take one.
-2. The thumbnail appears; the upload starts at once, while you type.
+1. Tap the paperclip and pick a photo or a file (or take a photo, where the
+   phone's picker offers the camera).
+2. A photo shows its thumbnail, a file its name; the upload starts at once,
+   while you type.
 3. Send. The prompt waits for the upload, then goes through the
-   [outbox](replies.md#the-outbox) like any other, naming the photo by id,
-   so a dead zone after the upload costs nothing.
+   [outbox](replies.md#the-outbox) like any other, naming the attachment by
+   id, so a dead zone after the upload costs nothing.
 
-Up to four photos per prompt.
+One attachment per message from the composer (the API takes up to four).
+A photo this phone's browser can't decode (HEIC on some phones) goes as a
+file, unshrunk.
 
 ## What the agent gets
 
-The bridge types your text, then one line per photo with the stored file's
-absolute path. **Claude Code** gets it as an `@` mention, which attaches the
-image to the message itself with no tool call or permission prompt. **Codex**
-gets the plain path and opens it with its `view_image` tool.
+The bridge types one line per attachment with the stored file's absolute
+path, then your text. **Claude Code** gets it as an `@` mention, which
+attaches an image to the message itself with no tool call or permission
+prompt; a text file is read in, a PDF read page by page, and anything else
+(a zip) is left to its tools. **Codex** gets the plain path and opens an
+image with its `view_image` tool, anything else with its shell.
+
+A file keeps its name, made safe (letters, digits, `.`, `-` and `_`; the
+rest become `_`), so its extension tells the agent what it is. Its contents
+are untrusted input to the agent like any web page it reads.
 
 Nothing is written into the agent's repository, so attachments never show
 in `git status`, and a hostile repository cannot redirect the bridge's
@@ -53,14 +64,16 @@ writes with a symlink.
 
 ## Privacy and limits
 
-- Anything that is not really a JPEG, PNG or WebP is refused, whatever it
+- A photo that is not really a JPEG, PNG or WebP is refused, whatever it
   claims to be. The pixels are encoded afresh: no camera metadata or
   location survives.
-- 10 MiB per upload, 30 uploads per device per 10 minutes, at most 512
+- A file is stored byte for byte: whatever metadata it carries (a PDF's
+  author, a document's revision history) reaches the agent.
+- 25 MiB per upload, 30 uploads per device per 10 minutes, at most 512
   stored at once.
-- Each photo is deleted 7 days after upload; a prompt naming it after that
-  is refused, and the phone says to attach it again.
-- Prompts with photos are refused from the car.
-- There is no way to read a photo back over the API.
+- Each attachment is deleted 7 days after upload; a prompt naming it after
+  that is refused, and the phone says to attach it again.
+- Prompts with attachments are refused from the car.
+- There is no way to read an attachment back over the API.
 
-Status codes and details: [Deploy › Photo attachments](../deploy.md#photo-attachments).
+Status codes and details: [Deploy › Attachments](../deploy.md#attachments).

@@ -147,7 +147,7 @@ POST /v1/actions                      → ActionResult       (the only mutating 
 POST /v1/agents/:id/car-reply         → CarReply           (Android Auto's utterance, mapped to an action by the bridge; §6.6)
 POST /v1/audio                        → { audioId }        (chunked/resumable upload)
 GET  /v1/audio/:id/transcript         → Transcript
-POST /v1/attachments                  → AttachmentReceipt  (one image; re-encoded, metadata stripped)
+POST /v1/attachments                  → AttachmentReceipt  (one photo, re-encoded and metadata stripped; or one named file, stored as sent)
 GET  /v1/projects                     → SpawnOptions       (project names an agent may start in: [spawn] projects, plus the git repos under projects_root)
 POST /v1/agents                       → SpawnResult        (start an agent in a project, by name only)
 POST /v1/projects                     → CreateProjectResult (opt-in: a new, empty git repo in projects_root, by name only)
@@ -389,8 +389,8 @@ Risks:     anything it flagged or skipped (failing tests, TODOs, assumptions)
     matched exactly (the screen parse alone, or a hook matching only the
     start of a cut command, is too unreliable to answer unseen),
     and plain prompts. *Always allow* and other elevated options, keys,
-    interrupts, runbooks, terminal commands (`!`, `/`, `#`) and photos are
-    unreachable from the car.
+    interrupts, runbooks, terminal commands (`!`, `/`, `#`) and attachments
+    are unreachable from the car.
   - **Origin from the token**: the car signs in with a session of scope
     `car`. The bridge derives every action's origin from the session's
     scope, never the body, and a car session reaches only the car-safe

@@ -9,8 +9,8 @@
 //!   triage, the summary-first thread, Summarise, option chips through
 //!   leaving and returning, versions, a new agent and a runbook.
 //! - [`phone_secure`]: the same app on a secure origin, where the mic
-//!   exists: a suggested reply, dictation through the dock mic, a photo and
-//!   terminal mode.
+//!   exists: a suggested reply, dictation through the dock mic, a photo, a
+//!   file and terminal mode.
 
 use std::path::{Path, PathBuf};
 
@@ -642,8 +642,8 @@ const PHOTO_PROMPT: &str = "What is on this board?";
 /// A photo from the composer: a picture drawn in the page is handed to
 /// the attach button's file input (as the phone's picker would), its
 /// preview shows it uploading and then attached while Send waits, and
-/// Send delivers the typed words to the agent with a line naming the
-/// stored file, which is a JPEG in the bridge's private attachments dir.
+/// Send delivers a line naming the stored file, a JPEG in the bridge's
+/// private attachments dir, then the typed words.
 async fn photo(page: &Page<'_>, bridge: &Bridge, herdr: &FakeHerdr, state_dir: &Path) {
     type_draft(page, PHOTO_PROMPT).await;
     page.eval(
@@ -690,25 +690,9 @@ async fn photo(page: &Page<'_>, bridge: &Bridge, herdr: &FakeHerdr, state_dir: &
     )
     .await;
     click(page, ".send-button").await;
-    until(bridge, "the photo prompt reaches the agent", || {
-        herdr
-            .prompted()
-            .iter()
-            .any(|p| p.text.starts_with(PHOTO_PROMPT))
-    })
-    .await;
-    let sent = herdr
-        .prompted()
-        .into_iter()
-        .find(|p| p.text.starts_with(PHOTO_PROMPT))
-        .map(|p| p.text)
-        .unwrap_or_default();
+    let sent = sent_with(bridge, herdr, PHOTO_PROMPT).await;
     let dir = std::fs::canonicalize(state_dir.join("attachments")).expect("attachments dir");
-    let (words, line) = sent
-        .split_once("\n\nAttached image: ")
-        .expect("an attachment line");
-    assert_eq!(words, PHOTO_PROMPT);
-    let path = PathBuf::from(line.trim_start_matches('@'));
+    let path = attached_path(&sent, "Attached image: ", PHOTO_PROMPT);
     assert!(
         path.starts_with(&dir) && path.extension().is_some_and(|e| e == "jpg"),
         "names a stored JPEG: {sent}"
@@ -719,6 +703,92 @@ async fn photo(page: &Page<'_>, bridge: &Bridge, herdr: &FakeHerdr, state_dir: &
         bridge.audit().contains("\"attachments\":[{\"id\""),
         "the audit lists the attachment\n{}",
         bridge.audit()
+    );
+    expect(
+        page,
+        bridge,
+        "!document.querySelector('.attach-preview') \
+         && document.querySelector('#reply-text')?.value === ''",
+        "the composer is empty again",
+    )
+    .await;
+}
+
+/// The prompt ending in `words` once it reaches the agent.
+async fn sent_with(bridge: &Bridge, herdr: &FakeHerdr, words: &str) -> String {
+    until(
+        bridge,
+        "the prompt with the attachment reaches the agent",
+        || herdr.prompted().iter().any(|p| p.text.ends_with(words)),
+    )
+    .await;
+    herdr
+        .prompted()
+        .into_iter()
+        .find(|p| p.text.ends_with(words))
+        .map(|p| p.text)
+        .unwrap_or_default()
+}
+
+/// The path `sent` names after `label`, checking the typed `words` come
+/// after it (last, so Claude Code's `@` completion never takes the Enter).
+fn attached_path(sent: &str, label: &str, words: &str) -> PathBuf {
+    let (line, typed) = sent.split_once("\n\n").expect("a line, then the words");
+    assert_eq!(typed, words, "{sent}");
+    let path = line.strip_prefix(label).expect("an attachment line");
+    PathBuf::from(path.trim_start_matches('@'))
+}
+
+/// What the file scenario types with its file.
+const FILE_PROMPT: &str = "Summarise these notes";
+
+/// A file from the composer: a text file handed to the same input shows
+/// its icon and name (no thumbnail), uploads as it is, and Send names the
+/// stored copy, its bytes untouched and its name kept, then the words.
+async fn file(page: &Page<'_>, bridge: &Bridge, herdr: &FakeHerdr, state_dir: &Path) {
+    type_draft(page, FILE_PROMPT).await;
+    page.eval(
+        "(() => {
+            const input = document.querySelector('.attach-button input[type=file]');
+            const files = new DataTransfer();
+            files.items.add(new File(['line one\\nline two\\n'], 'meeting notes.txt', { type: 'text/plain' }));
+            input.files = files.files;
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+            return true;
+        })()",
+    )
+    .await
+    .expect("picks a file");
+    expect(
+        page,
+        bridge,
+        &visible(".attach-status", "meeting notes.txt attached", true),
+        "the file uploads",
+    )
+    .await;
+    expect(
+        page,
+        bridge,
+        "!document.querySelector('.attach-preview canvas') \
+         && !!document.querySelector('.attach-thumb svg')",
+        "a file shows an icon, not a thumbnail",
+    )
+    .await;
+    click(page, ".send-button").await;
+    let sent = sent_with(bridge, herdr, FILE_PROMPT).await;
+    let path = attached_path(&sent, "Attached file: ", FILE_PROMPT);
+    let dir = std::fs::canonicalize(state_dir.join("attachments")).expect("attachments dir");
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    assert!(
+        path.starts_with(&dir) && name.ends_with("--meeting_notes.txt"),
+        "names the stored file under its safe name: {sent}"
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("the file the agent is pointed at"),
+        b"line one\nline two\n"
     );
     expect(
         page,
@@ -848,6 +918,7 @@ async fn phone_secure() {
     connect_secure(&page, &rig).await;
     app_dictation(&page, bridge).await;
     photo(&page, bridge, &rig.herdr, &rig.state_dir).await;
+    file(&page, bridge, &rig.herdr, &rig.state_dir).await;
     command_from_message(&page, bridge, &rig.herdr).await;
     assert_eq!(rig.whisper.served(), 1, "the take was transcribed once");
     rig.assert_no_problems();
