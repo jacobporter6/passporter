@@ -716,9 +716,11 @@ async fn photo(page: &Page<'_>, bridge: &Bridge, herdr: &FakeHerdr, state_dir: &
 
 /// The prompt ending in `words` once it reaches the agent.
 async fn sent_with(bridge: &Bridge, herdr: &FakeHerdr, words: &str) -> String {
-    until(bridge, "the prompt with the attachment reaches the agent", || {
-        herdr.prompted().iter().any(|p| p.text.ends_with(words))
-    })
+    until(
+        bridge,
+        "the prompt with the attachment reaches the agent",
+        || herdr.prompted().iter().any(|p| p.text.ends_with(words)),
+    )
     .await;
     herdr
         .prompted()
@@ -776,7 +778,10 @@ async fn file(page: &Page<'_>, bridge: &Bridge, herdr: &FakeHerdr, state_dir: &P
     let sent = sent_with(bridge, herdr, FILE_PROMPT).await;
     let path = attached_path(&sent, "Attached file: ", FILE_PROMPT);
     let dir = std::fs::canonicalize(state_dir.join("attachments")).expect("attachments dir");
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
     assert!(
         path.starts_with(&dir) && name.ends_with("--meeting_notes.txt"),
         "names the stored file under its safe name: {sent}"
