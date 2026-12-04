@@ -40,7 +40,7 @@ version.
 | GET | `/v1/agents/:id/suggestions` | session | Short replies to a question at the end of an idle or done agent's last finished turn, offered as chips (a tap sends one; never sent without a tap). |
 | GET | `/v1/agents/:id/thread` | session | The agent's thread after `since`, with its session's recent turn headlines. |
 | GET | `/v1/agents/:id/tldr` | session | Without `turn`, the latest finished turn's TL;DR, which only a long turn has. |
-| POST | `/v1/attachments` | session | Photo attachments (design §5, protocol `attachment`): `POST /v1/attachments` stores one image for the device that sent it, and a prompt naming it gets a line pointing the agent at the file. |
+| POST | `/v1/attachments` | session | Attachments (design §5, protocol `attachment`): `POST /v1/attachments` stores one photo or file for the device that sent it, and a prompt naming it gets a line pointing the agent at the file. |
 | POST | `/v1/audio` | session | With a JSON `NewUpload` declares a clip: `201` and its `UploadStatus` (`200` if the phone's own `audioId` was declared before, so a lost reply is harmless; a clip whose transcription failed is queued again). |
 | GET | `/v1/audio/:id` | session | The status, for resuming after a restart. |
 | PATCH | `/v1/audio/:id` | session | With `Upload-Offset: <n>` and raw bytes appends a chunk at `n`: `200` and the new status. |

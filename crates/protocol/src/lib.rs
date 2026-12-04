@@ -80,7 +80,8 @@ pub use action::{
 };
 pub use agent::{Agent, AgentKind, AgentStatus, MAX_ASK_CHARS};
 pub use attachment::{
-    AttachmentReceipt, Attachments, IDEMPOTENCY_KEY_HEADER, ImageType, MAX_ATTACHMENTS,
+    ATTACHMENT_NAME_HEADER, AttachmentContent, AttachmentReceipt, Attachments, FileName,
+    IDEMPOTENCY_KEY_HEADER, ImageType, MAX_ATTACHMENTS, MAX_FILE_NAME_BYTES,
 };
 pub use audio::{AudioFailure, ClipState, NewUpload, UploadStatus};
 pub use auth::{
@@ -122,8 +123,8 @@ pub use runbook::{
 };
 pub use screen::{AgentScreen, MAX_SCREEN_LINES, StreamAuth};
 pub use spawn::{
-    CreateProjectRequest, CreateProjectResult, MAX_PROJECT_NAME_LEN, ProjectName, SpawnKind,
-    SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult,
+    CreateProjectRequest, CreateProjectResult, MAX_PROJECT_NAME_LEN, ProjectName, ProjectTemplate,
+    SpawnKind, SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult,
 };
 pub use status_line::{MAX_STATUS_LINE_CHARS, StatusLine};
 pub use suggestion::{MAX_SUGGESTION_CHARS, MAX_SUGGESTIONS, SuggestionRejected, suggestion};

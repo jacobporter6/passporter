@@ -325,7 +325,7 @@ pub const fn refusal_text(reason: RefusalReason) -> &'static str {
         RefusalReason::IdempotencyConflict => "This decision was already used for something else.",
         RefusalReason::InvalidAction => "The bridge couldn't accept that. Try rewording it.",
         RefusalReason::UnknownAttachment => {
-            "The photo is no longer on the bridge. Attach it again."
+            "The attachment is no longer on the bridge. Attach it again."
         }
         RefusalReason::Other => "The bridge refused this.",
     }

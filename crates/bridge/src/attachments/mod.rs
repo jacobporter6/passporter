@@ -1,17 +1,19 @@
-//! Photo attachments (design §5, protocol `attachment`): `POST
-//! /v1/attachments` stores one image for the device that sent it, and a
-//! prompt naming it gets a line pointing the agent at the file.
+//! Attachments (design §5, protocol `attachment`): `POST /v1/attachments`
+//! stores one photo or file for the device that sent it, and a prompt
+//! naming it gets a line pointing the agent at the file.
 //!
 //! # Upload
 //!
-//! The body is the raw image, its id the `Idempotency-Key` header (a UUID
-//! the phone picks). In order: the id (400) → the declared type must be
-//! JPEG, PNG or WebP (415) → the idempotency check (the same device and
+//! The body is the raw bytes, its id the `Idempotency-Key` header (a UUID
+//! the phone picks). In order: the id (400) → what it is: a photo if the
+//! declared type is JPEG, PNG or WebP; otherwise a file, which must name
+//! itself in the `Attachment-Name` header (415 without one, 400 if nothing
+//! of the name is usable) → the idempotency check (the same device and
 //! bytes replay `200` with the stored receipt; another device's id, or
 //! other bytes under the same id, are `409`; an upload of the id still
 //! under way is `429`) → the store cap (507) → the per-device rate limit
-//! (429 with `Retry-After`; replays never count) → a decode slot, waited
-//! for ([`AttachmentSettings::max_decodes`] at once; 503 with
+//! (429 with `Retry-After`; replays never count) → for a photo, a decode
+//! slot, waited for ([`AttachmentSettings::max_decodes`] at once; 503 with
 //! `Retry-After` after [`AttachmentSettings::decode_wait`]) → the bytes
 //! are sniffed (415 unless they *are* a JPEG, PNG or WebP, whatever the
 //! header said) and decoded under limits (422) and re-encoded
@@ -22,22 +24,35 @@
 //! ([`AttachmentSettings::max_upload_bytes`]) is enforced before the
 //! handler runs (413).
 //!
-//! The image is never served back: there is no `GET`. It is untrusted
-//! input that only ever reaches the agent as a file path.
+//! A file skips the decode: its bytes are stored as sent, under
+//! `<id>--<name>`, the name made safe ([`FileName::from_upload`]: one path
+//! component of letters, digits, `.`, `-` and `_`), so its extension tells
+//! the agent what it is.
+//!
+//! Nothing is ever served back: there is no `GET`. An attachment is
+//! untrusted input that only ever reaches the agent as a file path.
 //!
 //! # Prompts
 //!
 //! A prompt's `attachments` must all belong to the sending device and
 //! still exist ([`Attachments::resolve`]; otherwise `unknown_attachment`).
-//! Each adds one line after the text ([`prompt_text`]), naming the file by
-//! its absolute path:
+//! Each adds one line before the text ([`prompt_text`]), naming the file by
+//! its absolute path (`Attached image:` for a photo, `Attached file:` for
+//! anything else):
 //!
 //! - Claude Code: `Attached image: @/abs/path.jpg`. An `@` mention attaches
 //!   the image to the message itself, with no tool call and no permission
 //!   prompt, wherever the file lives (checked with Claude Code 2.1.317).
+//!   Other files work the same way: a text file is read in, a PDF read
+//!   page by page, and anything else (a zip) is left to the agent's tools.
 //! - Codex and anything else: `Attached image: /abs/path.jpg`. Codex
-//!   (0.166) opens it with its `view_image` tool; its sandbox reads the
-//!   whole disk.
+//!   (0.166) opens an image with its `view_image` tool and other files
+//!   with its shell; its sandbox reads the whole disk.
+//!
+//! The lines go first so the typed prompt never ends in an `@` mention:
+//! Claude Code opens its file completion on one, and the Enter that should
+//! submit the prompt picks a completion instead, leaving the prompt unsent
+//! in the input box while herdr reports it delivered.
 //!
 //! The files live in the bridge's state dir, which agents running as the
 //! bridge's user can read.
@@ -62,7 +77,10 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use protocol::{AttachmentId, AttachmentReceipt, IDEMPOTENCY_KEY_HEADER, ImageType};
+use protocol::{
+    ATTACHMENT_NAME_HEADER, AttachmentContent, AttachmentId, AttachmentReceipt, FileName,
+    IDEMPOTENCY_KEY_HEADER,
+};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -80,10 +98,10 @@ pub const DIR: &str = "attachments";
 /// The `Retry-After` of an upload refused for want of a decode slot.
 const BUSY_RETRY: Duration = Duration::from_secs(5);
 
-/// Settings for photo attachments.
+/// Settings for attachments.
 #[derive(Debug, Clone)]
 pub struct AttachmentSettings {
-    /// Where images and their records live (`<state dir>/attachments`).
+    /// Where attachments and their records live (`<state dir>/attachments`).
     pub dir: PathBuf,
     /// Largest upload, in bytes (the route's body limit).
     pub max_upload_bytes: usize,
@@ -106,7 +124,7 @@ pub struct AttachmentSettings {
 }
 
 impl AttachmentSettings {
-    /// Defaults for `dir`: 10 MiB per upload with two minutes to send it,
+    /// Defaults for `dir`: 25 MiB per upload with two minutes to send it,
     /// 512 stored, 30 uploads per device per 10 minutes, kept 7 days and
     /// swept every 10 minutes; two decodes at a time, waited for up to 30
     /// seconds.
@@ -114,7 +132,7 @@ impl AttachmentSettings {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: dir.into(),
-            max_upload_bytes: 10 * 1024 * 1024,
+            max_upload_bytes: 25 * 1024 * 1024,
             upload_timeout: Duration::from_mins(2),
             max_stored: 512,
             rate: RateLimit {
@@ -133,9 +151,9 @@ impl AttachmentSettings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Attached {
     pub(crate) id: AttachmentId,
-    /// The image's absolute path.
+    /// The stored file's absolute path.
     pub(crate) path: PathBuf,
-    pub(crate) media_type: ImageType,
+    pub(crate) content: AttachmentContent,
     pub(crate) bytes: u64,
 }
 
@@ -167,6 +185,15 @@ pub struct Attachments {
     decodes: Arc<Semaphore>,
 }
 
+/// What an upload says it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Kind {
+    /// A photo: decoded and re-encoded.
+    Photo,
+    /// Any other file, stored as sent under this name.
+    File(FileName),
+}
+
 /// What an upload came to.
 #[derive(Debug, PartialEq, Eq)]
 enum Uploaded {
@@ -179,8 +206,12 @@ enum Uploaded {
 enum UploadError {
     #[error("the Idempotency-Key header must be a lowercase UUID")]
     BadId,
-    #[error("only JPEG, PNG and WebP images can be attached")]
+    #[error("the image is not a JPEG, PNG or WebP")]
     NotAnImage,
+    #[error("declare a JPEG, PNG or WebP photo, or name the file in the Attachment-Name header")]
+    Unnamed,
+    #[error("the Attachment-Name header must be a percent-encoded file name")]
+    BadName,
     #[error("this id belongs to another upload; choose another")]
     Conflict,
     #[error("this upload is still being stored; retry shortly")]
@@ -200,8 +231,8 @@ enum UploadError {
 impl UploadError {
     fn status(&self) -> StatusCode {
         match self {
-            Self::BadId => StatusCode::BAD_REQUEST,
-            Self::NotAnImage => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::BadId | Self::BadName => StatusCode::BAD_REQUEST,
+            Self::NotAnImage | Self::Unnamed => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::Conflict => StatusCode::CONFLICT,
             Self::InFlight | Self::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Full => StatusCode::INSUFFICIENT_STORAGE,
@@ -281,12 +312,13 @@ impl Attachments {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Stores `body` as `id` for `device` (see the module docs).
+    /// Stores `body`, a `kind`, as `id` for `device` (see the module docs).
     async fn upload(
         self: &Arc<Self>,
         device: &str,
         budget: &Budget,
         id: AttachmentId,
+        kind: Kind,
         body: Bytes,
     ) -> Result<Uploaded, UploadError> {
         let digest: [u8; 32] = Sha256::digest(&body).into();
@@ -314,20 +346,28 @@ impl Attachments {
             }
         };
         self.limit.check(budget).map_err(UploadError::RateLimited)?;
-        let slot = tokio::time::timeout(
-            self.settings.decode_wait,
-            Arc::clone(&self.decodes).acquire_owned(),
-        )
-        .await
-        .map_err(|_| UploadError::Busy)?
-        .map_err(|_| UploadError::Busy)?;
+        let slot = match kind {
+            Kind::Photo => Some(
+                tokio::time::timeout(
+                    self.settings.decode_wait,
+                    Arc::clone(&self.decodes).acquire_owned(),
+                )
+                .await
+                .map_err(|_| UploadError::Busy)?
+                .map_err(|_| UploadError::Busy)?,
+            ),
+            Kind::File(_) => None,
+        };
         let this = Arc::clone(self);
         let owner = device.to_owned();
         let stored_id = id.clone();
         let record = tokio::task::spawn_blocking(move || {
             // Held until the decode is over, even if the upload is dropped.
             let _slot = slot;
-            this.clean_and_save(&stored_id, owner, &body)
+            match kind {
+                Kind::Photo => this.clean_and_save(&stored_id, owner, &body),
+                Kind::File(name) => this.save_file(&stored_id, owner, name, &body),
+            }
         })
         .await
         .map_err(|error| UploadError::Io(io::Error::other(error)))??;
@@ -357,14 +397,36 @@ impl Attachments {
         })?;
         let record = Record {
             owner,
-            media_type: clean.kind,
             bytes: clean.bytes.len() as u64,
-            width: clean.width,
-            height: clean.height,
             created_ms: unix_ms(SystemTime::now()),
+            content: AttachmentContent::Image {
+                media_type: clean.kind,
+                width: clean.width,
+                height: clean.height,
+            },
         };
         self.store
             .save(id, &record, &clean.bytes)
+            .map_err(UploadError::Io)?;
+        Ok(record)
+    }
+
+    /// Stores `upload` as file `name`, its bytes as sent. Blocking.
+    fn save_file(
+        &self,
+        id: &AttachmentId,
+        owner: String,
+        name: FileName,
+        upload: &[u8],
+    ) -> Result<Record, UploadError> {
+        let record = Record {
+            owner,
+            bytes: upload.len() as u64,
+            created_ms: unix_ms(SystemTime::now()),
+            content: AttachmentContent::File { name },
+        };
+        self.store
+            .save(id, &record, upload)
             .map_err(UploadError::Io)?;
         Ok(record)
     }
@@ -382,8 +444,8 @@ impl Attachments {
             .map(|id| match inner.stored.get(id) {
                 Some(held) if held.record.owner == device => Ok(Attached {
                     id: id.clone(),
-                    path: self.store.image_path(id, held.record.media_type),
-                    media_type: held.record.media_type,
+                    path: self.store.data_path(id, &held.record.content),
+                    content: held.record.content.clone(),
                     bytes: held.record.bytes,
                 }),
                 _ => Err(id.clone()),
@@ -419,7 +481,7 @@ impl Attachments {
     pub fn sweep(&self, now: SystemTime) -> usize {
         let cutoff = unix_ms(now)
             .saturating_sub(u64::try_from(self.settings.retention.as_millis()).unwrap_or(u64::MAX));
-        let expired: Vec<(AttachmentId, ImageType)> = {
+        let expired: Vec<(AttachmentId, AttachmentContent)> = {
             let mut inner = self.lock();
             let ids: Vec<AttachmentId> = inner
                 .stored
@@ -430,12 +492,12 @@ impl Attachments {
             ids.into_iter()
                 .filter_map(|id| {
                     let held = inner.stored.remove(&id)?;
-                    Some((id, held.record.media_type))
+                    Some((id, held.record.content))
                 })
                 .collect()
         };
-        for (id, kind) in &expired {
-            if let Err(error) = self.store.remove(id, *kind) {
+        for (id, content) in &expired {
+            if let Err(error) = self.store.remove(id, content) {
                 tracing::warn!(%id, %error, "cannot delete an expired attachment");
             }
         }
@@ -449,22 +511,27 @@ fn unix_ms(at: SystemTime) -> u64 {
 }
 
 /// The text typed into the agent for a prompt of `text` with `attached`:
-/// the text, a blank line, then one line per image (see the module docs
-/// for why Claude gets an `@` mention). `kind` is herdr's agent kind.
+/// one line per attachment, a blank line, then the text (see the module docs
+/// for why Claude gets an `@` mention, and why the text comes last).
+/// `kind` is herdr's agent kind.
 pub(crate) fn prompt_text(text: &str, kind: Option<&str>, attached: &[Attached]) -> String {
-    let mut out = text.to_owned();
-    if attached.is_empty() {
-        return out;
-    }
-    out.push('\n');
+    let mut out = String::new();
     for attachment in attached {
         let path = attachment.path.display().to_string();
         // An `@` mention ends at whitespace, so a path with any falls back
         // to the plain form (which Claude reads with its Read tool).
         let mention = kind == Some("claude") && !path.contains(char::is_whitespace);
         let at = if mention { "@" } else { "" };
-        let _ = write!(out, "\nAttached image: {at}{path}");
+        let what = match attachment.content {
+            AttachmentContent::Image { .. } => "image",
+            AttachmentContent::File { .. } => "file",
+        };
+        let _ = writeln!(out, "Attached {what}: {at}{path}");
     }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(text);
     out
 }
 
@@ -483,28 +550,29 @@ pub(crate) async fn post(
     let Some(id) = id else {
         return UploadError::BadId.into_response();
     };
-    let declared = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    if !image::declared_ok(declared) {
-        return UploadError::NotAnImage.into_response();
-    }
+    let kind = match kind_of(&headers) {
+        Ok(kind) => kind,
+        Err(error) => return error.into_response(),
+    };
     let budget = Budget::of(&principal, client);
     let attachments = Arc::clone(&state.attachments);
     // In its own task, so a client hanging up cannot leave a half-stored
     // upload behind.
     let work = tokio::spawn(async move {
         attachments
-            .upload(&principal.device, &budget, id, body)
+            .upload(&principal.device, &budget, id, kind, body)
             .await
     });
     match work.await {
         Ok(Ok(Uploaded::New(receipt))) => {
+            let kind = match &receipt.content {
+                AttachmentContent::Image { media_type, .. } => media_type.media_type(),
+                AttachmentContent::File { .. } => "file",
+            };
             tracing::info!(
                 id = %receipt.attachment_id,
                 bytes = receipt.bytes,
-                media_type = receipt.media_type.media_type(),
+                kind,
                 "attachment stored"
             );
             (StatusCode::CREATED, Json(receipt)).into_response()
@@ -523,8 +591,33 @@ pub(crate) async fn post(
     }
 }
 
+/// What the upload's headers say it is: a photo if its declared type is
+/// one, otherwise the file its `Attachment-Name` names.
+fn kind_of(headers: &HeaderMap) -> Result<Kind, UploadError> {
+    let declared = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if image::declared_ok(declared) {
+        return Ok(Kind::Photo);
+    }
+    let raw = headers
+        .get(ATTACHMENT_NAME_HEADER)
+        .ok_or(UploadError::Unnamed)?
+        .to_str()
+        .map_err(|_| UploadError::BadName)?;
+    let name = percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .map_err(|_| UploadError::BadName)?;
+    FileName::from_upload(&name)
+        .map(Kind::File)
+        .map_err(|_| UploadError::BadName)
+}
+
 #[cfg(test)]
 mod tests {
+    use protocol::ImageType;
+
     use super::image::fixtures;
     use super::*;
 
@@ -561,8 +654,12 @@ mod tests {
         body: Bytes,
     ) -> Result<Uploaded, UploadError> {
         attachments
-            .upload(device, &budget(device), id(key), body)
+            .upload(device, &budget(device), id(key), Kind::Photo, body)
             .await
+    }
+
+    fn named(name: &str) -> Kind {
+        Kind::File(FileName::new(name).expect("name"))
     }
 
     #[tokio::test]
@@ -573,8 +670,14 @@ mod tests {
         else {
             panic!("a new upload");
         };
-        assert_eq!(receipt.media_type, ImageType::Jpeg);
-        assert_eq!((receipt.width, receipt.height), (32, 24));
+        assert_eq!(
+            receipt.content,
+            AttachmentContent::Image {
+                media_type: ImageType::Jpeg,
+                width: 32,
+                height: 24
+            }
+        );
         let stored = std::fs::read(tmp.path().join(format!("attachments/{A}.jpg"))).expect("file");
         assert_eq!(stored.len() as u64, receipt.bytes);
         assert!(!fixtures::contains(&stored, fixtures::PLANTED));
@@ -630,6 +733,92 @@ mod tests {
             upload(&attachments, PHONE, A, photo()).await,
             Ok(Uploaded::New(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn files_are_stored_as_sent_without_a_decode_slot() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let attachments = open(tmp.path(), |s| s.max_decodes = 1);
+        // Every decode slot is taken: a file never waits for one.
+        let _held = Arc::clone(&attachments.decodes)
+            .acquire_owned()
+            .await
+            .expect("slot");
+        let body = Bytes::from_static(b"%PDF-1.4 not really");
+        let new = attachments
+            .upload(PHONE, &budget(PHONE), id(A), named("a.pdf"), body.clone())
+            .await
+            .expect("stored");
+        let Uploaded::New(receipt) = new else {
+            panic!("a new upload");
+        };
+        assert_eq!(receipt.bytes, body.len() as u64);
+        let path = tmp.path().join(format!("attachments/{A}--a.pdf"));
+        assert_eq!(std::fs::read(&path).expect("file"), body);
+        let replay = attachments
+            .upload(PHONE, &budget(PHONE), id(A), named("a.pdf"), body)
+            .await
+            .expect("replay");
+        assert_eq!(replay, Uploaded::Replay(receipt));
+
+        let attached = attachments.resolve(PHONE, &[id(A)]).expect("resolves");
+        assert_eq!(
+            attached[0].path,
+            std::fs::canonicalize(&path).expect("path")
+        );
+        let reopened = open(tmp.path(), |_| {});
+        assert!(
+            reopened.resolve(PHONE, &[id(A)]).is_ok(),
+            "survives a restart"
+        );
+        let later = SystemTime::now() + reopened.settings().retention + Duration::from_secs(1);
+        assert_eq!(reopened.sweep(later), 1);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn headers_say_photo_or_file() {
+        let headers = |pairs: &[(&'static str, &str)]| {
+            let mut map = HeaderMap::new();
+            for (name, value) in pairs {
+                map.insert(*name, HeaderValue::from_str(value).expect("value"));
+            }
+            map
+        };
+        let kind = |pairs: &[(&'static str, &str)]| kind_of(&headers(pairs));
+        assert_eq!(
+            kind(&[("content-type", "image/jpeg")]).expect("photo"),
+            Kind::Photo
+        );
+        assert_eq!(
+            kind(&[
+                ("content-type", "application/pdf"),
+                (ATTACHMENT_NAME_HEADER, "Q3%20report%20(final).pdf"),
+            ])
+            .expect("file"),
+            named("Q3_report_final_.pdf")
+        );
+        assert_eq!(
+            kind(&[(ATTACHMENT_NAME_HEADER, "%C3%9Cbersicht.md")]).expect("utf-8"),
+            named("Übersicht.md")
+        );
+        assert_eq!(
+            kind(&[(ATTACHMENT_NAME_HEADER, "..%2F..%2Fetc%2Fpasswd")]).expect("file"),
+            named("passwd")
+        );
+        let status = |pairs: &[(&'static str, &str)]| kind(pairs).expect_err("refused").status();
+        assert_eq!(
+            status(&[("content-type", "application/pdf")]),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        assert_eq!(
+            status(&[(ATTACHMENT_NAME_HEADER, "..")]),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(&[(ATTACHMENT_NAME_HEADER, "%FF.txt")]),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]
@@ -733,27 +922,41 @@ mod tests {
         let attached = |path: &str| Attached {
             id: id(A),
             path: PathBuf::from(path),
-            media_type: ImageType::Jpeg,
+            content: AttachmentContent::Image {
+                media_type: ImageType::Jpeg,
+                width: 1,
+                height: 1,
+            },
             bytes: 1,
         };
         let one = [attached("/state/attachments/a.jpg")];
         assert_eq!(
             prompt_text("What is this?", Some("claude"), &one),
-            "What is this?\n\nAttached image: @/state/attachments/a.jpg"
+            "Attached image: @/state/attachments/a.jpg\n\nWhat is this?"
         );
         assert_eq!(
             prompt_text("What is this?", Some("codex"), &one),
-            "What is this?\n\nAttached image: /state/attachments/a.jpg"
+            "Attached image: /state/attachments/a.jpg\n\nWhat is this?"
         );
         assert_eq!(prompt_text("plain", Some("claude"), &[]), "plain");
         let two = [attached("/s/a.jpg"), attached("/my state/b.png")];
         assert_eq!(
             prompt_text("Compare", Some("claude"), &two),
-            "Compare\n\nAttached image: @/s/a.jpg\nAttached image: /my state/b.png"
+            "Attached image: @/s/a.jpg\nAttached image: /my state/b.png\n\nCompare"
         );
         assert_eq!(
             prompt_text("x", None, &one),
-            "x\n\nAttached image: /state/attachments/a.jpg"
+            "Attached image: /state/attachments/a.jpg\n\nx"
+        );
+        let pdf = Attached {
+            content: AttachmentContent::File {
+                name: FileName::new("a.pdf").expect("name"),
+            },
+            ..attached("/s/x--a.pdf")
+        };
+        assert_eq!(
+            prompt_text("Summarise", Some("claude"), &[pdf]),
+            "Attached file: @/s/x--a.pdf\n\nSummarise"
         );
     }
 }

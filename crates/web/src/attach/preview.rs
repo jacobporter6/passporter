@@ -1,6 +1,7 @@
-//! The extras module's preview of the composer's photo: its thumbnail,
-//! the upload's progress and a remove button, drawn into the slot the
-//! page hands over ([`super::view::Attach`]). One photo at a time.
+//! The extras module's preview of the composer's attachment: a photo's
+//! thumbnail (or a file's icon and name), the upload's progress and a
+//! remove button, drawn into the slot the page hands over
+//! ([`super::view::Attach`]). One attachment at a time.
 
 use core::cell::RefCell;
 
@@ -10,7 +11,7 @@ use protocol::AttachmentId;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{File, HtmlCanvasElement, HtmlElement};
 
-use super::state::Phase;
+use super::state::{Kind, Phase};
 use super::upload;
 use crate::extras::mount::Mounted;
 use crate::ui::icons::{self, Icon};
@@ -26,8 +27,9 @@ thread_local! {
     static PREVIEW: RefCell<Option<Preview>> = const { RefCell::new(None) };
 }
 
-/// Draws photo `id`'s preview in `slot` (replacing any other), then
-/// shrinks and uploads `file`. `removed` is called if the user removes it.
+/// Draws attachment `id`'s preview in `slot` (replacing any other), then
+/// uploads `file` (a photo shrunk first). `removed` is called if the user
+/// removes it.
 ///
 /// # Errors
 ///
@@ -39,6 +41,9 @@ pub async fn attach(
     removed: Function,
 ) -> Result<(), String> {
     clear();
+    let kind = Kind::of(&file.type_(), &file.name());
+    let photo = kind.is_photo();
+    let label = kind.clone();
     let phase = RwSignal::new(Phase::Uploading);
     let remove = move |_| {
         let _ = removed.call0(&JsValue::NULL);
@@ -50,11 +55,15 @@ pub async fn attach(
             view! {
                 <div class=move || phase.with(Phase::class)>
                     <div class="attach-thumb">
-                        <canvas aria-hidden="true"></canvas>
+                        {if photo {
+                            view! { <canvas aria-hidden="true"></canvas> }.into_any()
+                        } else {
+                            view! { <Icon paths=icons::FILE /> }.into_any()
+                        }}
                         <span class="spinner" aria-hidden="true"></span>
                     </div>
-                    <p class="attach-status" role="status">{move || phase.with(|p| p.status().to_owned())}</p>
-                    <button type="button" class="icon-button" aria-label="Remove photo" on:click=remove>
+                    <p class="attach-status" role="status">{move || phase.with(|p| p.status(&label))}</p>
+                    <button type="button" class="icon-button" aria-label="Remove attachment" on:click=remove>
                         <Icon paths=icons::CLOSE />
                     </button>
                 </div>
@@ -73,7 +82,7 @@ pub async fn attach(
         phase,
         _view: view,
     }));
-    let outcome = upload::attach(&id, &file, thumb.as_ref()).await;
+    let outcome = upload::attach(&id, &file, &kind, thumb.as_ref()).await;
     PREVIEW.with_borrow(|preview| {
         if let Some(preview) = preview.as_ref().filter(|p| p.id == id) {
             preview.phase.set(
