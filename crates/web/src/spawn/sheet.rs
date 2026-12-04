@@ -223,6 +223,30 @@ pub fn next(outcome: Result<SpawnResult, ApiError>) -> Next {
     }
 }
 
+/// How many projects the sheet lists before "More": the bridge sends them
+/// most recently worked on first, so these are the likely picks.
+pub const SHORT_LIST: usize = 5;
+
+/// The projects to list as chips, and how many "More" would add. Folded,
+/// the first [`SHORT_LIST`], plus the picked one if it is further down (a
+/// reopened sheet's pending request must still show what it sends).
+#[must_use]
+pub fn shown_projects(
+    all: &[ProjectName],
+    picked: Option<&ProjectName>,
+    expanded: bool,
+) -> (Vec<ProjectName>, usize) {
+    if expanded || all.len() <= SHORT_LIST {
+        return (all.to_vec(), 0);
+    }
+    let mut shown = all[..SHORT_LIST].to_vec();
+    if let Some(picked) = picked.filter(|p| !shown.contains(p) && all.contains(p)) {
+        shown.push(picked.clone());
+    }
+    let hidden = all.len() - shown.len();
+    (shown, hidden)
+}
+
 /// The name typed for a new project, as the bridge will take it:
 /// trimmed and lowercased (phone keyboards capitalize), else why not.
 pub fn project_name(typed: &str) -> Result<ProjectName, &'static str> {
@@ -285,7 +309,26 @@ mod tests {
             projects: projects.iter().map(|p| name(p)).collect(),
             kinds: kinds.to_vec(),
             can_create: false,
+            templates: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_short_list_is_the_first_five_plus_whatever_is_picked() {
+        let few: Vec<ProjectName> = ["a", "b", "c"].map(name).to_vec();
+        assert_eq!(shown_projects(&few, None, false), (few.clone(), 0));
+        let many: Vec<ProjectName> = ["a", "b", "c", "d", "e", "f", "g", "h"].map(name).to_vec();
+        let (shown, hidden) = shown_projects(&many, None, false);
+        assert_eq!(shown, many[..SHORT_LIST]);
+        assert_eq!(hidden, 3);
+        // Picked further down: listed too, one fewer behind "More".
+        let (shown, hidden) = shown_projects(&many, Some(&name("g")), false);
+        assert_eq!(shown.last(), Some(&name("g")));
+        assert_eq!((shown.len(), hidden), (SHORT_LIST + 1, 2));
+        // Picked among the five, or not listed at all: nothing extra.
+        assert_eq!(shown_projects(&many, Some(&name("b")), false).1, 3);
+        assert_eq!(shown_projects(&many, Some(&name("zz")), false).1, 3);
+        assert_eq!(shown_projects(&many, None, true), (many.clone(), 0));
     }
 
     #[test]

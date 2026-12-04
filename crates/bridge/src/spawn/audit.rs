@@ -5,7 +5,9 @@
 //! prompt is truncated like an action's; project paths and herdr arguments
 //! come from the config and are not repeated.
 
-use protocol::{CreateProjectResult, ProjectName, SpawnRequest, SpawnResult, Timestamp};
+use protocol::{
+    CreateProjectResult, ProjectName, ProjectTemplate, SpawnRequest, SpawnResult, Timestamp,
+};
 use serde::Serialize;
 
 use crate::actions::audit::{Phase, excerpt};
@@ -74,18 +76,21 @@ pub(crate) struct ProjectEntry<'a> {
     /// Always `"project_create"`: tells these lines from spawns'.
     kind: &'static str,
     project: &'a str,
+    /// What it was made from ([`ProjectTemplate::as_str`]).
+    template: &'static str,
     /// The result's status (and refusal reason), for `result` lines.
     #[serde(skip_serializing_if = "Option::is_none")]
     outcome: Option<String>,
 }
 
 impl<'a> ProjectEntry<'a> {
-    /// A line for making `project` from `device`; `result` only for
-    /// [`Phase::Result`].
+    /// A line for making `project` from `template`, by `device`; `result`
+    /// only for [`Phase::Result`].
     pub(crate) fn new(
         phase: Phase,
         device: &'a str,
         project: &'a ProjectName,
+        template: ProjectTemplate,
         result: Option<&CreateProjectResult>,
     ) -> Self {
         Self {
@@ -94,6 +99,7 @@ impl<'a> ProjectEntry<'a> {
             device,
             kind: "project_create",
             project: project.as_str(),
+            template: template.as_str(),
             outcome: result.map(|result| match result {
                 CreateProjectResult::Created { .. } => "created".to_owned(),
                 CreateProjectResult::Refused { reason, .. } => {
@@ -186,12 +192,19 @@ mod tests {
     #[test]
     fn project_lines_name_the_project_and_never_a_path() {
         let name = ProjectName::new("garden").expect("name");
-        let line = serde_json::to_value(ProjectEntry::new(Phase::Execute, "dev", &name, None))
-            .expect("json");
+        let line = serde_json::to_value(ProjectEntry::new(
+            Phase::Execute,
+            "dev",
+            &name,
+            ProjectTemplate::Rust,
+            None,
+        ))
+        .expect("json");
         assert_eq!(line["phase"], "execute");
         assert_eq!(line["kind"], "project_create");
         assert_eq!(line["project"], "garden");
         assert_eq!(line["device"], "dev");
+        assert_eq!(line["template"], "rust");
         assert!(line.get("outcome").is_none());
         let created = CreateProjectResult::Created {
             project: name.clone(),
@@ -200,6 +213,7 @@ mod tests {
             Phase::Result,
             "dev",
             &name,
+            ProjectTemplate::Empty,
             Some(&created),
         ))
         .expect("json");
@@ -212,6 +226,7 @@ mod tests {
             Phase::Result,
             "dev",
             &name,
+            ProjectTemplate::Empty,
             Some(&exists),
         ))
         .expect("json");

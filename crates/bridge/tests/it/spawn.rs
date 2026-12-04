@@ -10,7 +10,8 @@ use bridge::config::{SpawnConfig, SpawnProject};
 use bridge::spawn::SpawnSettings;
 use herdr::{AgentSession, AgentStatus, Call, Herdr, PaneId, Target};
 use protocol::{
-    CreateProjectResult, ProjectName, SpawnKind, SpawnOptions, SpawnRefusal, SpawnResult,
+    CreateProjectResult, ProjectName, ProjectTemplate, SpawnKind, SpawnOptions, SpawnRefusal,
+    SpawnResult,
 };
 use serde_json::{Value, json};
 
@@ -30,8 +31,8 @@ struct Fixture {
     tmp: tempfile::TempDir,
 }
 
-/// A bridge whose allowlist has `web` and `api` (real folders) and `gone`
-/// (a missing one), and allows Claude only.
+/// A bridge whose allowlist has `web` and `api` (real folders, `web`
+/// worked on last) and `gone` (a missing one), and allows Claude only.
 async fn fixture() -> Fixture {
     fixture_with(|_| {}, |_| {}).await
 }
@@ -52,6 +53,8 @@ async fn fixture_in(
     std::fs::create_dir_all(&web).expect("project dir");
     let api = tmp.path().join("repos/api");
     std::fs::create_dir_all(&api).expect("project dir");
+    worked_at(&web, 300);
+    worked_at(&api, 200);
     let audit = tmp.path().join("state/audit.jsonl");
     let config = SpawnConfig {
         workspace: "passporter".to_owned(),
@@ -90,13 +93,36 @@ fn repo(dir: &std::path::Path) {
     std::fs::create_dir_all(dir.join(".git")).expect("repo");
 }
 
+/// Dates `dir` (and its `.git`, if any) `secs` after the epoch: when it
+/// was last worked on, as the bridge sees it.
+fn worked_at(dir: &std::path::Path, secs: u64) {
+    let at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+    for path in [dir.join(".git"), dir.to_owned()] {
+        if path.exists() {
+            std::fs::File::open(&path)
+                .and_then(|f| f.set_modified(at))
+                .expect("set time");
+        }
+    }
+}
+
+/// An executable script at `path` that runs `git init`, standing in for
+/// `cargo` or `uv`.
+fn fake_scaffolder(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, "#!/bin/sh\ngit init --quiet\n").expect("script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
 /// [`fixture`] plus a projects root, `git/`, holding the repository
-/// `garden`, a plain folder `plain` and a symlink `link` to a repository
-/// outside the root; `create` turns on making projects there.
+/// `garden` (worked on before `api`), a plain folder `plain` and a symlink
+/// `link` to a repository outside the root; `create` turns on making
+/// projects there.
 async fn rooted(create: bool, adjust: impl FnOnce(&mut SpawnSettings)) -> Fixture {
     let tmp = tempfile::tempdir().expect("tmp");
     let root = tmp.path().join("git");
     repo(&root.join("garden"));
+    worked_at(&root.join("garden"), 100);
     std::fs::create_dir_all(root.join("plain")).expect("plain folder");
     let outside = tmp.path().join("outside");
     repo(&outside);
@@ -219,7 +245,8 @@ async fn projects_lists_names_and_kinds_but_never_paths() {
     assert!(!response.body.contains("repos"), "{}", response.body);
     let options: SpawnOptions = serde_json::from_str(&response.body).expect("options");
     let names: Vec<&str> = options.projects.iter().map(ProjectName::as_str).collect();
-    assert_eq!(names, ["web", "gone", "api"]);
+    // Most recently worked on first; a missing folder never was.
+    assert_eq!(names, ["web", "api", "gone"]);
     assert_eq!(options.kinds, [SpawnKind::Claude]);
     let anonymous = f.bridge.http("GET", "/v1/projects", &[]).await;
     assert_eq!(anonymous.status, 401);
@@ -647,16 +674,17 @@ async fn a_first_prompt_gives_up_when_the_agent_never_settles() {
 #[tokio::test]
 async fn repositories_under_the_projects_root_are_offered_and_found_when_asked() {
     let f = rooted(false, |_| {}).await;
-    assert_eq!(f.projects().await, ["web", "gone", "api", "garden"]);
-    // A clone made while the bridge runs shows up without a restart.
+    assert_eq!(f.projects().await, ["web", "api", "garden", "gone"]);
+    // A clone made while the bridge runs shows up without a restart, first.
     repo(&f.root().join("almanac"));
     assert_eq!(
         f.projects().await,
-        ["web", "gone", "api", "almanac", "garden"]
+        ["almanac", "web", "api", "garden", "gone"]
     );
     let options: SpawnOptions =
         serde_json::from_str(&f.bridge.get_authed("/v1/projects").await.body).expect("options");
     assert!(!options.can_create, "off unless configured");
+    assert!(options.templates.is_empty(), "no templates without making");
 
     let (status, result) = f.post(&body(KEY1, "garden", "claude", None)).await;
     assert_eq!(status, 200, "{result:?}");
@@ -730,7 +758,7 @@ async fn the_phone_makes_a_new_repository_then_starts_an_agent_in_it() {
         }
     );
     assert!(f.root().join("fresh/.git").is_dir(), "git init ran");
-    assert!(f.projects().await.contains(&"fresh".to_owned()));
+    assert_eq!(f.projects().await[0], "fresh", "newest, so listed first");
     let (status, spawned) = f.post(&body(KEY1, "fresh", "claude", None)).await;
     assert_eq!(status, 200, "{spawned:?}");
 
@@ -744,7 +772,44 @@ async fn the_phone_makes_a_new_repository_then_starts_an_agent_in_it() {
     assert_eq!(lines[0]["phase"], "execute");
     assert_eq!(lines[0]["project"], "fresh");
     assert_eq!(lines[0]["device"], "test-device");
+    assert_eq!(lines[0]["template"], "empty");
     assert_eq!(lines[1]["outcome"], "created");
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn templates_are_offered_only_when_their_tool_is_there() {
+    let tools = tempfile::tempdir().expect("tools");
+    let cargo = tools.path().join("cargo");
+    fake_scaffolder(&cargo);
+    let missing_uv = tools.path().join("uv");
+    let f = rooted(true, move |spawn| {
+        spawn.init.cargo = cargo;
+        spawn.init.uv = missing_uv;
+    })
+    .await;
+    let options: SpawnOptions =
+        serde_json::from_str(&f.bridge.get_authed("/v1/projects").await.body).expect("options");
+    assert_eq!(options.templates, [ProjectTemplate::Rust]);
+
+    let (status, result) = f.create(r#"{"name":"seeds","template":"rust"}"#).await;
+    assert_eq!(status, 200, "{result:?}");
+    assert!(f.root().join("seeds/rust-toolchain.toml").is_file());
+    assert!(f.root().join("seeds/.git").is_dir());
+
+    // Python's tool is missing: refused before anything is made or audited.
+    let before = f.audit_lines().len();
+    let (status, result) = f.create(r#"{"name":"beans","template":"python"}"#).await;
+    assert_eq!(status, 400, "{result:?}");
+    assert!(
+        matches!(&result, CreateProjectResult::Refused { reason: SpawnRefusal::InvalidRequest, message } if message.contains("Python")),
+        "{result:?}"
+    );
+    assert!(!f.root().join("beans").exists());
+    assert_eq!(f.audit_lines().len(), before);
+    // Not a template at all.
+    let (status, _) = f.create(r#"{"name":"beans","template":"cobol"}"#).await;
+    assert_eq!(status, 400);
     f.bridge.stop().await.expect("clean stop");
 }
 

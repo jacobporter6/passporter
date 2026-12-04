@@ -3271,9 +3271,21 @@ details[open] > .tool-summary::before {
   display: none;
 }
 
-/* "New project…" sits under the project chips, as a chip of its own. */
+/* "More (n)" and "New project…" sit under the project chips, as chips
+   of their own; "More" reads as a link, not a pick. */
+.more-projects,
 .new-project-toggle {
   align-self: flex-start;
+}
+
+.more-projects {
+  margin-top: calc(-1 * var(--space-2));
+  border-color: transparent;
+  background: transparent;
+  color: var(--c-primary);
+}
+
+.new-project-toggle {
   border-style: dashed;
 }
 

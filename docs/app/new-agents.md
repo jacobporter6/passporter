@@ -69,7 +69,7 @@ projects_root = "/home/you/git"      # every git repo directly in here
 # projects = [                       # and folders elsewhere, by name
 #   { name = "web", path = "/srv/web" },
 # ]
-# create_projects = true             # offer "New project…" (git init in projects_root)
+# create_projects = true             # offer "New project…" (empty, Rust or Python, in projects_root)
 # workspace = "passporter"           # default; the herdr workspace (by label)
 # kinds = ["claude", "codex"]        # default
 ```

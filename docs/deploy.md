@@ -461,16 +461,32 @@ worktree's file), is a real folder rather than a symlink, and its name is a
 valid project name: `My_Repo` or a name over 20 characters is skipped, not
 renamed (list it under `projects` with a name of your choosing instead). A
 listed project of the same name wins, and at most 200 repositories are
-offered. Everything in the root becomes somewhere an agent may start, so
+offered.
+
+The phone lists projects most recently worked on first and shows five, with
+**More** for the rest. "Worked on" is the newest change git records in the
+repository (a commit, checkout or `git add`), from the phone or your desk,
+so there is nothing to keep or reset; a listed folder that is not a
+repository goes by its own modification time. Everything in the root becomes somewhere an agent may start, so
 keep only repositories you trust there.
 
 `create_projects = true` (it needs `projects_root`) adds **New project…** to
-the sheet: the phone sends a name, and the bridge makes
-`<projects_root>/<name>` and runs `git init` in it. It refuses a name that
+the sheet: the phone sends a name and what it starts with, and the bridge
+makes `<projects_root>/<name>` and sets it up with fixed commands:
+
+| Start with | Offered when | The bridge runs |
+|---|---|---|
+| Empty | always | `git init` |
+| Rust | `cargo` is on the bridge's `PATH` | writes `rust-toolchain.toml` (stable), then `cargo init --vcs git` |
+| Python | `uv` is on the bridge's `PATH` | `uv init --vcs git --no-workspace` |
+
+Each leaves a git repository with the tool's own `.gitignore`, nothing
+committed. `cargo init` joins a Cargo workspace above the root if there is
+one, so keep the root out of one. It refuses a name that
 anything in the root already has, never follows or replaces what is there,
 allows 10 new projects per hour per device, and writes each to the audit
-log (`"kind": "project_create"`) before making the folder. A failed
-`git init` removes the folder again.
+log (`"kind": "project_create"`, with its `template`) before making the
+folder. A failed setup removes the folder again.
 
 Each new agent gets its own unfocused tab in the `workspace` (created on
 first use), with its shell in the project folder. Once that shell is at its
