@@ -18,10 +18,10 @@ use protocol::{
     AllowedKey, AttachmentId, Attachments, AudioId, CarRefusal, ChoosePayload, Confidence,
     CreateProjectRequest, CreateProjectResult, FeedbackText, IdempotencyKey, InterruptPayload,
     KeySequence, KeysPayload, OptionId, Origin, PendingId, PendingInput, PendingKind,
-    PendingOption, PendingOptions, PendingSource, ProjectName, PromptPayload, PromptText,
-    RefusalReason, Risk, ScreenTail, Seq, SpawnKind, SpawnOptions, SpawnRefusal, SpawnRequest,
-    SpawnResult, StatusLine, StepUpReason, ThreadContent, ThreadCursor, ThreadEpoch, ThreadItem,
-    ThreadPage, Timestamp, Tldr, ToolStatus, Transcript, TurnHeadline, TurnIndex,
+    PendingOption, PendingOptions, PendingSource, ProjectName, ProjectTemplate, PromptPayload,
+    PromptText, RefusalReason, Risk, ScreenTail, Seq, SpawnKind, SpawnOptions, SpawnRefusal,
+    SpawnRequest, SpawnResult, StatusLine, StepUpReason, ThreadContent, ThreadCursor, ThreadEpoch,
+    ThreadItem, ThreadPage, Timestamp, Tldr, ToolStatus, Transcript, TurnHeadline, TurnIndex,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -496,11 +496,13 @@ fn golden_spawn() {
             projects: vec![ProjectName::new("passporter").unwrap()],
             kinds: SpawnKind::ALL.to_vec(),
             can_create: false,
+            templates: Vec::new(),
         },
         SpawnOptions {
             projects: Vec::new(),
             kinds: vec![SpawnKind::Claude],
             can_create: true,
+            templates: ProjectTemplate::SCAFFOLDED.to_vec(),
         },
     ];
     check(
@@ -532,9 +534,16 @@ fn golden_spawn() {
         include_str!("golden/spawn_result.json"),
         &results,
     );
-    let create_requests = vec![CreateProjectRequest {
-        name: ProjectName::new("garden-planner").unwrap(),
-    }];
+    let create_requests = vec![
+        CreateProjectRequest {
+            name: ProjectName::new("garden-planner").unwrap(),
+            template: ProjectTemplate::Empty,
+        },
+        CreateProjectRequest {
+            name: ProjectName::new("seed-sorter").unwrap(),
+            template: ProjectTemplate::Rust,
+        },
+    ];
     check(
         "project_create_request.json",
         include_str!("golden/project_create_request.json"),

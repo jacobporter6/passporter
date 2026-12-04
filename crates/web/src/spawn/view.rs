@@ -8,7 +8,7 @@ use core::cell::RefCell;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use protocol::{CreateProjectRequest, ProjectName, SpawnKind, SpawnOptions};
+use protocol::{CreateProjectRequest, ProjectName, ProjectTemplate, SpawnKind, SpawnOptions};
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::HtmlElement;
 
@@ -200,9 +200,12 @@ fn SpawnForm(options: SpawnOptions, form: RwSignal<Form>, phase: RwSignal<Phase>
     // A project made here joins the list without redrawing the rest (the
     // prompt's dictation keeps going).
     let projects = RwSignal::new(options.projects);
-    let new_project = options
-        .can_create
-        .then(|| view! { <NewProject projects=projects form=form phase=phase /> });
+    // The most recent few, until "More".
+    let expanded = RwSignal::new(false);
+    let templates = options.templates;
+    let new_project = options.can_create.then(|| {
+        view! { <NewProject projects=projects templates=templates form=form phase=phase /> }
+    });
     // One kind needs no picker: it is picked already.
     let kinds = (options.kinds.len() > 1).then(|| {
         choices(
@@ -214,8 +217,21 @@ fn SpawnForm(options: SpawnOptions, form: RwSignal<Form>, phase: RwSignal<Phase>
     });
     view! {
         {move || {
-            let listed = projects.get().into_iter().map(Choice::Project).collect();
-            choices("Project", listed, form, phase)
+            let (shown, hidden) = projects.with(|all| {
+                form.with(|f| sheet::shown_projects(all, f.project.as_ref(), expanded.get()))
+            });
+            let listed = shown.into_iter().map(Choice::Project).collect();
+            let more = (hidden > 0).then(|| view! {
+                <button
+                    type="button"
+                    class="option-chip more-projects"
+                    disabled=busy
+                    on:click=move |_| expanded.set(true)
+                >
+                    {format!("More ({hidden})")}
+                </button>
+            });
+            view! { {choices("Project", listed, form, phase)} {more} }
         }}
         {new_project}
         {kinds}
@@ -238,12 +254,14 @@ fn SpawnForm(options: SpawnOptions, form: RwSignal<Form>, phase: RwSignal<Phase>
     }
 }
 
-/// "New project…": a name, then Create, which makes an empty repository
-/// on the bridge (`POST /v1/projects`), lists it and picks it. Only the
-/// name is sent; the bridge decides where it goes.
+/// "New project…": a name and what it starts with, then Create, which
+/// makes a repository on the bridge (`POST /v1/projects`), lists it first
+/// (it is the newest) and picks it. Only the name and the template are
+/// sent; the bridge decides where it goes and how it is made.
 #[component]
 fn NewProject(
     projects: RwSignal<Vec<ProjectName>>,
+    templates: Vec<ProjectTemplate>,
     form: RwSignal<Form>,
     phase: RwSignal<Phase>,
 ) -> impl IntoView {
@@ -254,10 +272,13 @@ fn NewProject(
     let pick = move |project: ProjectName| {
         let _ = projects.try_update(|all| {
             if !all.contains(&project) {
-                all.push(project.clone());
+                all.insert(0, project.clone());
             }
         });
-        let _ = form.try_update(|f| f.project = Some(project));
+        let _ = form.try_update(|f| {
+            f.project = Some(project);
+            f.template = ProjectTemplate::Empty;
+        });
         let _ = typed.try_set(String::new());
         let _ = open.try_set(false);
     };
@@ -275,7 +296,10 @@ fn NewProject(
         creating.set(true);
         error.set(None);
         spawn_local(async move {
-            let request = CreateProjectRequest { name: name.clone() };
+            let request = CreateProjectRequest {
+                name: name.clone(),
+                template: form.with_untracked(|f| f.template),
+            };
             match sheet::made(mount::api().create_project(&request).await) {
                 Made::Created(project) => pick(project),
                 Made::Exists(message) => {
@@ -302,6 +326,16 @@ fn NewProject(
         open.update(|o| *o = !*o);
         error.set(None);
     };
+    // Empty, then what the bridge can scaffold; no picker when it can't.
+    let starts = (!templates.is_empty()).then(|| {
+        let all = core::iter::once(ProjectTemplate::Empty).chain(templates);
+        choices(
+            "Start with",
+            all.map(Choice::Template).collect(),
+            form,
+            phase,
+        )
+    });
     view! {
         <div class="sheet-group">
             <button
@@ -325,8 +359,9 @@ fn NewProject(
                 }
             >
                 <label class="field-label" for="new-project-name">
-                    "New project (an empty git repository on the bridge)"
+                    "New project (a git repository on the bridge)"
                 </label>
+                {starts}
                 <div class="code-row">
                     <input
                         id="new-project-name"
@@ -359,11 +394,12 @@ fn NewProject(
     }
 }
 
-/// One pick of the form: a project or a kind.
+/// One pick of the form: a project, a kind, or a new project's template.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Choice {
     Project(ProjectName),
     Kind(SpawnKind),
+    Template(ProjectTemplate),
 }
 
 impl Choice {
@@ -371,6 +407,7 @@ impl Choice {
         match self {
             Self::Project(name) => name.as_str().to_owned(),
             Self::Kind(kind) => kind.label().to_owned(),
+            Self::Template(template) => template.label().to_owned(),
         }
     }
 
@@ -378,6 +415,7 @@ impl Choice {
         match self {
             Self::Project(name) => form.project.as_ref() == Some(name),
             Self::Kind(kind) => form.kind == Some(*kind),
+            Self::Template(template) => form.template == *template,
         }
     }
 
@@ -385,6 +423,7 @@ impl Choice {
         match self {
             Self::Project(name) => form.project = Some(name.clone()),
             Self::Kind(kind) => form.kind = Some(*kind),
+            Self::Template(template) => form.template = *template,
         }
     }
 }

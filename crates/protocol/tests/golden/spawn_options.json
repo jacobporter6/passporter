@@ -7,13 +7,18 @@
       "claude",
       "codex"
     ],
-    "canCreate": false
+    "canCreate": false,
+    "templates": []
   },
   {
     "projects": [],
     "kinds": [
       "claude"
     ],
-    "canCreate": true
+    "canCreate": true,
+    "templates": [
+      "rust",
+      "python"
+    ]
   }
 ]

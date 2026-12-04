@@ -446,6 +446,7 @@ mod tests {
         let client = ApiClient::new(&fake, MemoryToken::new(BearerToken::new("t").unwrap()));
         let request = CreateProjectRequest {
             name: protocol::ProjectName::new("garden").unwrap(),
+            template: protocol::ProjectTemplate::Empty,
         };
         assert!(matches!(
             now(client.create_project(&request)),

@@ -104,6 +104,53 @@ impl SpawnKind {
     }
 }
 
+/// What a new project starts with ([`CreateProjectRequest::template`]).
+/// A closed set with fixed scaffolding on the bridge: the phone picks one,
+/// never a command. Every template leaves a git repository.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectTemplate {
+    /// An empty repository (`git init`).
+    #[default]
+    Empty,
+    /// A Rust binary crate (`cargo init`), its toolchain pinned to stable.
+    Rust,
+    /// A Python project managed by uv (`uv init`).
+    Python,
+}
+
+impl ProjectTemplate {
+    /// The templates that need a tool on the bridge, in display order
+    /// ([`Self::Empty`] needs only git, so is always there).
+    pub const SCAFFOLDED: [Self; 2] = [Self::Rust, Self::Python];
+
+    /// The template's wire name, as serde writes it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Rust => "rust",
+            Self::Python => "python",
+        }
+    }
+
+    /// The template as people say it.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Empty => "Empty",
+            Self::Rust => "Rust",
+            Self::Python => "Python",
+        }
+    }
+
+    /// Whether this is [`Self::Empty`] (left off the wire).
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+}
+
 /// The body of `POST /v1/agents`. Inbound: strict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -130,9 +177,9 @@ pub struct SpawnRequest {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", from = "SpawnOptionsWire")]
 pub struct SpawnOptions {
-    /// The allowlisted projects: the configured ones in config order, then
-    /// the repositories found under the projects root, by name. Empty when
-    /// the bridge has no `[spawn]` table: starting agents is off.
+    /// The allowlisted projects (the configured ones and the repositories
+    /// found under the projects root), most recently worked on first.
+    /// Empty when the bridge has no `[spawn]` table: starting agents is off.
     pub projects: Vec<ProjectName>,
     /// The kinds the bridge allows, in display order.
     pub kinds: Vec<SpawnKind>,
@@ -140,6 +187,11 @@ pub struct SpawnOptions {
     /// False from a bridge that predates it.
     #[serde(default)]
     pub can_create: bool,
+    /// The [`ProjectTemplate`]s a new project may start from besides
+    /// [`ProjectTemplate::Empty`], in display order: those whose tool the
+    /// bridge has. Empty when it may not make projects, or predates them.
+    #[serde(default)]
+    pub templates: Vec<ProjectTemplate>,
 }
 
 #[derive(Deserialize)]
@@ -151,6 +203,8 @@ struct SpawnOptionsWire {
     kinds: Vec<String>,
     #[serde(default)]
     can_create: bool,
+    #[serde(default)]
+    templates: Vec<String>,
 }
 
 impl From<SpawnOptionsWire> for SpawnOptions {
@@ -167,17 +221,27 @@ impl From<SpawnOptionsWire> for SpawnOptions {
                 .filter_map(|kind| SpawnKind::ALL.into_iter().find(|k| k.as_str() == kind))
                 .collect(),
             can_create: wire.can_create,
+            templates: wire
+                .templates
+                .iter()
+                .filter_map(|name| {
+                    ProjectTemplate::SCAFFOLDED
+                        .into_iter()
+                        .find(|t| t.as_str() == name)
+                })
+                .collect(),
         }
     }
 }
 
-/// The body of `POST /v1/projects`: make a new, empty project (a folder
-/// under the bridge's projects root, with `git init` run in it) that
-/// agents may then start in. Inbound: strict. Only the name crosses the
-/// wire; the bridge picks the folder.
+/// The body of `POST /v1/projects`: make a new project (a folder under the
+/// bridge's projects root, a git repository, scaffolded from a
+/// [`ProjectTemplate`]) that agents may then start in. Inbound: strict.
+/// Only the name and the template cross the wire; the bridge picks the
+/// folder and the commands.
 ///
 /// ```json
-/// { "name": "garden-planner" }
+/// { "name": "garden-planner", "template": "rust" }
 /// ```
 ///
 /// Not idempotent by key: a retry after a lost answer is refused as
@@ -187,6 +251,9 @@ impl From<SpawnOptionsWire> for SpawnOptions {
 pub struct CreateProjectRequest {
     /// The new project's name, which is also its folder's.
     pub name: ProjectName,
+    /// What it starts with; [`ProjectTemplate::Empty`] when left out.
+    #[serde(default, skip_serializing_if = "ProjectTemplate::is_empty")]
+    pub template: ProjectTemplate,
 }
 
 /// What happened to a [`CreateProjectRequest`], tagged by `"status"`.
@@ -200,7 +267,7 @@ pub struct CreateProjectRequest {
     from = "SpawnResultWire"
 )]
 pub enum CreateProjectResult {
-    /// The project exists now, empty, and agents may start in it.
+    /// The project exists now, and agents may start in it.
     Created {
         /// Its name, as [`SpawnOptions::projects`] will list it.
         project: ProjectName,
@@ -476,6 +543,16 @@ mod tests {
         assert_eq!(options.projects, [ProjectName::new("web").unwrap()]);
         assert_eq!(options.kinds, [SpawnKind::Codex]);
         assert!(!options.can_create, "off unless the bridge says so");
+        assert_eq!(options.templates, []);
+        let templated: SpawnOptions = serde_json::from_str(
+            r#"{"projects":[],"kinds":[],"canCreate":true,"templates":["python","cobol","empty"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            templated.templates,
+            [ProjectTemplate::Python],
+            "only the scaffolded ones"
+        );
         let creating: SpawnOptions =
             serde_json::from_str(r#"{"projects":[],"kinds":["claude"],"canCreate":true}"#).unwrap();
         assert!(creating.can_create);
@@ -537,7 +614,13 @@ mod tests {
         let parsed: CreateProjectRequest =
             serde_json::from_str(r#"{"name":"garden-planner"}"#).unwrap();
         assert_eq!(parsed.name.as_str(), "garden-planner");
+        assert_eq!(parsed.template, ProjectTemplate::Empty, "an older phone");
+        let rust: CreateProjectRequest =
+            serde_json::from_str(r#"{"name":"g","template":"rust"}"#).unwrap();
+        assert_eq!(rust.template, ProjectTemplate::Rust);
         for bad in [
+            r#"{"name":"g","template":"cobol"}"#,
+            r#"{"name":"g","template":"rust","command":"rm"}"#,
             r#"{"name":"../etc"}"#,
             r#"{"name":"/home/me"}"#,
             r#"{"name":"Garden"}"#,
@@ -582,6 +665,21 @@ mod tests {
                 "{unknown}"
             );
         }
+    }
+
+    #[test]
+    fn template_wire_names_match_serde() {
+        for template in [ProjectTemplate::Empty]
+            .into_iter()
+            .chain(ProjectTemplate::SCAFFOLDED)
+        {
+            assert_eq!(serde_json::to_value(template).unwrap(), template.as_str());
+        }
+        let empty = CreateProjectRequest {
+            name: ProjectName::new("g").unwrap(),
+            template: ProjectTemplate::Empty,
+        };
+        assert_eq!(serde_json::to_string(&empty).unwrap(), r#"{"name":"g"}"#);
     }
 
     #[test]

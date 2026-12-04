@@ -238,6 +238,11 @@ impl Spawner {
                 projects: projects::names(config),
                 kinds: config.kinds.clone(),
                 can_create: config.create_projects,
+                templates: if config.create_projects {
+                    self.settings.init.templates()
+                } else {
+                    Vec::new()
+                },
             })
     }
 }
