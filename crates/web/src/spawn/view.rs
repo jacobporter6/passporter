@@ -267,7 +267,6 @@ fn NewProject(
 ) -> impl IntoView {
     let open = RwSignal::new(false);
     let typed = RwSignal::new(String::new());
-    let template = RwSignal::new(ProjectTemplate::Empty);
     let creating = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let pick = move |project: ProjectName| {
@@ -276,9 +275,11 @@ fn NewProject(
                 all.insert(0, project.clone());
             }
         });
-        let _ = form.try_update(|f| f.project = Some(project));
+        let _ = form.try_update(|f| {
+            f.project = Some(project);
+            f.template = ProjectTemplate::Empty;
+        });
         let _ = typed.try_set(String::new());
-        let _ = template.try_set(ProjectTemplate::Empty);
         let _ = open.try_set(false);
     };
     let create = move || {
@@ -297,7 +298,7 @@ fn NewProject(
         spawn_local(async move {
             let request = CreateProjectRequest {
                 name: name.clone(),
-                template: template.get_untracked(),
+                template: form.with_untracked(|f| f.template),
             };
             match sheet::made(mount::api().create_project(&request).await) {
                 Made::Created(project) => pick(project),
@@ -328,22 +329,12 @@ fn NewProject(
     // Empty, then what the bridge can scaffold; no picker when it can't.
     let starts = (!templates.is_empty()).then(|| {
         let all = core::iter::once(ProjectTemplate::Empty).chain(templates);
-        view! {
-            <div class="option-chips" role="radiogroup" aria-label="Start with">
-                {all.map(|t| view! {
-                    <button
-                        type="button"
-                        role="radio"
-                        class="option-chip"
-                        aria-checked=move || (template.get() == t).to_string()
-                        disabled=move || creating.get() || phase.get() != Phase::Idle
-                        on:click=move |_| template.set(t)
-                    >
-                        {t.label()}
-                    </button>
-                }).collect_view()}
-            </div>
-        }
+        choices(
+            "Start with",
+            all.map(Choice::Template).collect(),
+            form,
+            phase,
+        )
     });
     view! {
         <div class="sheet-group">
@@ -403,11 +394,12 @@ fn NewProject(
     }
 }
 
-/// One pick of the form: a project or a kind.
+/// One pick of the form: a project, a kind, or a new project's template.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Choice {
     Project(ProjectName),
     Kind(SpawnKind),
+    Template(ProjectTemplate),
 }
 
 impl Choice {
@@ -415,6 +407,7 @@ impl Choice {
         match self {
             Self::Project(name) => name.as_str().to_owned(),
             Self::Kind(kind) => kind.label().to_owned(),
+            Self::Template(template) => template.label().to_owned(),
         }
     }
 
@@ -422,6 +415,7 @@ impl Choice {
         match self {
             Self::Project(name) => form.project.as_ref() == Some(name),
             Self::Kind(kind) => form.kind == Some(*kind),
+            Self::Template(template) => form.template == *template,
         }
     }
 
@@ -429,6 +423,7 @@ impl Choice {
         match self {
             Self::Project(name) => form.project = Some(name.clone()),
             Self::Kind(kind) => form.kind = Some(*kind),
+            Self::Template(template) => form.template = *template,
         }
     }
 }

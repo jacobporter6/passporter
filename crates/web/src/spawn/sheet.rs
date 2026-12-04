@@ -5,8 +5,8 @@
 use core::fmt;
 
 use protocol::{
-    AgentId, CreateProjectResult, IdempotencyKey, ProjectName, PromptText, SpawnKind, SpawnOptions,
-    SpawnRefusal, SpawnRequest, SpawnResult, Timestamp, ValidationError,
+    AgentId, CreateProjectResult, IdempotencyKey, ProjectName, ProjectTemplate, PromptText,
+    SpawnKind, SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult, Timestamp, ValidationError,
 };
 
 use crate::api::ApiError;
@@ -20,6 +20,9 @@ pub struct Form {
     pub kind: Option<SpawnKind>,
     /// The first prompt, as typed or dictated; blank means none.
     pub prompt: String,
+    /// What a project made with "New project…" starts with. Not part of
+    /// the spawn request.
+    pub template: ProjectTemplate,
 }
 
 impl Form {
@@ -33,7 +36,7 @@ impl Form {
                 _ => None,
             },
             kind: options.kinds.first().copied(),
-            prompt: String::new(),
+            ..Self::default()
         }
     }
 
@@ -138,6 +141,7 @@ impl Attempt {
                 .as_ref()
                 .map(|p| p.as_str().to_owned())
                 .unwrap_or_default(),
+            template: ProjectTemplate::Empty,
         })
     }
 }
@@ -390,6 +394,7 @@ mod tests {
             project: Some(name(project)),
             kind: Some(SpawnKind::Claude),
             prompt: prompt.to_owned(),
+            template: ProjectTemplate::Empty,
         }
     }
 
