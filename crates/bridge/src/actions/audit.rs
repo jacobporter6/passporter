@@ -18,7 +18,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-use protocol::{Action, ActionKind, ActionResult, Origin, Timestamp};
+use protocol::{Action, ActionKind, ActionResult, AttachmentContent, Origin, Timestamp};
 use serde::Serialize;
 
 use crate::attachments::Attached;
@@ -62,7 +62,7 @@ pub(crate) struct Entry<'a> {
     /// The result's status (and refusal reason), for `result` entries.
     #[serde(skip_serializing_if = "Option::is_none")]
     outcome: Option<String>,
-    /// The images a prompt carries, for `execute` entries.
+    /// The attachments a prompt carries, for `execute` entries.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<AuditAttachment>,
 }
@@ -72,7 +72,9 @@ pub(crate) struct Entry<'a> {
 #[serde(rename_all = "camelCase")]
 struct AuditAttachment {
     id: String,
-    media_type: &'static str,
+    /// A photo's stored type; `None` for a file (whose name is not audited).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media_type: Option<&'static str>,
     bytes: u64,
 }
 
@@ -123,13 +125,16 @@ impl<'a> Entry<'a> {
         }
     }
 
-    /// The entry, listing the images the prompt carries.
+    /// The entry, listing the attachments the prompt carries.
     pub(crate) fn attached(mut self, attached: &[Attached]) -> Self {
         self.attachments = attached
             .iter()
             .map(|a| AuditAttachment {
                 id: a.id.to_string(),
-                media_type: a.media_type.media_type(),
+                media_type: match &a.content {
+                    AttachmentContent::Image { media_type, .. } => Some(media_type.media_type()),
+                    AttachmentContent::File { .. } => None,
+                },
                 bytes: a.bytes,
             })
             .collect();

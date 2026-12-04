@@ -1,9 +1,11 @@
-//! The attachments directory on disk: one image (`<id>.jpg` or `<id>.png`,
-//! the re-encoded pixels) and one `<id>.json` [`Record`] per upload. The
+//! The attachments directory on disk: one data file and one `<id>.json`
+//! [`Record`] per upload. The data file is a photo's re-encoded pixels
+//! (`<id>.jpg` or `<id>.png`) or a file's bytes as sent (`<id>--<name>`,
+//! the [`FileName`] keeping its extension, which agents go by). The
 //! directory is `0700` and every file `0600`.
 //!
-//! The image is written first (a fresh temp file, synced, then renamed)
-//! and the record second, so a record always has its image. An image
+//! The data file is written first (a fresh temp file, synced, then renamed)
+//! and the record second, so a record always has its data. A data file
 //! without a record, or a temp file, is a leftover from a crash and is
 //! deleted at startup.
 
@@ -12,43 +14,40 @@ use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use protocol::{AttachmentId, AttachmentReceipt, ImageType};
+use protocol::{AttachmentContent, AttachmentId, AttachmentReceipt};
 use serde::{Deserialize, Serialize};
 
 const RECORD_EXT: &str = "json";
 const TMP_SUFFIX: &str = ".tmp";
+/// Between a file's id and its name.
+const NAME_SEPARATOR: &str = "--";
+/// Length of an [`AttachmentId`] (a UUID).
+const ID_LEN: usize = 36;
 
 /// What is kept about an upload: never its pixels or the upload's
 /// metadata, only what the bridge itself produced.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Record {
-    /// The device that uploaded it, the only one that may use it.
     pub(crate) owner: String,
-    /// The stored format.
-    pub(crate) media_type: ImageType,
-    /// The stored file's size in bytes.
     pub(crate) bytes: u64,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    /// When it was stored (Unix milliseconds).
     pub(crate) created_ms: u64,
+    /// A photo or a file. Flattened, so records written before files
+    /// existed (`mediaType`, `width`, `height`) still load as photos.
+    #[serde(flatten)]
+    pub(crate) content: AttachmentContent,
 }
 
 impl Record {
-    /// The upload's answer.
     pub(crate) fn receipt(&self, id: &AttachmentId) -> AttachmentReceipt {
         AttachmentReceipt {
             attachment_id: id.clone(),
-            media_type: self.media_type,
             bytes: self.bytes,
-            width: self.width,
-            height: self.height,
+            content: self.content.clone(),
         }
     }
 }
 
-/// The attachments directory. Blocking: call it off the async threads.
 #[derive(Debug, Clone)]
 pub(crate) struct Store {
     dir: PathBuf,
@@ -66,8 +65,9 @@ impl Store {
 
     /// Where `id`'s image lives. `AttachmentId` is a validated UUID, so
     /// this never leaves the directory.
-    pub(crate) fn image_path(&self, id: &AttachmentId, kind: ImageType) -> PathBuf {
-        self.dir.join(format!("{id}.{}", kind.extension()))
+    /// Where the data of attachment `id` holding `content` lives.
+    pub(crate) fn data_path(&self, id: &AttachmentId, content: &AttachmentContent) -> PathBuf {
+        self.dir.join(data_name(id, content))
     }
 
     fn record_path(&self, id: &AttachmentId) -> PathBuf {
@@ -78,7 +78,7 @@ impl Store {
     /// a record) and records whose image is gone or that do not parse.
     pub(crate) fn load(&self) -> io::Result<Vec<(AttachmentId, Record)>> {
         let mut records = Vec::new();
-        let mut images = Vec::new();
+        let mut data = Vec::new();
         for entry in std::fs::read_dir(&self.dir)? {
             let path = entry?.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -88,19 +88,17 @@ impl Store {
                 remove_quietly(&path);
                 continue;
             }
-            let Some((stem, ext)) = name.split_once('.') else {
+            let Some(id) = name
+                .get(..ID_LEN)
+                .and_then(|stem| AttachmentId::new(stem).ok())
+            else {
                 continue;
             };
-            let Ok(id) = AttachmentId::new(stem) else {
-                continue;
-            };
-            if ext == RECORD_EXT {
+            let rest = &name[ID_LEN..];
+            if rest == format!(".{RECORD_EXT}") {
                 records.push(id);
-            } else if [ImageType::Jpeg, ImageType::Png]
-                .iter()
-                .any(|kind| kind.extension() == ext)
-            {
-                images.push(path);
+            } else if rest.starts_with('.') || rest.starts_with(NAME_SEPARATOR) {
+                data.push(path);
             }
         }
         let mut loaded = Vec::new();
@@ -110,30 +108,28 @@ impl Store {
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok());
             match record {
-                Some(record) if self.image_path(&id, record.media_type).is_file() => {
+                Some(record) if self.data_path(&id, &record.content).is_file() => {
                     loaded.push((id, record));
                 }
                 _ => {
-                    tracing::warn!(path = %path.display(), "dropping an attachment record without a readable image");
+                    tracing::warn!(path = %path.display(), "dropping an attachment record without readable data");
                     remove_quietly(&path);
                 }
             }
         }
-        for image in images {
+        for file in data {
             let kept = loaded
                 .iter()
-                .any(|(id, record)| self.image_path(id, record.media_type) == image);
+                .any(|(id, record)| self.data_path(id, &record.content) == file);
             if !kept {
-                remove_quietly(&image);
+                remove_quietly(&file);
             }
         }
         Ok(loaded)
     }
 
-    /// Stores `image` as `id`'s file and then its record, each `0600` and
-    /// synced.
-    pub(crate) fn save(&self, id: &AttachmentId, record: &Record, image: &[u8]) -> io::Result<()> {
-        let path = self.image_path(id, record.media_type);
+    pub(crate) fn save(&self, id: &AttachmentId, record: &Record, data: &[u8]) -> io::Result<()> {
+        let path = self.data_path(id, &record.content);
         let mut tmp_name = path.clone().into_os_string();
         tmp_name.push(TMP_SUFFIX);
         let tmp = PathBuf::from(tmp_name);
@@ -143,7 +139,7 @@ impl Store {
             .create_new(true)
             .mode(0o600)
             .open(&tmp)?;
-        file.write_all(image)?;
+        file.write_all(data)?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, &path)?;
@@ -152,9 +148,17 @@ impl Store {
     }
 
     /// Deletes `id`'s image, then its record.
-    pub(crate) fn remove(&self, id: &AttachmentId, kind: ImageType) -> io::Result<()> {
-        remove_if_present(&self.image_path(id, kind))?;
+    pub(crate) fn remove(&self, id: &AttachmentId, content: &AttachmentContent) -> io::Result<()> {
+        remove_if_present(&self.data_path(id, content))?;
         remove_if_present(&self.record_path(id))
+    }
+}
+
+/// The data file's name for attachment `id` holding `content`.
+fn data_name(id: &AttachmentId, content: &AttachmentContent) -> String {
+    match content {
+        AttachmentContent::Image { media_type, .. } => format!("{id}.{}", media_type.extension()),
+        AttachmentContent::File { name } => format!("{id}{NAME_SEPARATOR}{}", name.as_str()),
     }
 }
 
@@ -175,7 +179,15 @@ fn remove_quietly(path: &Path) {
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
+    use protocol::{FileName, ImageType};
+
     use super::*;
+
+    fn file(name: &str) -> AttachmentContent {
+        AttachmentContent::File {
+            name: FileName::new(name).expect("a safe name"),
+        }
+    }
 
     const ID: &str = "00000000-0000-4000-8000-0000000000a1";
 
@@ -183,14 +195,20 @@ mod tests {
         AttachmentId::new(ID).expect("id")
     }
 
+    fn jpeg() -> AttachmentContent {
+        AttachmentContent::Image {
+            media_type: ImageType::Jpeg,
+            width: 1,
+            height: 1,
+        }
+    }
+
     fn record() -> Record {
         Record {
             owner: "dev-0000000000000001".to_owned(),
-            media_type: ImageType::Jpeg,
             bytes: 3,
-            width: 1,
-            height: 1,
             created_ms: 5,
+            content: jpeg(),
         }
     }
 
@@ -204,16 +222,46 @@ mod tests {
         let store = Store::open(&tmp.path().join("attachments")).expect("open");
         assert_eq!(store.load().expect("load").len(), 0);
         store.save(&id(), &record(), b"jpg").expect("save");
-        let image = store.image_path(&id(), ImageType::Jpeg);
+        let image = store.data_path(&id(), &jpeg());
         assert!(image.is_absolute());
         assert_eq!(mode(&tmp.path().join("attachments")), 0o700);
         assert_eq!(mode(&image), 0o600);
         assert_eq!(mode(&store.record_path(&id())), 0o600);
         assert_eq!(std::fs::read(&image).expect("read"), b"jpg");
         assert_eq!(store.load().expect("load"), [(id(), record())]);
-        store.remove(&id(), ImageType::Jpeg).expect("remove");
-        store.remove(&id(), ImageType::Jpeg).expect("idempotent");
+        store.remove(&id(), &jpeg()).expect("remove");
+        store.remove(&id(), &jpeg()).expect("idempotent");
         assert_eq!(store.load().expect("load").len(), 0);
+    }
+
+    #[test]
+    fn files_keep_their_name_and_load_again() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let store = Store::open(tmp.path()).expect("open");
+        let record = Record {
+            content: file("notes.pdf"),
+            ..record()
+        };
+        store.save(&id(), &record, b"%PDF").expect("save");
+        let path = store.data_path(&id(), &record.content);
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some(format!("{ID}--notes.pdf").as_str())
+        );
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(store.load().expect("load"), [(id(), record.clone())]);
+        store.remove(&id(), &record.content).expect("remove");
+        assert_eq!(std::fs::read_dir(tmp.path()).expect("ls").count(), 0);
+    }
+
+    #[test]
+    fn records_from_before_files_still_load() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let store = Store::open(tmp.path()).expect("open");
+        std::fs::write(tmp.path().join(format!("{ID}.jpg")), b"jpg").expect("image");
+        let old = r#"{"owner":"dev-0000000000000001","mediaType":"image/jpeg","bytes":3,"width":1,"height":1,"createdMs":5}"#;
+        std::fs::write(tmp.path().join(format!("{ID}.json")), old).expect("record");
+        assert_eq!(store.load().expect("load"), [(id(), record())]);
     }
 
     #[test]
@@ -223,6 +271,7 @@ mod tests {
         let orphan = "00000000-0000-4000-8000-0000000000b2";
         let lost = "00000000-0000-4000-8000-0000000000c3";
         std::fs::write(tmp.path().join(format!("{orphan}.jpg")), b"x").expect("orphan");
+        std::fs::write(tmp.path().join(format!("{orphan}--a.pdf")), b"x").expect("orphan file");
         std::fs::write(tmp.path().join(format!("{ID}.jpg.tmp")), b"x").expect("tmp");
         std::fs::write(
             tmp.path().join(format!("{lost}.json")),

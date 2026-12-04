@@ -166,9 +166,9 @@ async fn symlinks_out_of_the_static_dir_are_refused() {
 #[tokio::test]
 async fn oversized_bodies_are_refused() {
     let bridge = Bridge::start(CuttableHerdr::new()).await;
-    // Over the largest body any route takes (a photo): refused before
+    // Over the largest body any route takes (an attachment): refused before
     // auth, without reading it.
-    let way_too_big = (10 * 1024 * 1024 + 1).to_string();
+    let way_too_big = (25 * 1024 * 1024 + 1).to_string();
     let response = bridge
         .http("POST", "/v1/agents", &[("content-length", &way_too_big)])
         .await;
