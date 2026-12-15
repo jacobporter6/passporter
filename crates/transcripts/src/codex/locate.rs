@@ -17,8 +17,8 @@ use protocol::Timestamp;
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
-use crate::locate::Throttle;
 use crate::session::SessionId;
+use crate::throttle::Throttle;
 use crate::time::parse_rfc3339;
 
 /// Most day directories searched, newest first. A session older than this
@@ -91,7 +91,7 @@ impl CodexLocator {
     /// The sessions directory Codex itself uses: `$CODEX_HOME/sessions`,
     /// else `$HOME/.codex/sessions`.
     pub fn from_env() -> Result<Self> {
-        crate::locate::config_dir("CODEX_HOME", ".codex", "sessions").map(Self::new)
+        crate::fs::config_dir("CODEX_HOME", ".codex", "sessions").map(Self::new)
     }
 
     /// The sessions directory this locator searches.
@@ -110,7 +110,7 @@ impl CodexLocator {
             CodexSession::Id(id) => return self.search_id(id),
             CodexSession::LatestIn { cwd, not_before } => (cwd, *not_before),
         };
-        crate::folder::check_cwd(cwd)?;
+        crate::fs::check_cwd(cwd)?;
         // List first (directories only, cheap), so the cache can forget
         // rollouts that aged out or were deleted on every search.
         let mut listed = Vec::new();

@@ -1,11 +1,8 @@
 //! Finding a session's transcript under `~/.claude/projects`.
 //!
 //! Claude Code stores each session at
-//! `<config>/projects/<cwd-slug>/<session>.jsonl`, and the transcripts of
-//! subagents it spawned under `<config>/projects/<cwd-slug>/<session>/subagents/`
-//! (directly, or in `workflows/wf_*/` for workflow agents) as `agent-*.jsonl`.
+//! `<config>/projects/<cwd-slug>/<session>.jsonl`.
 
-use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,19 +10,13 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::session::SessionId;
+use crate::throttle::Throttle;
 
 /// Claude Code keeps slugs up to this length verbatim; longer ones are cut
 /// to it and get a hash suffix that is not reproducible here, so they are
 /// only ever found by scanning (see [`Locator::find`]). This also keeps every
 /// path this module builds well under the 255-byte file name limit.
 pub(crate) const MAX_VERBATIM_SLUG: usize = 200;
-
-/// How deep [`Locator::subagents`] looks below `subagents/`
-/// (`workflows/wf_*/agent-*.jsonl` is two levels down).
-const MAX_SUBAGENT_DEPTH: usize = 4;
-
-/// Default minimum time between directory scans in a [`Lookup`].
-pub const DEFAULT_SCAN_INTERVAL: Duration = Duration::from_secs(5);
 
 /// The project directory name Claude Code derives from a working directory.
 ///
@@ -48,19 +39,6 @@ pub fn project_slug(cwd: &Path) -> String {
     slug
 }
 
-/// `<$var>/<sub>` when the environment variable `var` is set and not
-/// empty, else `<$HOME>/<home_dir>/<sub>`: how Claude Code
-/// (`CLAUDE_CONFIG_DIR`, `~/.claude`) and Codex (`CODEX_HOME`, `~/.codex`)
-/// find their own directories.
-pub(crate) fn config_dir(var: &str, home_dir: &str, sub: &str) -> Result<PathBuf> {
-    let non_empty = |key| std::env::var_os(key).filter(|v: &OsString| !v.is_empty());
-    if let Some(config) = non_empty(var) {
-        return Ok(PathBuf::from(config).join(sub));
-    }
-    let home = non_empty("HOME").ok_or(Error::NoConfigDir)?;
-    Ok(PathBuf::from(home).join(home_dir).join(sub))
-}
-
 /// Resolves transcript paths inside one Claude projects directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Locator {
@@ -79,7 +57,7 @@ impl Locator {
     /// The projects directory Claude Code itself uses:
     /// `$CLAUDE_CONFIG_DIR/projects`, else `$HOME/.claude/projects`.
     pub fn from_env() -> Result<Self> {
-        config_dir("CLAUDE_CONFIG_DIR", ".claude", "projects").map(Self::new)
+        crate::fs::config_dir("CLAUDE_CONFIG_DIR", ".claude", "projects").map(Self::new)
     }
 
     /// The projects directory this locator searches.
@@ -148,49 +126,6 @@ impl Locator {
         }
         Ok(fallback)
     }
-
-    /// Transcripts of subagents spawned by the session at `transcript`:
-    /// every `agent-*.jsonl` under `<session>/subagents/`, including
-    /// workflow agents in `workflows/wf_*/`. Other files there (`*.meta.json`,
-    /// a workflow's `journal.jsonl`) are not transcripts and are skipped, as
-    /// are symlinks. Sorted by path.
-    pub fn subagents(transcript: &Path) -> Result<Vec<PathBuf>> {
-        let mut found = Vec::new();
-        collect_agents(
-            &transcript.with_extension("").join("subagents"),
-            MAX_SUBAGENT_DEPTH,
-            &mut found,
-        )?;
-        found.sort();
-        Ok(found)
-    }
-}
-
-fn collect_agents(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) -> Result<()> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(Error::io("listing", dir, err)),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|e| Error::io("listing", dir, e))?;
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if kind.is_dir() && depth > 1 {
-            collect_agents(&path, depth - 1, found)?;
-        } else if kind.is_file() && is_agent_transcript(&entry.file_name().to_string_lossy()) {
-            found.push(path);
-        }
-    }
-    Ok(())
-}
-
-fn is_agent_transcript(name: &str) -> bool {
-    name.strip_prefix("agent-")
-        .and_then(|rest| rest.strip_suffix(".jsonl"))
-        .is_some_and(|id| !id.is_empty() && !id.contains('.'))
 }
 
 /// Polls for one session's transcript while it may not exist yet, without
@@ -205,45 +140,9 @@ pub struct Lookup {
     found: Option<PathBuf>,
 }
 
-/// At most one scan per interval, for [`Lookup`] and
-/// [`CodexLookup`](crate::CodexLookup).
-#[derive(Debug, Clone)]
-pub(crate) struct Throttle {
-    interval: Duration,
-    last: Option<Instant>,
-}
-
-impl Default for Throttle {
-    fn default() -> Self {
-        Self {
-            interval: DEFAULT_SCAN_INTERVAL,
-            last: None,
-        }
-    }
-}
-
-impl Throttle {
-    /// Sets the minimum time between scans.
-    pub(crate) fn set_interval(&mut self, interval: Duration) {
-        self.interval = interval;
-    }
-
-    /// Whether a scan may run at `now`; if so, it counts as run.
-    pub(crate) fn due(&mut self, now: Instant) -> bool {
-        if self
-            .last
-            .is_some_and(|last| now.saturating_duration_since(last) < self.interval)
-        {
-            return false;
-        }
-        self.last = Some(now);
-        true
-    }
-}
-
 impl Lookup {
     /// Looks for `session`'s transcript, started in `cwd`, scanning at most
-    /// every [`DEFAULT_SCAN_INTERVAL`].
+    /// every [`DEFAULT_SCAN_INTERVAL`](crate::DEFAULT_SCAN_INTERVAL).
     #[must_use]
     pub fn new(cwd: impl Into<PathBuf>, session: SessionId) -> Self {
         Self {
@@ -373,36 +272,6 @@ mod tests {
             .find(&cwd, &session("s"))
             .expect("scan");
         assert_eq!(found, Some(projects.join(hashed).join("s.jsonl")));
-    }
-
-    #[test]
-    fn lists_subagent_transcripts() {
-        let root = tempfile::tempdir().expect("temp dir");
-        let transcript = root.path().join("sess.jsonl");
-        assert_eq!(
-            Locator::subagents(&transcript).expect("missing ok"),
-            Vec::<PathBuf>::new()
-        );
-
-        let dir = root.path().join("sess/subagents");
-        let wf = dir.join("workflows/wf_02bf-44f");
-        fs::create_dir_all(&wf).expect("mkdir");
-        for name in ["agent-b.jsonl", "agent-a.jsonl", "agent-a.meta.json"] {
-            fs::write(dir.join(name), "").expect("write");
-        }
-        for name in ["agent-c.jsonl", "journal.jsonl"] {
-            fs::write(wf.join(name), "").expect("write");
-        }
-        std::os::unix::fs::symlink(dir.join("agent-a.jsonl"), dir.join("agent-z.jsonl"))
-            .expect("symlink");
-        assert_eq!(
-            Locator::subagents(&transcript).expect("list"),
-            vec![
-                dir.join("agent-a.jsonl"),
-                dir.join("agent-b.jsonl"),
-                wf.join("agent-c.jsonl")
-            ]
-        );
     }
 
     #[test]

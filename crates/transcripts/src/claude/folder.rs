@@ -27,12 +27,14 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use super::locate::{Locator, MAX_VERBATIM_SLUG, project_slug};
 use crate::error::{Error, Result};
-use crate::locate::{Locator, MAX_VERBATIM_SLUG, Throttle, project_slug};
+use crate::fs::check_cwd;
 use crate::session::SessionId;
+use crate::throttle::Throttle;
 
 /// Default oldest last write of a first match.
 pub const DEFAULT_MAX_AGE: Duration = Duration::from_hours(24);
@@ -54,18 +56,6 @@ pub(crate) struct SessionFile {
     len: u64,
     modified: SystemTime,
     created: Option<SystemTime>,
-}
-
-/// Fails unless `cwd` is absolute with no `..` component: a working
-/// directory herdr reports is both, so anything else was crafted.
-pub(crate) fn check_cwd(cwd: &Path) -> Result<()> {
-    if !cwd.is_absolute() {
-        return Err(Error::RelativeCwd { path: cwd.into() });
-    }
-    if cwd.components().any(|c| c == Component::ParentDir) {
-        return Err(Error::UnsafeCwd { path: cwd.into() });
-    }
-    Ok(())
 }
 
 impl Locator {
