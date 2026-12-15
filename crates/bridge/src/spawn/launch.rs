@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use herdr::{AgentName, ErrorCode, PaneId, StartAgent};
-use protocol::{AgentId, PromptText, SpawnKind};
+use protocol::{AgentId, AgentKind, PromptText, SpawnKind};
 
 use crate::server::AppState;
 
@@ -244,7 +244,10 @@ async fn replay_started(state: &AppState, plan: &LaunchPlan) -> Result<Launched,
 /// does not report yet is taken to fit. (The first prompt cannot be
 /// compared: herdr does not keep it.)
 fn started_for(agent: &herdr::Agent, kind: SpawnKind, cwd: &Path) -> bool {
-    let kind_fits = agent.kind.as_deref().is_none_or(|k| k == kind.as_str());
+    let kind_fits = agent
+        .kind
+        .as_deref()
+        .is_none_or(|k| AgentKind::from_herdr(Some(k)) == AgentKind::from(kind));
     let place_fits = agent
         .cwd
         .as_ref()
@@ -312,6 +315,30 @@ mod tests {
             SpawnKind::Claude,
             Path::new("/home/me/git/gadget")
         ));
+    }
+
+    #[test]
+    fn kinds_compare_as_agent_kinds() {
+        let project = Path::new("/home/me/git/gadget");
+        assert!(started_for(
+            &agent("codex", "/home/me/git/gadget"),
+            SpawnKind::Codex,
+            project
+        ));
+        assert!(
+            !started_for(
+                &agent("aider", "/home/me/git/gadget"),
+                SpawnKind::Claude,
+                project
+            ),
+            "an unknown kind"
+        );
+        let mut unreported = agent("claude", "/home/me/git/gadget");
+        unreported.kind = None;
+        assert!(
+            started_for(&unreported, SpawnKind::Claude, project),
+            "a kind herdr does not report yet"
+        );
     }
 
     #[test]
