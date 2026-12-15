@@ -4,9 +4,9 @@
 //! config loads, the state dir's modes, the listen address (HTTPS with a
 //! trusted proxy, or plain HTTP by the `WireGuard` opt-in), the TLS leaf
 //! (key match, expiry, the name the proxy verifies), the auth mode (static
-//! token or device pairing), herdr's socket, whisper-server and Web Push,
-//! and the systemd user unit. Each [`Finding`] that is not [`Status::Ok`]
-//! carries a fix hint. The report opens with the build of the `passporter`
+//! token or device pairing), herdr's socket, whisper-server, Web Push, the
+//! history index, and the systemd user unit. Each [`Finding`] that is not
+//! [`Status::Ok`] carries a fix hint. The report opens with the build of the `passporter`
 //! binary running it (the running bridge's is on `GET /v1/version`).
 //!
 //! It changes nothing: it reads files and metadata, pings herdr, opens (and
@@ -81,6 +81,8 @@ pub enum Check {
     Whisper,
     /// Web Push is configured and its VAPID key loads.
     Push,
+    /// The `[history]` index: path, size, last write, FTS5.
+    History,
     /// The `passporter-bridge` systemd user unit is enabled and active.
     Unit,
 }
@@ -100,6 +102,7 @@ impl Check {
             Self::Herdr => "herdr",
             Self::Whisper => "whisper",
             Self::Push => "push",
+            Self::History => "history",
             Self::Unit => "systemd unit",
         }
     }
@@ -267,6 +270,7 @@ pub async fn run<H: Herdr, U: UnitProbe>(
         herdr,
         whisper,
         checks::push(&config),
+        checks::history(&config, SystemTime::now()),
         systemd::check(&unit, config_dir),
     ]);
     Report {
@@ -345,6 +349,7 @@ mod tests {
             Check::Herdr,
             Check::Whisper,
             Check::Push,
+            Check::History,
             Check::Unit,
         ] {
             assert!(check.label().len() <= LABEL_WIDTH, "{check:?}");

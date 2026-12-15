@@ -6,6 +6,7 @@
 //! - [`server`]: routes, auth seam, the event stream and static files.
 //! - [`auth`]: device pairing, signed sessions, revocation (design §8).
 //! - [`threads`]: agent threads from Claude transcripts.
+//! - [`history`]: past sessions: the search index and read-only threads.
 //! - [`pending`]: what blocked agents are asking, parsed from the screen.
 //! - [`tldr`]: TL;DRs of long turns, generated eagerly and cached.
 //! - `agents`: per-kind TUI facts (dialog dialect, `@` mentions).
@@ -33,6 +34,7 @@ pub mod commands;
 pub mod config;
 pub mod control;
 pub mod doctor;
+pub mod history;
 mod one_line;
 pub mod pending;
 pub mod push;
@@ -67,6 +69,7 @@ use crate::commands::{CommandDeps, CommandSettings, Commands};
 use crate::config::DEFAULT_SPAWN_WORKSPACE;
 use crate::config::{Config, PushConfig};
 use crate::control::{AgentControl, HerdrControl};
+use crate::history::{History, HistorySettings};
 use crate::pending::{PendingSettings, Pendings};
 use crate::push::{
     HerdrLookup, HttpSender, PlacementLookup, Push, PushHosts, PushSettings, VapidKey,
@@ -96,6 +99,8 @@ pub struct Settings {
     pub stream_queue: usize,
     /// Thread readers.
     pub threads: ThreadSettings,
+    /// Past-session search (`[history]`), over the same adapters.
+    pub history: HistorySettings,
     /// The actions endpoint.
     pub actions: ActionSettings,
     /// Starting agents from the phone (`[spawn]`; off without it).
@@ -221,6 +226,7 @@ impl Settings {
             },
             stream_queue: DEFAULT_STREAM_QUEUE,
             threads: ThreadSettings::new(transcripts::Adapters::builtin(&overrides)),
+            history: HistorySettings::new(config.history.clone()),
             actions: ActionSettings::new(&config.audit_log),
             spawn: SpawnSettings::new(config.spawn.clone()),
             runbooks: RunbookSettings::new(config.runbooks.clone(), &config.state_dir),
@@ -299,6 +305,21 @@ fn registry_settings(
         spawn_workspace: spawn.config.as_ref().map(|c| c.workspace.clone()),
         ..registry
     }
+}
+
+/// Opens the history index over the threads' adapters and starts its
+/// indexer; `None` for both while `[history]` is off or the index cannot be
+/// opened (logged: the bridge runs on without history).
+async fn start_history(
+    settings: HistorySettings,
+    threads: &ThreadSettings,
+    shutdown: &Shutdown,
+) -> (Option<Arc<History>>, Option<tokio::task::JoinHandle<()>>) {
+    let history = History::open(settings, threads.adapters.clone(), threads.page_limit).await;
+    let indexer = history
+        .as_ref()
+        .map(|history| history.spawn_indexer(shutdown.clone()));
+    (history, indexer)
 }
 
 /// The settings of what the phone starts in herdr.
@@ -383,6 +404,7 @@ where
         registry_settings(settings.registry, &settings.threads, &settings.spawn),
         shutdown.clone(),
     );
+    let (history, indexer) = start_history(settings.history, &settings.threads, &shutdown).await;
     let threads = Arc::new(Threads::new(settings.threads, Arc::clone(&hub)));
     let poller = threads.spawn_poller(shutdown.clone());
     let spawn_control: Arc<dyn SpawnControl> = Arc::new(HerdrControl(Arc::clone(&herdr)));
@@ -452,7 +474,8 @@ where
         attachments,
         tldrs,
     };
-    let state = AppState::new(hub, auth, services, settings.server, shutdown.clone());
+    let state =
+        AppState::new(hub, auth, services, settings.server, shutdown.clone()).with_history(history);
     let served = server::serve(listener, state, shutdown).await;
     watching.stop();
     // Background tasks stop on the same signal; abort covers a server failure.
@@ -462,6 +485,7 @@ where
         .chain(dispatcher)
         .chain(forgetter)
         .chain(tldr_watcher)
+        .chain(indexer)
     {
         task.abort();
         let _ = task.await;
