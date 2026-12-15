@@ -935,7 +935,7 @@ fn entry<'a>(book: &'a mut HashMap<AgentId, Entry>, id: &AgentId) -> Option<&'a 
 
 #[cfg(test)]
 mod tests {
-    use protocol::AgentKind;
+    use protocol::{AgentCaps, AgentKind};
     use protocol::{Seq, ThreadContent, ThreadCursor, Timestamp};
 
     use super::*;
@@ -1145,7 +1145,7 @@ mod tests {
     }
 
     fn agent(status: AgentStatus, kind: AgentKind) -> Agent {
-        Agent {
+        let mut agent = Agent {
             id: "w1:p1~5f0c6a1e".parse().expect("agent id"),
             title: "worker".into(),
             repo: "repo".into(),
@@ -1159,7 +1159,11 @@ mod tests {
             status_line: None,
             ask: None,
             quiet_done: false,
-        }
+            can: AgentCaps::default(),
+        };
+        // As the registry lists it with the Claude and Codex adapters.
+        agent.can.thread = matches!(kind, AgentKind::Claude | AgentKind::Codex);
+        agent
     }
 
     #[test]

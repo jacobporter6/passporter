@@ -284,7 +284,7 @@ fn ConnectPrompt() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use protocol::{AgentKind, Seq, Timestamp};
+    use protocol::{AgentCaps, AgentKind, Seq, Timestamp};
 
     use super::*;
 
@@ -303,6 +303,7 @@ mod tests {
             status_line: None,
             ask: ask.map(str::to_owned),
             quiet_done: false,
+            can: AgentCaps::default(),
         }
     }
 

@@ -78,7 +78,7 @@ pub mod version;
 pub use action::{
     Action, ActionKind, ChoosePayload, InterruptPayload, KeysPayload, Origin, PromptPayload,
 };
-pub use agent::{Agent, AgentKind, AgentStatus, MAX_ASK_CHARS};
+pub use agent::{Agent, AgentCaps, AgentKind, AgentStatus, MAX_ASK_CHARS};
 pub use attachment::{
     ATTACHMENT_NAME_HEADER, AttachmentContent, AttachmentReceipt, Attachments, FileName,
     IDEMPOTENCY_KEY_HEADER, ImageType, MAX_ATTACHMENTS, MAX_FILE_NAME_BYTES,

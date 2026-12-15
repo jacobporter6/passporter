@@ -52,6 +52,29 @@ pub struct Agent {
     /// only when true; absent (an older bridge) means false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet_done: bool,
+    /// What the bridge can do for this agent beyond what herdr offers. Sent
+    /// only when something is set; absent (an older bridge) means nothing.
+    #[serde(default, skip_serializing_if = "AgentCaps::is_default")]
+    pub can: AgentCaps,
+}
+
+/// The bridge features an agent supports, which depend on its kind and the
+/// bridge's configuration rather than on the agent's state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCaps {
+    /// The bridge reads this agent's transcript: thread view, status line,
+    /// TL;DR.
+    #[serde(default)]
+    pub thread: bool,
+}
+
+impl AgentCaps {
+    /// Whether no capability is set (the wire omits it then).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// An agent's state, as reported by herdr (`agent_status`).
@@ -207,6 +230,11 @@ mod tests {
     fn unknown_or_missing_herdr_kinds_are_unknown() {
         assert_eq!(AgentKind::from_herdr(Some("aider")), AgentKind::Unknown);
         assert_eq!(AgentKind::from_herdr(Some("")), AgentKind::Unknown);
+        assert_eq!(
+            AgentKind::from_herdr(Some("Claude")),
+            AgentKind::Unknown,
+            "case matters"
+        );
         assert_eq!(AgentKind::from_herdr(None), AgentKind::Unknown);
     }
 

@@ -362,10 +362,16 @@ where
     let audio = Arc::new(Audio::open(settings.audio).await.map_err(Error::Audio)?);
     let attachments = open_attachments(settings.attachments).await?;
     let hub = Arc::new(Hub::new(settings.stream_queue));
+    // From the adapters in force at start, so whatever set them (config or
+    // a test) also decides which agents are listed with `can.thread`.
+    let registry_settings = RegistrySettings {
+        transcript_kinds: settings.threads.adapters.kinds().collect(),
+        ..settings.registry
+    };
     let registry = registry::spawn(
         Arc::clone(&herdr),
         Arc::clone(&hub),
-        settings.registry,
+        registry_settings,
         shutdown.clone(),
     );
     let threads = Arc::new(Threads::new(settings.threads, Arc::clone(&hub)));

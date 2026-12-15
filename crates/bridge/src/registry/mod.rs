@@ -14,7 +14,5 @@ mod repo;
 pub(crate) use driver::now;
 pub use driver::{RegistrySettings, spawn};
 pub use hub::{Feed, Hub, Placement};
-pub(crate) use mapping::{
-    agent_id, ask, kind as agent_kind, sanitize_label, status as protocol_status,
-};
+pub(crate) use mapping::{agent_id, ask, sanitize_label, status as protocol_status};
 pub use quiet::{QuietDone, Verdict};

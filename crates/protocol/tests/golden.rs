@@ -14,14 +14,15 @@ use std::path::PathBuf;
 
 use protocol::keys::Digit;
 use protocol::{
-    Action, ActionKind, ActionResult, Agent, AgentEvent, AgentId, AgentKind, AgentStatus,
-    AllowedKey, AttachmentId, Attachments, AudioId, CarRefusal, ChoosePayload, Confidence,
-    CreateProjectRequest, CreateProjectResult, FeedbackText, IdempotencyKey, InterruptPayload,
-    KeySequence, KeysPayload, OptionId, Origin, PendingId, PendingInput, PendingKind,
-    PendingOption, PendingOptions, PendingSource, ProjectName, ProjectTemplate, PromptPayload,
-    PromptText, RefusalReason, Risk, ScreenTail, Seq, SpawnKind, SpawnOptions, SpawnRefusal,
-    SpawnRequest, SpawnResult, StatusLine, StepUpReason, ThreadContent, ThreadCursor, ThreadEpoch,
-    ThreadItem, ThreadPage, Timestamp, Tldr, ToolStatus, Transcript, TurnHeadline, TurnIndex,
+    Action, ActionKind, ActionResult, Agent, AgentCaps, AgentEvent, AgentId, AgentKind,
+    AgentStatus, AllowedKey, AttachmentId, Attachments, AudioId, CarRefusal, ChoosePayload,
+    Confidence, CreateProjectRequest, CreateProjectResult, FeedbackText, IdempotencyKey,
+    InterruptPayload, KeySequence, KeysPayload, OptionId, Origin, PendingId, PendingInput,
+    PendingKind, PendingOption, PendingOptions, PendingSource, ProjectName, ProjectTemplate,
+    PromptPayload, PromptText, RefusalReason, Risk, ScreenTail, Seq, SpawnKind, SpawnOptions,
+    SpawnRefusal, SpawnRequest, SpawnResult, StatusLine, StepUpReason, ThreadContent, ThreadCursor,
+    ThreadEpoch, ThreadItem, ThreadPage, Timestamp, Tldr, ToolStatus, Transcript, TurnHeadline,
+    TurnIndex,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -75,6 +76,7 @@ fn agent() -> Agent {
         status_line: None,
         ask: Some("Run `pnpm test`?".into()),
         quiet_done: false,
+        can: AgentCaps::default(),
     }
 }
 
@@ -94,6 +96,7 @@ fn agents() -> Vec<Agent> {
         status_line: None,
         ask: None,
         quiet_done: false,
+        can: AgentCaps::default(),
     };
     let working = Agent {
         id: format!("w7:p3~{KEY}").parse().unwrap(),
@@ -109,6 +112,7 @@ fn agents() -> Vec<Agent> {
         status_line: Some(status_line()),
         ask: None,
         quiet_done: false,
+        can: AgentCaps::default(),
     };
     // The orchestrator's implementer, done: quiet, so the flag is sent.
     let quiet = Agent {
@@ -125,6 +129,7 @@ fn agents() -> Vec<Agent> {
         status_line: None,
         ask: None,
         quiet_done: true,
+        can: AgentCaps::default(),
     };
     vec![agent(), minimal, working, quiet]
 }
@@ -216,6 +221,19 @@ fn item(cursor: u64, turn: u32, at: Option<Timestamp>, content: ThreadContent) -
 #[test]
 fn golden_agent() {
     check("agent.json", include_str!("golden/agent.json"), &agents());
+}
+
+#[test]
+fn agent_caps_absent_when_default_and_round_trip_when_set() {
+    let json = serde_json::to_value(agent()).unwrap();
+    assert!(json.get("can").is_none(), "default caps stay off the wire");
+
+    let mut capable = agent();
+    capable.can.thread = true;
+    let json = serde_json::to_value(&capable).unwrap();
+    assert_eq!(json["can"], serde_json::json!({ "thread": true }));
+    let parsed: Agent = serde_json::from_value(json).unwrap();
+    assert_eq!(parsed, capable);
 }
 
 #[test]
