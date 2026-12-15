@@ -406,7 +406,8 @@ impl From<SpawnResultWire> for CreateProjectResult {
     }
 }
 
-/// Why a spawn was [`SpawnResult::Refused`], or a new project
+/// Why a spawn or a resume ([`ResumeRequest`](crate::ResumeRequest)) was
+/// [`SpawnResult::Refused`], or a new project
 /// [`CreateProjectResult::Refused`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -430,6 +431,15 @@ pub enum SpawnRefusal {
     /// A new project's name is taken: a project or folder by that name
     /// exists already. Permanent.
     ProjectExists,
+    /// A resume named a session the bridge has not indexed, or whose
+    /// transcript it may not read. Permanent.
+    UnknownSession,
+    /// A resume named a session a running agent already has. Permanent:
+    /// open that agent instead.
+    SessionLive,
+    /// A resume named a session that ran outside the allowlisted projects,
+    /// and the bridge does not resume those. Permanent.
+    OutsideProjects,
     /// A reason this app predates. Treated as permanent.
     #[serde(other)]
     Other,
@@ -437,7 +447,7 @@ pub enum SpawnRefusal {
 
 impl SpawnRefusal {
     /// Every known reason.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 11] = [
         Self::Disabled,
         Self::UnknownProject,
         Self::UnknownKind,
@@ -446,6 +456,9 @@ impl SpawnRefusal {
         Self::IdempotencyConflict,
         Self::InvalidRequest,
         Self::ProjectExists,
+        Self::UnknownSession,
+        Self::SessionLive,
+        Self::OutsideProjects,
     ];
 
     /// The reason's wire name, as serde writes it.
@@ -460,6 +473,9 @@ impl SpawnRefusal {
             Self::IdempotencyConflict => "idempotency_conflict",
             Self::InvalidRequest => "invalid_request",
             Self::ProjectExists => "project_exists",
+            Self::UnknownSession => "unknown_session",
+            Self::SessionLive => "session_live",
+            Self::OutsideProjects => "outside_projects",
             Self::Other => "other",
         }
     }
@@ -701,6 +717,13 @@ mod tests {
             assert_eq!(SpawnRefusal::from_wire(reason.as_str()), reason);
         }
         assert_eq!(SpawnRefusal::from_wire("moon"), SpawnRefusal::Other);
+        for (name, reason) in [
+            ("unknown_session", SpawnRefusal::UnknownSession),
+            ("session_live", SpawnRefusal::SessionLive),
+            ("outside_projects", SpawnRefusal::OutsideProjects),
+        ] {
+            assert_eq!(SpawnRefusal::from_wire(name), reason);
+        }
     }
 
     #[test]
@@ -714,6 +737,9 @@ mod tests {
             SpawnRefusal::IdempotencyConflict,
             SpawnRefusal::InvalidRequest,
             SpawnRefusal::ProjectExists,
+            SpawnRefusal::UnknownSession,
+            SpawnRefusal::SessionLive,
+            SpawnRefusal::OutsideProjects,
             SpawnRefusal::Other,
         ] {
             assert!(!permanent.is_transient(), "{permanent:?}");

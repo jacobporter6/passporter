@@ -29,6 +29,9 @@
 //! - [`audio`]: dictation uploads, `POST`/`PATCH /v1/audio`.
 //! - [`spawn`]: starting a new agent, `GET /v1/projects` and `POST /v1/agents`;
 //!   creating a project, `POST /v1/projects`.
+//! - [`end`]: ending an agent the phone started, `POST /v1/agents/:id/end`.
+//! - [`history`]: past sessions, `GET /v1/history`, reading one and
+//!   resuming it, `POST /v1/history/resume`.
 //! - [`runbook`]: preconfigured operations, `GET /v1/runbooks` and
 //!   `POST /v1/runbooks/:name/run`.
 //! - [`command`]: commands the agent asks the user to run (terminal mode),
@@ -52,9 +55,11 @@ pub mod audio;
 pub mod auth;
 pub mod car;
 pub mod command;
+pub mod end;
 pub mod error;
 pub mod event;
 pub mod headline;
+pub mod history;
 pub mod ids;
 pub mod keys;
 mod loose;
@@ -97,9 +102,14 @@ pub use command::{
     CommandResult, CommandRunRequest, CommandSource, MAX_CANDIDATES, MAX_COMMAND_CHARS,
     MAX_COMMAND_LINES, RunTarget, Terminal, TerminalKeysRequest, TerminalScreen,
 };
+pub use end::{EndRefusal, EndRequest, EndResult};
 pub use error::ValidationError;
 pub use event::AgentEvent;
 pub use headline::{MAX_HEADLINE_CHARS, TurnHeadline};
+pub use history::{
+    HistoryHit, HistoryHits, HistoryQuery, MAX_HISTORY_LIMIT, MAX_SEARCH_BYTES, ResumeRequest,
+    SearchText, SessionRef,
+};
 pub use ids::{
     AgentId, AttachmentId, AudioId, IdempotencyKey, OptionId, PaneId, PendingId, Seq, SessionId,
 };

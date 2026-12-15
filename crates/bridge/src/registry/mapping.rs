@@ -74,6 +74,7 @@ pub(crate) fn to_protocol(
         quiet_done: false,
         can: AgentCaps {
             thread: transcript_kinds.contains(&kind),
+            ..AgentCaps::default()
         },
     })
 }

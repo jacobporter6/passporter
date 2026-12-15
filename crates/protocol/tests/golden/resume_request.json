@@ -1,0 +1,10 @@
+[
+  {
+    "idempotencyKey": "9ca09978-ef89-46fd-9a85-118b84bee7b4",
+    "session": {
+      "kind": "codex",
+      "id": "9ca09978-ef89-46fd-9a85-118b84bee7b4"
+    },
+    "createdAt": 1762500000000
+  }
+]
