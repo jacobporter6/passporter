@@ -4,9 +4,12 @@ sidebar:
   order: 5
 sources:
   - crates/transcripts/src/lib.rs
-  - crates/transcripts/src/locate.rs
-  - crates/transcripts/src/folder.rs
-  - crates/transcripts/src/codex_locate.rs
+  - crates/transcripts/src/adapter.rs
+  - crates/transcripts/src/claude/mod.rs
+  - crates/transcripts/src/claude/folder.rs
+  - crates/transcripts/src/codex/mod.rs
+  - crates/transcripts/src/codex/locate.rs
+  - crates/transcripts/src/thread/mod.rs
   - crates/transcripts/src/tail.rs
   - crates/bridge/src/threads.rs
 ---
@@ -16,6 +19,36 @@ sources:
 What an agent said and did comes from its session transcript, not its
 screen. `crates/transcripts` turns those files into the thread the phone
 shows ([design §4](../design.md#4-data-sources-on-the-dev-machine)).
+
+## One module per agent kind
+
+Each agent kind that writes transcripts has one module: `claude/` and
+`codex/`. Each holds a type implementing `AgentAdapter`, which says where
+the kind's files live (`root`), how to find a live agent's file (`live`,
+a throttled `LiveLookup`) and how to parse its lines (`thread`).
+`Adapters` is the single list of the kinds that have transcripts. The
+bridge builds it once from its config, with `Adapters::builtin`, and
+dispatches through it; it never matches on the kind. An agent whose kind has
+no adapter (opencode, pi, …) simply has no thread.
+
+Two kinds of dispatch, on purpose:
+
+- **A trait object at the boundary.** The bridge keeps one adapter and one
+  stateful lookup per live agent, and its tests register adapters over
+  temporary directories.
+- **A crate-internal enum for parsing.** Each kind's parser runs per line
+  and builds items through the neutral thread core; a `Parser` enum matched
+  once per line keeps per-kind state (Claude's scope, Codex's cwd and turn
+  ids) out of the shared `Thread`.
+
+Everything else (the tailer, the thread store, turns, running tool calls,
+cursors, rendering and diffs) is kind-neutral.
+
+Adding a kind is a short checklist, on `AgentAdapter` in
+`crates/transcripts/src/adapter.rs`: a `protocol::AgentKind` variant, a
+`transcripts/src/<kind>/` module with its `Parser` arm and its
+`Adapters::builtin` line, a `bridge/src/agents/<kind>.rs` profile, and a
+config root key if the kind needs one.
 
 ```mermaid
 flowchart TB
@@ -31,6 +64,12 @@ flowchart TB
 ```
 
 ## Finding the file
+
+The bridge locates by the agent's own cwd (from its hooks or herdr's
+detection), falling back to the pane's foreground cwd only when there is
+none. That order is deliberate: the agent's cwd names the folder its
+transcript is filed under, while a subshell or tool the agent runs can move
+the foreground cwd elsewhere.
 
 - **Claude Code** appends each session to
   `~/.claude/projects/<cwd-slug>/<session>.jsonl`. herdr reports the session

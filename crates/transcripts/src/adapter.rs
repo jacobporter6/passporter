@@ -7,14 +7,10 @@
 //! the one list of the kinds that have transcripts; callers dispatch through
 //! it and never match on the kind themselves.
 //!
-//! # Adding an agent kind
-//!
-//! 1. A [`protocol::AgentKind`] variant with its herdr name (plus a
-//!    `SpawnKind` if it is spawnable).
-//! 2. A `transcripts/src/<kind>/` module implementing [`AgentAdapter`],
-//!    with its parse state, plus one line in [`Adapters::builtin`].
-//! 3. A `bridge/src/agents/<kind>.rs` profile and its arm in `profile()`.
-//! 4. A config root key, if the kind needs one.
+//! The boundary is a trait object because callers hold one adapter and one
+//! stateful lookup per live agent and tests register adapters over temporary
+//! directories. Parsing, on the per-line hot path, is instead a
+//! crate-internal enum matched once per line in `Thread::ingest`.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -30,8 +26,15 @@ use crate::thread::Thread;
 
 /// Everything Passporter knows about one agent kind's transcripts.
 ///
-/// Adding a kind is one module implementing this plus one line in
-/// [`Adapters::builtin`] (the checklist is in the `adapter` module docs).
+/// # Adding an agent kind
+///
+/// 1. A [`protocol::AgentKind`] variant with its herdr name (plus a
+///    `SpawnKind` if it is spawnable).
+/// 2. A `transcripts/src/<kind>/` module implementing this trait, with its
+///    parse state, plus one arm in the crate-internal `Parser` enum (in
+///    `thread/mod.rs`) and one line in [`Adapters::builtin`].
+/// 3. A `bridge/src/agents/<kind>.rs` profile and its arm in `profile()`.
+/// 4. A config root key, if the kind needs one.
 pub trait AgentAdapter: Send + Sync + fmt::Debug {
     /// The agent kind whose transcripts this reads.
     fn kind(&self) -> AgentKind;
@@ -70,8 +73,10 @@ pub struct LiveWant {
 /// Finds one live agent's transcript, as it may appear later.
 pub trait LiveLookup: Send + fmt::Debug {
     /// The transcript, as found so far. Blocking. Scans are throttled, and
-    /// once found a match is kept (see [`FolderLookup`](crate::FolderLookup)
-    /// and [`CodexLookup`](crate::CodexLookup) for when one is replaced).
+    /// once found a match is kept (see
+    /// [`ClaudeAdapter`](crate::claude::ClaudeAdapter) and
+    /// [`CodexAdapter`](crate::codex::CodexAdapter) for when a folder match
+    /// is replaced).
     /// `now` and `wall` are the same moment, monotonic and wall-clock.
     fn poll(&mut self, now: Instant, wall: SystemTime) -> Result<Option<Located>>;
 }

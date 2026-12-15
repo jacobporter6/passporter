@@ -1423,7 +1423,7 @@ mod corpus {
     use std::path::{Path, PathBuf};
 
     use protocol::ThreadContent;
-    use transcripts::{Scope, TranscriptReader};
+    use transcripts::{Scope, TranscriptReader, claude};
 
     use super::*;
 
@@ -1456,7 +1456,7 @@ mod corpus {
         let (mut messages, mut with, mut found, mut omitted) = (0_u64, 0_u64, 0_u64, 0_u64);
         let mut by_intent = [0_u64; 3];
         for path in &files {
-            let mut reader = TranscriptReader::new(path, Scope::Main);
+            let mut reader = TranscriptReader::with_thread(path, claude::thread(Scope::Main));
             if reader.refresh().is_err() {
                 continue;
             }

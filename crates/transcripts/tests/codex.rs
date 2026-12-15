@@ -5,7 +5,8 @@ use std::path::Path;
 
 use protocol::{ThreadContent, ThreadItem, ToolStatus, TurnIndex};
 use serde_json::json;
-use transcripts::{CodexLocator, CodexSession, Thread, TranscriptReader, codex};
+use transcripts::codex::CodexAdapter;
+use transcripts::{AgentAdapter, LiveWant, Thread, TranscriptReader, codex};
 
 fn fixture(name: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -202,16 +203,19 @@ fn a_reader_finds_and_follows_a_rollout() {
     let (head, tail) = text.split_at(text.len() / 2);
     std::fs::write(&path, head).expect("write");
 
-    let locator = CodexLocator::new(&sessions);
-    let found = locator
-        .find(&CodexSession::LatestIn {
-            cwd: "/work/codex-probe".into(),
-            not_before: None,
-        })
+    let adapter = CodexAdapter::new(&sessions);
+    let mut live = adapter.live(LiveWant {
+        cwd: "/work/codex-probe".into(),
+        session: None,
+        not_before: None,
+        scan_every: std::time::Duration::ZERO,
+    });
+    let found = live
+        .poll(std::time::Instant::now(), std::time::SystemTime::now())
         .expect("search");
-    assert_eq!(found.as_deref(), Some(path.as_path()));
+    assert_eq!(found.map(|f| f.path).as_deref(), Some(path.as_path()));
 
-    let mut reader = TranscriptReader::with_thread(&path, codex::thread());
+    let mut reader = adapter.reader(path.clone());
     reader.refresh().expect("first read");
     let before = reader.thread().items().len();
     std::fs::OpenOptions::new()

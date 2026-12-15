@@ -2,14 +2,14 @@
 
 use std::time::{Duration, Instant};
 
-/// Default minimum time between directory scans in a lookup
-/// ([`Lookup`](crate::Lookup), [`FolderLookup`](crate::FolderLookup),
-/// [`CodexLookup`](crate::CodexLookup)).
+/// Default minimum time between directory scans in a
+/// [`LiveLookup`](crate::LiveLookup) ([`LiveWant::scan_every`](crate::LiveWant::scan_every)).
 pub const DEFAULT_SCAN_INTERVAL: Duration = Duration::from_secs(5);
 
-/// At most one scan per interval, for [`Lookup`](crate::Lookup),
-/// [`FolderLookup`](crate::FolderLookup) and
-/// [`CodexLookup`](crate::CodexLookup).
+/// At most one scan per interval, for each lookup
+/// ([`Lookup`](crate::claude::locate::Lookup),
+/// [`FolderLookup`](crate::claude::folder::FolderLookup),
+/// [`CodexLookup`](crate::codex::locate::CodexLookup)).
 #[derive(Debug, Clone)]
 pub(crate) struct Throttle {
     interval: Duration,

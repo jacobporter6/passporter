@@ -66,7 +66,8 @@ flowchart LR
 | `registry` | herdr's agents as protocol `Agent`s, kept live from herdr events; broadcasts changes to the stream |
 | `server` | Routes, the auth middleware, the event stream, static files with the single-page fallback, security headers |
 | `auth` | Device pairing, signed 15-minute sessions, revocation; the admin socket the CLI uses |
-| `threads` | One transcript reader per open agent, polled and pushed as `thread_items` |
+| `threads` | One transcript reader per open agent, polled and pushed as `thread_items`. Readers come from the configured `transcripts::Adapters`, built once from `claude_projects_dir` and `codex_sessions_dir`; an agent whose kind has no adapter has no thread. The transcript is located by the agent's own cwd before the pane's foreground cwd, deliberately (a subshell can move the latter) |
+| `agents` | Per-kind TUI facts that are not about files: one `Profile` per kind (the screen dialect for `pending`, `@` mentions for attachments), with Claude's dialect and plain paths for kinds without one |
 | `pending` | What a blocked agent asks: parsed from its screen, with fuller text from the hook when it matches exactly |
 | `tldr` | TL;DRs, headlines, status lines and suggestions, cached and generated eagerly |
 | `actions` | `POST /v1/actions`: idempotency, rate limit, stale guard, policy, audit, then herdr |
@@ -76,6 +77,10 @@ flowchart LR
 | `control` | The herdr calls handlers make, behind a trait so tests use `FakeHerdr` |
 | `tls` | HTTPS for the reverse proxy, with leaf reloads on change or SIGHUP |
 | `doctor` | The read-only self-check behind `passporter doctor` |
+
+Adding an agent kind touches `agents` (its `Profile`) and the
+`transcripts` crate (its adapter); the checklist is on `AgentAdapter`
+([Transcripts](transcripts.md#one-module-per-agent-kind)).
 
 ## Rules every mutation follows
 

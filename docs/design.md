@@ -53,7 +53,7 @@ a VPN or tunnel → the herdr TUI. It works, but:
 ┌──────────────────────────────┐    ┌────────────────────────────┐    ┌──────────────────────────────────────────┐
 │ Passporter PWA (Leptos/WASM) │HTTPS│ one of:                    │HTTP │ passporter-bridge 127.0.0.1:8443          │
 │  • outbox (IndexedDB)        │+WSS │  • tailscale serve         │(loop│  ├─ herdr adapter ──► herdr socket API     │
-│  • recorder                  │════►│  • Caddy + public domain   │back)│  ├─ transcript reader ──► ~/.claude/…jsonl │
+│  • recorder                  │════►│  • Caddy + public domain   │back)│  ├─ transcripts ──► ~/.claude, ~/.codex    │
 │  • Web Push (wake pings) ◄───┼──┐  │  • your own edge (§3, ex.) │════►│  ├─ hook receiver ◄── Claude Code hooks    │
 └──────────────────────────────┘  │  └────────────────────────────┘    │  ├─ tl;dr + suggestions (claude -p)        │
                                   │                                    │  ├─ transcription ──► whisper.cpp (local)  │
@@ -95,14 +95,14 @@ Three deliverables:
 
 | Component | What | Where |
 |---|---|---|
-| `crates/bridge` | Rust service (axum) on the dev machine. Wraps herdr + Claude transcripts into a small, typed, authenticated API. | systemd user unit (or any supervisor); reachable only through your HTTPS proxy |
+| `crates/bridge` | Rust service (axum) on the dev machine. Wraps herdr + agent transcripts (Claude Code, Codex) into a small, typed, authenticated API. | systemd user unit (or any supervisor); reachable only through your HTTPS proxy |
 | `crates/web` | Mobile-first PWA, Rust compiled to WASM (Leptos). Works on its own in Chrome; also the UI inside the Android app. | served by the bridge |
 | `apps/android` (built; device and car checks by a human pending) | Tauri 2 mobile shell around `crates/web` plus Kotlin plugins: notifications with inline reply, Android Auto messaging, the bridge's built-in notification transport or UnifiedPush, recording that survives app kills. | sideloaded APK |
 
 Shared crates: `crates/protocol` (serde types compiled into both the bridge and
 the WASM frontend, so an API mismatch is a build error), `crates/herdr`
-(typed herdr client), `crates/transcripts` (Claude Code and Codex transcript
-readers) and `crates/summarize` (the TL;DR and suggestion model calls).
+(typed herdr client), `crates/transcripts` (agent transcript
+readers, one module per agent kind) and `crates/summarize` (the TL;DR and suggestion model calls).
 
 ## 4. Data sources on the dev machine
 
@@ -118,16 +118,34 @@ screen only as a last resort.
 | Answering a dialog | `herdr agent send-keys` (digits, arrows, enter, esc) | raw-keys pad in the UI |
 | Code changes in a turn | transcript edit/write tool calls + `git diff --stat` in the agent's cwd | — |
 
-Non-Claude agents (codex, opencode, pi and others herdr knows) still get list,
+Every agent herdr knows (claude, codex, opencode, pi and others) gets list,
 state, prompt, keys and screen-read support through herdr. Transcripts are
-read per agent kind (`transcripts::Format`): Claude and Codex (codex-cli
-0.166) have threads, and TL;DRs, headlines, status lines and reply
-suggestions only when herdr reports their session id (never from a rollout
-guessed by cwd). Codex approval
-dialogs are screen-parsed into chips with the same risk rules as Claude's
-(approve once is low; *don't ask again* / *for this session* is elevated).
-Hooks are Claude-only. Under `~/.codex` the bridge reads `sessions/` and
-nothing else (it holds credentials).
+read per agent kind through **adapters**: `crates/transcripts` has one module
+per kind that writes transcripts (`claude`, `codex`), each implementing
+`AgentAdapter` (where its files live, how a live agent's file is found, how
+its lines parse), and `transcripts::Adapters` is the single list of the kinds
+that have them. The bridge builds it once from the config
+(`claude_projects_dir`, `codex_sessions_dir`) and never matches on the kind
+itself: an agent has a thread exactly when its kind has an adapter. Today that is Claude and Codex (codex-cli 0.166); both get
+TL;DRs, headlines, status lines and reply suggestions only when herdr
+reports their session id (never from a file guessed by folder). The adapter
+boundary is a trait object, because the bridge holds one stateful lookup per
+live agent and tests register adapters over temporary directories; parsing,
+on the per-line hot path, is a crate-internal enum instead. To locate a
+transcript the bridge uses the agent's own cwd before the pane's foreground
+cwd, deliberately: the agent's cwd names the folder its transcript is filed
+under, while a subshell or tool the agent runs can move the foreground one.
+
+What the bridge knows about a kind's TUI rather than its files lives in
+`bridge/src/agents/`: one `Profile` per kind (the screen dialect its dialogs
+are parsed with, and whether a prompt names an attachment with an `@`
+mention), with kinds that have none falling back to Claude's dialect and
+plain paths. Codex approval dialogs are screen-parsed into chips with the
+same risk rules as Claude's (approve once is low; *don't ask again* / *for
+this session* is elevated). Hooks exist only for Claude Code. Under
+`~/.codex` the bridge reads `sessions/` and nothing else (it holds
+credentials). Adding a kind is a short checklist, on `AgentAdapter` in
+`crates/transcripts/src/adapter.rs`.
 
 Hook event names and payloads were checked against Claude Code 2.1.x
 (docs/hooks.md); a newer Claude Code may change them.
