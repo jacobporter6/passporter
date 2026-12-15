@@ -394,7 +394,7 @@ impl Feed {
 mod tests {
     use std::time::Duration;
 
-    use protocol::{AgentKind, AgentStatus, PendingId, Seq, Timestamp};
+    use protocol::{AgentCaps, AgentKind, AgentStatus, PendingId, Seq, Timestamp};
 
     use super::*;
 
@@ -413,6 +413,7 @@ mod tests {
             status_line: None,
             ask: None,
             quiet_done: false,
+            can: AgentCaps::default(),
         }
     }
 

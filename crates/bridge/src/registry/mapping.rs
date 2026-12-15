@@ -6,8 +6,8 @@
 //! it reaches any client, notification or car display.
 
 use protocol::{
-    Agent, AgentId, AgentKind, AgentStatus, MAX_ASK_CHARS, PaneId, PendingInput, Seq, SessionId,
-    Timestamp,
+    Agent, AgentCaps, AgentId, AgentKind, AgentStatus, MAX_ASK_CHARS, PaneId, PendingInput, Seq,
+    SessionId, Timestamp,
 };
 
 use super::repo::RepoLocation;
@@ -44,12 +44,15 @@ pub(crate) fn agent_id(agent: &herdr::Agent) -> Result<AgentId, Unrepresentable>
 }
 
 /// Maps one herdr agent. `now` becomes `status_since`; the hub keeps the
-/// previous value when the agent's state has not actually changed.
+/// previous value when the agent's state has not actually changed. An agent
+/// of one of the `transcript_kinds` gets [`AgentCaps::thread`].
 pub(crate) fn to_protocol(
     agent: &herdr::Agent,
     location: &RepoLocation,
     now: Timestamp,
+    transcript_kinds: &[AgentKind],
 ) -> Result<Agent, Unrepresentable> {
+    let kind = AgentKind::from_herdr(agent.kind.as_deref());
     Ok(Agent {
         id: agent_id(agent)?,
         title: title(agent),
@@ -64,11 +67,14 @@ pub(crate) fn to_protocol(
         status_since: now,
         // herdr's `done` is exactly "finished, not yet looked at".
         unread: agent.agent_status == herdr::AgentStatus::Done,
-        kind: kind(agent.kind.as_deref()),
+        kind,
         headline: None,
         status_line: None,
         ask: None,
         quiet_done: false,
+        can: AgentCaps {
+            thread: transcript_kinds.contains(&kind),
+        },
     })
 }
 
@@ -97,12 +103,6 @@ pub(crate) fn status(status: herdr::AgentStatus) -> AgentStatus {
         herdr::AgentStatus::Done => AgentStatus::Done,
         herdr::AgentStatus::Unknown => AgentStatus::Unknown,
     }
-}
-
-/// The protocol kind of a herdr agent kind (`claude`, `codex`, …); see
-/// [`AgentKind::from_herdr`].
-pub(crate) fn kind(kind: Option<&str>) -> AgentKind {
-    AgentKind::from_herdr(kind)
 }
 
 /// A label: [`display_line`] capped at [`MAX_LABEL_CHARS`]. A label left
@@ -177,7 +177,7 @@ mod tests {
     #[test]
     fn maps_every_field() {
         let now = Timestamp::from_unix_millis(42);
-        let agent = to_protocol(&herdr_agent(), &location(), now).expect("maps");
+        let agent = to_protocol(&herdr_agent(), &location(), now, &[]).expect("maps");
         assert_eq!(agent.id.to_string(), "w7:p1");
         assert_eq!(agent.title, "Fix the login flow");
         assert_eq!(agent.repo, "gadget");
@@ -188,6 +188,7 @@ mod tests {
         assert!(!agent.unread);
         assert_eq!(agent.kind, AgentKind::Claude);
         assert_eq!(agent.headline, None);
+        assert!(!agent.can.thread, "no transcript kinds configured");
     }
 
     #[test]
@@ -232,24 +233,32 @@ mod tests {
         let mut agent = herdr_agent();
         agent.agent_status = herdr::AgentStatus::Done;
         agent.kind = Some("aider".to_owned());
-        let mapped = to_protocol(&agent, &location(), Timestamp::default()).expect("maps");
+        let mapped = to_protocol(&agent, &location(), Timestamp::default(), &[]).expect("maps");
         assert!(mapped.unread);
         assert_eq!(mapped.status, AgentStatus::Done);
         assert_eq!(mapped.kind, AgentKind::Unknown);
-        assert_eq!(kind(Some("codex")), AgentKind::Codex);
-        assert_eq!(kind(Some("opencode")), AgentKind::Opencode);
-        assert_eq!(kind(Some("pi")), AgentKind::Pi);
     }
 
     #[test]
-    fn every_known_herdr_kind_maps_and_others_are_unknown() {
-        assert_eq!(kind(Some("claude")), AgentKind::Claude);
-        assert_eq!(kind(Some("codex")), AgentKind::Codex);
-        assert_eq!(kind(Some("opencode")), AgentKind::Opencode);
-        assert_eq!(kind(Some("pi")), AgentKind::Pi);
-        assert_eq!(kind(Some("aider")), AgentKind::Unknown);
-        assert_eq!(kind(Some("Claude")), AgentKind::Unknown, "case matters");
-        assert_eq!(kind(None), AgentKind::Unknown);
+    fn can_thread_follows_the_transcript_kinds() {
+        let thread = |herdr_kind: &str, kinds: &[AgentKind]| {
+            let mut agent = herdr_agent();
+            agent.kind = Some(herdr_kind.to_owned());
+            to_protocol(&agent, &location(), Timestamp::default(), kinds)
+                .expect("maps")
+                .can
+                .thread
+        };
+        let both = [AgentKind::Claude, AgentKind::Codex];
+        assert!(thread("claude", &both));
+        assert!(thread("codex", &both));
+        assert!(!thread("pi", &both), "no adapter, no thread");
+        assert!(!thread("aider", &both));
+        assert!(
+            !thread("codex", &[AgentKind::Claude]),
+            "Codex not configured"
+        );
+        assert!(!thread("claude", &[]));
     }
 
     #[test]
@@ -258,7 +267,7 @@ mod tests {
             repo: "r".to_owned(),
             worktree: Some("\u{202E}".to_owned()),
         };
-        let mapped = to_protocol(&herdr_agent(), &loc, Timestamp::default()).expect("maps");
+        let mapped = to_protocol(&herdr_agent(), &loc, Timestamp::default(), &[]).expect("maps");
         assert_eq!(mapped.worktree, None);
     }
 

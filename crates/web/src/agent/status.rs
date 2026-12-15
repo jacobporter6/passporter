@@ -13,7 +13,7 @@ use core::time::Duration;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use protocol::{Agent, AgentId, AgentKind, AgentStatus, StatusLine, Timestamp};
+use protocol::{Agent, AgentId, AgentStatus, StatusLine, Timestamp};
 
 use crate::api::StatusRefresh;
 use crate::session;
@@ -128,14 +128,15 @@ impl Refresh {
     }
 }
 
-/// Whether the bar belongs on `agent`'s screen: only a working Claude
-/// agent can have a status line (other kinds have no transcript).
+/// Whether the bar belongs on `agent`'s screen: only a working agent whose
+/// transcript the bridge reads ([`can.thread`](protocol::AgentCaps::thread))
+/// can have a status line.
 #[must_use]
 pub fn may_have_line(agent: &Agent) -> bool {
-    agent.status == AgentStatus::Working && agent.kind == AgentKind::Claude
+    agent.status == AgentStatus::Working && agent.can.thread
 }
 
-/// The top of the agent screen while a Claude agent works: its status
+/// The top of the agent screen while an agent with a transcript works: its status
 /// line and age, tappable for a fresh one. Hidden once the bridge says no
 /// line can come (it has no summarizer) while none is shown.
 #[component]
@@ -237,7 +238,7 @@ pub fn StatusLineBar(id: AgentId, agent: Memo<Option<Agent>>) -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use protocol::Seq;
+    use protocol::{AgentCaps, AgentKind, Seq};
 
     use super::*;
 
@@ -263,7 +264,7 @@ mod tests {
     }
 
     fn agent(status: AgentStatus, text: Option<&str>) -> Agent {
-        Agent {
+        let mut agent = Agent {
             id: "w1:p1~abc".parse().unwrap(),
             title: "circus".into(),
             repo: "passporter".into(),
@@ -280,7 +281,10 @@ mod tests {
             }),
             ask: None,
             quiet_done: false,
-        }
+            can: AgentCaps::default(),
+        };
+        agent.can.thread = true;
+        agent
     }
 
     #[test]
@@ -349,11 +353,15 @@ mod tests {
     }
 
     #[test]
-    fn only_working_claude_agents_have_a_bar() {
+    fn only_working_agents_with_a_thread_have_a_bar() {
         assert!(may_have_line(&agent(AgentStatus::Working, None)));
         assert!(!may_have_line(&agent(AgentStatus::Blocked, None)));
         let mut codex = agent(AgentStatus::Working, None);
         codex.kind = AgentKind::Codex;
-        assert!(!may_have_line(&codex));
+        assert!(may_have_line(&codex), "the bridge serves Codex lines too");
+        let mut pi = agent(AgentStatus::Working, None);
+        pi.kind = AgentKind::Pi;
+        pi.can = AgentCaps::default();
+        assert!(!may_have_line(&pi), "no transcript, no line");
     }
 }

@@ -175,7 +175,7 @@ pub fn next_blocked(agents: &[Agent], current: Option<&AgentId>) -> Option<Agent
 
 #[cfg(test)]
 mod tests {
-    use protocol::{AgentKind, Seq, Timestamp};
+    use protocol::{AgentCaps, AgentKind, Seq, Timestamp};
 
     use super::*;
 
@@ -194,6 +194,7 @@ mod tests {
             status_line: None,
             ask: None,
             quiet_done: false,
+            can: AgentCaps::default(),
         }
     }
 

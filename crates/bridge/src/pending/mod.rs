@@ -40,7 +40,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use herdr::{AgentStatus, ReadSource};
-use protocol::{AgentEvent, AgentId, SessionId};
+use protocol::{AgentEvent, AgentId, AgentKind, SessionId};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
@@ -137,8 +137,7 @@ impl Pendings {
             .read(&agent.pane_id, ReadSource::Visible, None)
             .await?;
         // `screen-<u64>-<hex>` is always a valid id.
-        let dialect =
-            crate::agents::profile(crate::registry::agent_kind(agent.kind.as_deref())).dialect;
+        let dialect = crate::agents::profile(AgentKind::from_herdr(agent.kind.as_deref())).dialect;
         let Some(mut dialog) = parse::parse(&screen.text, agent.state_change_seq, dialect) else {
             return Ok(None);
         };

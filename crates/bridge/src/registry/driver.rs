@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use herdr::{ErrorCode, Event, EventStream, Herdr, PaneId, Subscription, Target, WorkspaceId};
-use protocol::Timestamp;
+use protocol::{AgentKind, Timestamp};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
@@ -69,6 +69,9 @@ pub struct RegistrySettings {
     pub retry_max: Duration,
     /// Which agents the list flags `quietDone`.
     pub quiet_done: QuietDone,
+    /// The agent kinds the bridge reads transcripts of (one per configured
+    /// transcript adapter): their agents are listed with `can.thread`.
+    pub transcript_kinds: Vec<AgentKind>,
 }
 
 impl Default for RegistrySettings {
@@ -78,6 +81,7 @@ impl Default for RegistrySettings {
             retry_min: Duration::from_millis(250),
             retry_max: Duration::from_secs(30),
             quiet_done: QuietDone::default(),
+            transcript_kinds: Vec::new(),
         }
     }
 }
@@ -458,9 +462,10 @@ impl<H: Herdr + 'static> Driver<H> {
     /// of the orchestrator's.
     fn map(&self, agent: &herdr::Agent, now: Timestamp) -> Option<protocol::Agent> {
         let location = self.repos.get(cwd(agent));
-        let mut mapped = mapping::to_protocol(agent, &location, now)
-            .inspect_err(|error| tracing::warn!(%error, "skipping agent"))
-            .ok()?;
+        let mut mapped =
+            mapping::to_protocol(agent, &location, now, &self.settings.transcript_kinds)
+                .inspect_err(|error| tracing::warn!(%error, "skipping agent"))
+                .ok()?;
         mapped.quiet_done = self.settings.quiet_done.is_quiet(&self.placement(agent));
         Some(mapped)
     }

@@ -1,10 +1,13 @@
 //! Agent threads from agent transcripts (`GET /v1/agents/:id/thread`, and
 //! `thread_items` events on the stream).
 //!
-//! The transcript source depends on the agent kind: the configured
-//! [`AgentAdapter`] for it ([`ThreadSettings::adapters`]), such as a Claude
-//! agent's session transcript under `~/.claude/projects`, or a Codex
-//! agent's rollout under `~/.codex/sessions`. When herdr reports the
+//! The configured adapters ([`ThreadSettings::adapters`]) are the one list
+//! of agent kinds with a thread: the registry lists those kinds' agents
+//! with [`can.thread`](protocol::AgentCaps::thread) ([`has_transcript`]),
+//! and an agent of any other kind has no thread. A kind's [`AgentAdapter`]
+//! finds and parses its transcripts, such as a Claude agent's session
+//! transcript under `~/.claude/projects`, or a Codex agent's rollout under
+//! `~/.codex/sessions`. When herdr reports the
 //! agent's session id, that names the file (an id that names no file gets
 //! no thread). When it reports none (a Claude agent running without hooks,
 //! as the swarm's do), the transcript is **matched by folder**: the
@@ -153,16 +156,15 @@ impl ThreadSource {
     }
 }
 
-/// Whether `agent` (as the registry lists it) may have a transcript: a
-/// Claude or Codex agent, with or without a session id (see
+/// Whether `agent` (as the registry lists it) may have a transcript: the
+/// registry flags [`can.thread`](protocol::AgentCaps::thread) on agents of
+/// a kind with a configured adapter, with or without a session id (see
 /// [`ThreadSource::for_agent`]). The cheap test for which agents get
 /// model-written summaries; which session they are keyed on is
 /// [`Threads::summary_source`]'s answer.
-// Interim: this still names the kinds rather than asking the configured
-// adapters; it becomes `agent.can.thread` once the registry sets that.
 #[must_use]
 pub fn has_transcript(agent: &protocol::Agent) -> bool {
-    matches!(agent.kind, AgentKind::Claude | AgentKind::Codex)
+    agent.can.thread
 }
 
 /// The held items of one finished turn: what a TL;DR summarizes.

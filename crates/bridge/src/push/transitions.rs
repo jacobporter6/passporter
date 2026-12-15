@@ -127,7 +127,7 @@ impl Lapse {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use protocol::{AgentKind, Timestamp};
+    use protocol::{AgentCaps, AgentKind, Timestamp};
 
     use super::*;
 
@@ -147,6 +147,7 @@ pub(crate) mod tests {
             status_line: None,
             ask: None,
             quiet_done: false,
+            can: AgentCaps::default(),
         }
     }
 

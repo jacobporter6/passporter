@@ -1922,15 +1922,15 @@ fn finished_turns(
 
 #[cfg(test)]
 mod tests {
-    use protocol::AgentKind;
     use protocol::{Agent, Seq, Timestamp};
+    use protocol::{AgentCaps, AgentKind};
 
     use super::*;
 
     const NONE: [AgentId; 0] = [];
 
     fn agent(pane: &str, kind: AgentKind, status: AgentStatus) -> Agent {
-        Agent {
+        let mut agent = Agent {
             id: format!("{pane}~5f0c6a1e").parse().expect("agent id"),
             title: "worker".into(),
             repo: "repo".into(),
@@ -1944,7 +1944,11 @@ mod tests {
             status_line: None,
             ask: None,
             quiet_done: false,
-        }
+            can: AgentCaps::default(),
+        };
+        // As the registry lists it with the Claude and Codex adapters.
+        agent.can.thread = matches!(kind, AgentKind::Claude | AgentKind::Codex);
+        agent
     }
 
     fn updated(agent: Agent) -> AgentEvent {
