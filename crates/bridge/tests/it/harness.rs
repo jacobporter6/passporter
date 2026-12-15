@@ -31,7 +31,7 @@ use futures_util::{SinkExt, StreamExt};
 use herdr::fake::FakeEvents;
 use herdr::{
     Agent, CreatedTab, CreatedWorkspace, EventStream, FakeHerdr, Herdr, Pane, PaneId, ReadSource,
-    Screen, ServerInfo, ShellWait, SplitDirection, StartAgent, Subscription, TabId, Target,
+    Screen, ServerInfo, ShellWait, SplitDirection, StartAgent, Subscription, Tab, TabId, Target,
     Workspace, WorkspaceId,
 };
 use protocol::AgentEvent;
@@ -266,6 +266,9 @@ impl Herdr for CuttableHerdr {
     }
     async fn send_pane_keys(&self, pane: &PaneId, keys: &[&str]) -> herdr::Result<()> {
         self.fake.send_pane_keys(pane, keys).await
+    }
+    async fn tab(&self, tab: &TabId) -> herdr::Result<Tab> {
+        self.fake.tab(tab).await
     }
     async fn close_pane(&self, pane: &PaneId) -> herdr::Result<()> {
         self.fake.close_pane(pane).await

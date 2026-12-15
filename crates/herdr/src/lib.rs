@@ -19,7 +19,7 @@ mod model;
 #[cfg(feature = "fake")]
 pub mod fake;
 #[cfg(feature = "fake")]
-pub use fake::{Call, FakeHerdr, Fault, Method, TICK};
+pub use fake::{Call, Closed, FakeHerdr, Fault, Method, TICK};
 #[cfg(feature = "fake")]
 pub mod replay;
 #[cfg(feature = "fake")]
