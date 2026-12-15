@@ -18,5 +18,10 @@
   {
     "status": "failed",
     "message": "herdr: timed out"
+  },
+  {
+    "status": "refused",
+    "reason": "session_live",
+    "message": "That session is already running."
   }
 ]

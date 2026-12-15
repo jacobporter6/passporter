@@ -7,7 +7,7 @@
 //! retrying with the same key.
 
 use protocol::{
-    ActionResult, CommandResult, CreateProjectResult, RunbookResult, SpawnResult, Tldr,
+    ActionResult, CommandResult, CreateProjectResult, EndResult, RunbookResult, SpawnResult, Tldr,
 };
 use serde::de::DeserializeOwned;
 
@@ -275,6 +275,12 @@ pub fn command_outcome(response: &HttpResponse) -> Result<CommandResult, ApiErro
     decided_outcome(response, CommandResult::Unknown)
 }
 
+/// Interprets the response to `POST /v1/agents/:id/end`, by the same rules
+/// as [`spawn_outcome`] (a retry with the same key never closes twice).
+pub fn end_outcome(response: &HttpResponse) -> Result<EndResult, ApiError> {
+    decided_outcome(response, EndResult::Unknown)
+}
+
 /// A known result at any status, `unknown` for an unreadable 2xx, else an
 /// error.
 fn decided_outcome<T>(response: &HttpResponse, unknown: T) -> Result<T, ApiError>
@@ -507,5 +513,31 @@ mod tests {
         let edge = spawn_outcome(&resp(502, "<html>")).unwrap_err();
         assert!(edge.is_retryable());
         assert!(spawn_outcome(&lost(503)).unwrap_err().is_retryable());
+        let live = r#"{"status":"refused","reason":"session_live","message":"open it"}"#;
+        assert_eq!(
+            spawn_outcome(&resp(409, live)),
+            Ok(SpawnResult::Refused {
+                reason: SpawnRefusal::SessionLive,
+                message: "open it".into()
+            })
+        );
+    }
+
+    #[test]
+    fn end_outcomes_follow_the_outbox_rules() {
+        assert_eq!(
+            end_outcome(&resp(200, r#"{"status":"ended"}"#)),
+            Ok(EndResult::Ended)
+        );
+        let busy = r#"{"status":"refused","reason":"busy","message":"working"}"#;
+        assert_eq!(
+            end_outcome(&resp(409, busy)),
+            Ok(EndResult::Refused {
+                reason: protocol::EndRefusal::Busy,
+                message: "working".into()
+            })
+        );
+        assert_eq!(end_outcome(&resp(200, "<html>")), Ok(EndResult::Unknown));
+        assert!(end_outcome(&lost(503)).unwrap_err().is_retryable());
     }
 }

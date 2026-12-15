@@ -19,8 +19,9 @@ use core::future::Future;
 
 use protocol::{
     Action, Agent, AgentId, AgentScreen, BridgeVersion, CommandList, CommandResult,
-    CommandRunRequest, CreateProjectRequest, CreateProjectResult, PaneId, PendingInput, PushKey,
-    PushSubscriptions, RunbookList, RunbookName, RunbookResult, RunbookRunRequest, SpawnOptions,
+    CommandRunRequest, CreateProjectRequest, CreateProjectResult, EndRequest, EndResult,
+    HistoryHits, HistoryQuery, PaneId, PendingInput, PushKey, PushSubscriptions, ResumeRequest,
+    RunbookList, RunbookName, RunbookResult, RunbookRunRequest, SessionRef, SpawnOptions,
     SpawnRequest, SpawnResult, TerminalKeysRequest, TerminalScreen, ThreadCursor, ThreadPage,
     TurnIndex,
 };
@@ -146,6 +147,47 @@ impl<T: Transport, A: TokenSource> ApiClient<T, A> {
             .map_err(|e| ApiError::Encode(e.to_string()))?;
         let response = self.send(request).await?;
         response::project_outcome(&response)
+    }
+
+    /// `POST /v1/agents/:id/end`: closes the tab of an agent the phone
+    /// started. Refusals come back as [`EndResult`] values, not errors; see
+    /// [`response::end_outcome`].
+    pub async fn end(&self, agent: &AgentId, request: &EndRequest) -> Result<EndResult, ApiError> {
+        let request = request::post_end(agent, request, self.auth.current())
+            .map_err(|e| ApiError::Encode(e.to_string()))?;
+        let response = self.send(request).await?;
+        response::end_outcome(&response)
+    }
+
+    /// `GET /v1/history?q=&kind=&limit=`: past sessions matching `query`,
+    /// best first.
+    pub async fn history(&self, query: HistoryQuery) -> Result<HistoryHits, ApiError> {
+        self.read(&Endpoint::History(query)).await
+    }
+
+    /// `GET /v1/history/:kind/:id/thread?since=&limit=`: a page of a past
+    /// session's thread.
+    pub async fn history_thread(
+        &self,
+        session: SessionRef,
+        since: Option<ThreadCursor>,
+        limit: Option<u32>,
+    ) -> Result<ThreadPage, ApiError> {
+        self.read(&Endpoint::HistoryThread {
+            session,
+            since,
+            limit,
+        })
+        .await
+    }
+
+    /// `POST /v1/history/resume`: starts a past session again. Answered
+    /// like [`spawn`](Self::spawn).
+    pub async fn resume(&self, request: &ResumeRequest) -> Result<SpawnResult, ApiError> {
+        let request = request::post_resume(request, self.auth.current())
+            .map_err(|e| ApiError::Encode(e.to_string()))?;
+        let response = self.send(request).await?;
+        response::spawn_outcome(&response)
     }
 
     /// `GET /v1/runbooks`: the runbooks this device may run, each with its
@@ -437,6 +479,70 @@ mod tests {
                 .unwrap()
                 .contains(r#""project":"web""#)
         );
+    }
+
+    #[test]
+    fn history_searches_reads_and_resumes() {
+        let fake = FakeTransport::answering(
+            200,
+            r#"{"hits":[{"session":{"kind":"codex","id":"s1"},"project":"web","updated":1,
+                "snippet":"flaky","marks":[[0,5]],"cursor":4,"turn":2}],"indexing":true}"#,
+        );
+        let client = ApiClient::new(&fake, MemoryToken::new(BearerToken::new("t").unwrap()));
+        let query = HistoryQuery {
+            q: protocol::SearchText::new("flaky").unwrap(),
+            kind: None,
+            limit: Some(10),
+        };
+        let hits = now(client.history(query)).unwrap();
+        assert!(hits.indexing);
+        let session = hits.hits[0].session.clone();
+
+        fake.responses.borrow_mut().push(Ok(HttpResponse::new(
+            200,
+            r#"{"epoch":"e-archive","items":[],"resumeCursor":4}"#,
+        )));
+        let page = now(client.history_thread(session.clone(), Some(ThreadCursor(3)), None));
+        assert_eq!(page.unwrap().resume_cursor, ThreadCursor(4));
+
+        fake.responses.borrow_mut().push(Ok(HttpResponse::new(
+            409,
+            r#"{"status":"refused","reason":"session_live"}"#,
+        )));
+        let request = ResumeRequest {
+            idempotency_key: protocol::IdempotencyKey::new("9ca09978-ef89-46fd-9a85-118b84bee7b4")
+                .unwrap(),
+            session,
+            created_at: protocol::Timestamp::from_unix_millis(0),
+        };
+        assert!(matches!(
+            now(client.resume(&request)),
+            Ok(SpawnResult::Refused {
+                reason: protocol::SpawnRefusal::SessionLive,
+                ..
+            })
+        ));
+        let sent = fake.sent.borrow();
+        assert_eq!(sent[0].path, "/v1/history?q=flaky&limit=10");
+        assert_eq!(sent[1].path, "/v1/history/codex/s1/thread?since=3");
+        assert_eq!(sent[2].method, Method::Post);
+        assert_eq!(sent[2].path, "/v1/history/resume");
+    }
+
+    #[test]
+    fn ending_posts_to_the_agent() {
+        let fake = FakeTransport::answering(200, r#"{"status":"ended"}"#);
+        let client = ApiClient::new(&fake, MemoryToken::new(BearerToken::new("t").unwrap()));
+        let request = EndRequest {
+            idempotency_key: protocol::IdempotencyKey::new("9ca09978-ef89-46fd-9a85-118b84bee7b4")
+                .unwrap(),
+            expected_seq: protocol::Seq(3),
+            confirm: false,
+        };
+        assert_eq!(now(client.end(&agent(), &request)), Ok(EndResult::Ended));
+        let sent = fake.sent.borrow();
+        assert_eq!(sent[0].method, Method::Post);
+        assert_eq!(sent[0].path, "/v1/agents/w1:p1/end");
     }
 
     #[test]

@@ -583,9 +583,10 @@ fn status_for(result: &SpawnResult) -> StatusCode {
         SpawnResult::Spawned { .. } | SpawnResult::Failed { .. } => StatusCode::OK,
         SpawnResult::Refused { reason, .. } => match reason {
             SpawnRefusal::InvalidRequest => StatusCode::BAD_REQUEST,
-            SpawnRefusal::Disabled => StatusCode::NOT_FOUND,
+            SpawnRefusal::Disabled | SpawnRefusal::UnknownSession => StatusCode::NOT_FOUND,
             SpawnRefusal::StepUpRequired => StatusCode::FORBIDDEN,
             SpawnRefusal::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            SpawnRefusal::SessionLive => StatusCode::CONFLICT,
             _ => StatusCode::UNPROCESSABLE_ENTITY,
         },
         SpawnResult::Unknown => StatusCode::INTERNAL_SERVER_ERROR,
@@ -659,5 +660,20 @@ mod tests {
             SpawnRefusal::UnknownProject,
             ""
         )));
+    }
+
+    #[test]
+    fn resume_refusals_have_their_own_statuses() {
+        for (reason, status) in [
+            (SpawnRefusal::UnknownSession, StatusCode::NOT_FOUND),
+            (SpawnRefusal::SessionLive, StatusCode::CONFLICT),
+            (
+                SpawnRefusal::OutsideProjects,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            assert_eq!(status_for(&refused(reason, "")), status, "{reason:?}");
+            assert!(!SpawnRequest::is_transient(&refused(reason, "")));
+        }
     }
 }
