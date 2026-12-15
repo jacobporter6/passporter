@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use transcripts::claude::ClaudeAdapter;
 
 use bridge::tldr::{DynSummarizer, SharedSummarizer};
 use herdr::{AgentSession, AgentStatus, PaneId};
@@ -479,7 +480,11 @@ async fn bridge_adjusted(
 ) -> Bridge {
     let summarizer = SharedSummarizer::new(Arc::clone(fake) as Arc<dyn DynSummarizer>);
     Bridge::start_with(herdr, |settings| {
-        settings.threads.projects_dir = Some(projects);
+        settings.threads.adapters = settings
+            .threads
+            .adapters
+            .clone()
+            .with(Arc::new(ClaudeAdapter::new(projects)));
         settings.tldr.summarizer = Some(summarizer);
         settings.tldr.settle = Duration::from_millis(10);
         adjust(settings);

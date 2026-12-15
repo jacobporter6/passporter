@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+use transcripts::claude::ClaudeAdapter;
 
 use bridge::tldr::StatusSettings;
 use herdr::AgentStatus;
@@ -40,7 +41,11 @@ impl Folder {
         fs::create_dir_all(&project).expect("project dir");
         prepare(&project);
         let bridge = Bridge::start_with(CuttableHerdr::new(), |settings| {
-            settings.threads.projects_dir = Some(projects);
+            settings.threads.adapters = settings
+                .threads
+                .adapters
+                .clone()
+                .with(Arc::new(ClaudeAdapter::new(projects)));
             settings.threads.scan_every = Duration::from_millis(50);
         })
         .await;

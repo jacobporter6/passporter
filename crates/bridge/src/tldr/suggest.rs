@@ -374,7 +374,8 @@ impl Suggestions {
         if !self.enabled() || !agent.agent_status.is_ready() {
             return SuggestionsState::None;
         }
-        let Some(source) = ThreadSource::for_agent(id.clone(), agent) else {
+        let Some(source) = ThreadSource::for_agent(id.clone(), agent, self.deps.threads.adapters())
+        else {
             return SuggestionsState::None;
         };
         let key = TurnKey {

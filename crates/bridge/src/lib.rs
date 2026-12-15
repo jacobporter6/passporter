@@ -58,6 +58,7 @@ use std::sync::Arc;
 use axum::extract::connect_info::Connected;
 use axum::serve::{IncomingStream, Listener};
 use herdr::Herdr;
+use protocol::AgentKind;
 
 use crate::actions::{ActionSettings, Actions};
 use crate::attachments::{AttachmentSettings, Attachments};
@@ -188,11 +189,13 @@ impl Settings {
             .map(Arc::new);
         let mut server = ServerSettings::new(&config.static_dir);
         server.trusted_proxy = config.trusted_proxy;
-        let projects_dir = config.claude_projects_dir.clone().or_else(|| {
-            transcripts::Locator::from_env()
-                .ok()
-                .map(|locator| locator.projects_dir().to_path_buf())
-        });
+        let overrides: Vec<_> = [
+            (AgentKind::Claude, &config.claude_projects_dir),
+            (AgentKind::Codex, &config.codex_sessions_dir),
+        ]
+        .into_iter()
+        .filter_map(|(kind, dir)| Some((kind, dir.clone()?)))
+        .collect();
         let push = match &config.push {
             Some(push) => {
                 let mut settings = PushSettings::new(
@@ -217,14 +220,7 @@ impl Settings {
                 ..RegistrySettings::default()
             },
             stream_queue: DEFAULT_STREAM_QUEUE,
-            threads: ThreadSettings {
-                codex_sessions_dir: config.codex_sessions_dir.clone().or_else(|| {
-                    transcripts::CodexLocator::from_env()
-                        .ok()
-                        .map(|locator| locator.sessions_dir().to_path_buf())
-                }),
-                ..ThreadSettings::new(projects_dir)
-            },
+            threads: ThreadSettings::new(transcripts::Adapters::builtin(&overrides)),
             actions: ActionSettings::new(&config.audit_log),
             spawn: SpawnSettings::new(config.spawn.clone()),
             runbooks: RunbookSettings::new(config.runbooks.clone(), &config.state_dir),
