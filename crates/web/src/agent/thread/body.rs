@@ -19,24 +19,24 @@ const WINDOW: usize = 120;
 /// What lays the thread out, besides its items and the device's "Show full
 /// transcripts by default".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Layout {
+pub(crate) struct Layout {
     /// The agent works on the thread's newest turn: that turn is in
     /// progress.
-    pub busy: bool,
+    pub(crate) busy: bool,
     /// The latest turn just finished, so a missing headline is likely
     /// still being made ("Summarising…").
-    pub summarising: bool,
+    pub(crate) summarising: bool,
 }
 
 /// The TL;DR card for a turn (`None`: the latest finished one) and whether
 /// it is provisional (of the turn in progress). A host without TL;DRs
 /// passes none, and its turns have no "Summarise".
-pub type TldrSlot = Callback<(Option<TurnIndex>, bool), AnyView>;
+pub(crate) type TldrSlot = Callback<(Option<TurnIndex>, bool), AnyView>;
 
 /// The thread's fold and TL;DR choices, kept by the host so they outlast
 /// the body (switching to Screen and back).
 #[derive(Debug, Clone, Copy)]
-pub struct BodyUi {
+pub(crate) struct BodyUi {
     folds: StoredValue<FoldMemory>,
     /// Fires when the user opens or closes a turn (see
     /// [`FoldMemory::opened`]).
@@ -58,7 +58,7 @@ impl Default for BodyUi {
 impl BodyUi {
     /// Nothing chosen.
     #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             folds: StoredValue::new(FoldMemory::default()),
             turns: Trigger::new(),
@@ -74,7 +74,11 @@ impl BodyUi {
 /// the user reads above (`at_end`, read when the newest turn changes, says
 /// they do not). `tldr` renders the TL;DR cards.
 #[component]
-pub fn ThreadBody(
+#[expect(
+    unreachable_pub,
+    reason = "#[component] makes the props builder `pub`, whatever the component's visibility"
+)]
+pub(crate) fn ThreadBody(
     model: Signal<ThreadModel>,
     layout: Signal<Layout>,
     ui: BodyUi,

@@ -27,7 +27,7 @@
 //! folded. The setting "Show full transcripts by default" restores the
 //! whole transcript.
 
-pub mod body;
+mod body;
 mod group;
 mod rows;
 
@@ -35,7 +35,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use protocol::{Agent, AgentId, AgentStatus, Seq, ThreadCursor};
 
-pub use body::{BodyUi, Layout, ThreadBody, TldrSlot};
+pub(crate) use body::{BodyUi, Layout, ThreadBody, TldrSlot};
 pub use rows::{diff_line_class, tool_summary};
 
 use super::model::{Sync, ThreadModel};
@@ -106,14 +106,24 @@ pub fn ThreadView(
 
     keep_synced(live, id.clone(), sync.clone());
 
-    // The body borrows the model from this memo: one copy per change of
-    // the held threads, which all of the body's reads then share.
+    // The body reads this agent's model from a memo. `live.threads` holds
+    // every agent's thread and notifies on any change, so the memo tracks
+    // only this thread's revision: another agent's event costs a lookup,
+    // and this one's a copy of the thread, compared by revision alone.
     let model = {
         let id = id.clone();
-        Memo::new(move |_| {
-            live.threads
-                .with(|t| t.get(&id).cloned().unwrap_or_default())
-        })
+        let rev = Memo::new({
+            let id = id.clone();
+            move |_| live.threads.with(|t| t.get(&id).map(ThreadModel::rev))
+        });
+        Memo::new_with_compare(
+            move |_| {
+                rev.track();
+                live.threads
+                    .with_untracked(|t| t.get(&id).cloned().unwrap_or_default())
+            },
+            |old, new| old.map(ThreadModel::rev) != new.map(ThreadModel::rev),
+        )
     };
     let empty = Memo::new(move |_| model.with(ThreadModel::is_empty));
     let inferred = Memo::new(move |_| model.with(ThreadModel::inferred));
