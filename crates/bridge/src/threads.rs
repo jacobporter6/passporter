@@ -829,6 +829,46 @@ mod tests {
         assert_eq!(finished_turn(t(3), query(true, Some(4))), None);
     }
 
+    fn herdr_agent(kind: &str, cwd: &str) -> herdr::Agent {
+        serde_json::from_value(serde_json::json!({
+            "terminal_id": "t1", "pane_id": "w1:p2", "tab_id": "w1:t1", "workspace_id": "w1",
+            "agent": kind, "agent_status": "idle", "revision": 1, "focused": false,
+            "cwd": cwd,
+        }))
+        .expect("agent")
+    }
+
+    #[test]
+    fn only_agents_with_a_registered_adapter_have_a_thread_source() {
+        let id: AgentId = "w1:p2".parse().expect("agent id");
+        let claude_only = Adapters::default().with(Arc::new(ClaudeAdapter::new("/projects")));
+        let claude = herdr_agent("claude", "/home/me/git/gadget");
+
+        let found = ThreadSource::for_agent(id.clone(), &claude, &claude_only).expect("source");
+        assert_eq!(found.kind, AgentKind::Claude);
+        assert_eq!(found.cwd, PathBuf::from("/home/me/git/gadget"));
+
+        assert!(
+            ThreadSource::for_agent(id.clone(), &claude, &Adapters::default()).is_none(),
+            "no adapters, no thread"
+        );
+        let codex = herdr_agent("codex", "/home/me/git/gadget");
+        assert!(
+            ThreadSource::for_agent(id.clone(), &codex, &claude_only).is_none(),
+            "a kind with no adapter"
+        );
+        let unknown = herdr_agent("aider", "/home/me/git/gadget");
+        assert!(
+            ThreadSource::for_agent(id.clone(), &unknown, &claude_only).is_none(),
+            "an unknown herdr kind"
+        );
+        let relative = herdr_agent("claude", "gadget");
+        assert!(
+            ThreadSource::for_agent(id, &relative, &claude_only).is_none(),
+            "a relative cwd"
+        );
+    }
+
     const SESSION: &str = "7a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
 
     fn source(pane: &str, cwd: &std::path::Path) -> ThreadSource {
