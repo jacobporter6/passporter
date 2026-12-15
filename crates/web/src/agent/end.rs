@@ -5,7 +5,7 @@
 //! An end is sent straight to the bridge, never through the outbox: an end
 //! that arrives late could close a tab the user has since gone back to.
 
-use protocol::{AgentCaps, AgentStatus, EndRefusal, EndResult};
+use protocol::{AgentCaps, AgentStatus, EndRefusal, EndResult, Seq};
 
 use crate::api::ApiError;
 
@@ -93,6 +93,30 @@ pub fn next(outcome: Result<EndResult, ApiError>) -> Next {
             Next::Retry("No answer from the bridge. Try again: it won't end twice.".to_owned())
         }
         Err(error) => Next::Show(format!("Couldn't end it: {error}")),
+    }
+}
+
+/// What the End control does after re-reading the agent on a Stale answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reread {
+    /// Ask again, for the agent as it is now (at this seq).
+    Ask(Seq),
+    /// Nothing was ended and there is nothing to ask about: show this.
+    Show(&'static str),
+}
+
+/// Decides the step after a Stale refusal, given the re-read: the agent's
+/// fresh seq, `None` when it is no longer listed, or the fetch's error.
+/// A failed re-read does not ask again: the only seq at hand is one the
+/// bridge just called stale.
+#[must_use]
+pub const fn after_refresh(fresh: &Result<Option<Seq>, ApiError>) -> Reread {
+    match fresh {
+        &Ok(Some(seq)) => Reread::Ask(seq),
+        Ok(None) => Reread::Show(refusal_text(EndRefusal::Gone)),
+        Err(_) => Reread::Show(
+            "The agent changed and couldn't be re-read. Nothing was ended; tap End to try again.",
+        ),
     }
 }
 
@@ -207,6 +231,19 @@ mod tests {
             Next::Show(text) if text.starts_with("Couldn't end it")
         ));
         assert!(matches!(next(Ok(EndResult::Unknown)), Next::Show(_)));
+    }
+
+    #[test]
+    fn a_stale_end_asks_again_on_the_fresh_seq_or_says_why_not() {
+        assert_eq!(after_refresh(&Ok(Some(Seq(7)))), Reread::Ask(Seq(7)));
+        assert_eq!(
+            after_refresh(&Ok(None)),
+            Reread::Show(refusal_text(EndRefusal::Gone))
+        );
+        assert!(matches!(
+            after_refresh(&Err(ApiError::Transport("offline".into()))),
+            Reread::Show(text) if text.contains("couldn't be re-read")
+        ));
     }
 
     #[test]

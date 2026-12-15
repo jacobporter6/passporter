@@ -41,7 +41,7 @@ use crate::ui::format::time_in_state;
 use crate::ui::icons::{self, Icon};
 use crate::ui::swipe::{Direction, Move, Swipe, translate_x};
 use crate::ui::{AppState, EmptyState, NotFound, use_app};
-use end::{Ask, Next};
+use end::{Ask, Next, Reread};
 use reply_view::ReplyBar;
 use screen::ScreenView;
 use status::StatusLineBar;
@@ -160,8 +160,10 @@ fn AgentView(id: AgentId) -> impl IntoView {
             <AgentHeader id=id.clone() agent=agent ended=ended />
             <Show
                 when=move || !gone()
-                fallback=move || {
-                    let (title, text) = end::gone_copy(ended.get_untracked());
+                // Tracks `ended`: the stream can drop the agent before the
+                // bridge's "Ended" answer arrives.
+                fallback=move || move || {
+                    let (title, text) = end::gone_copy(ended.get());
                     view! {
                         <EmptyState icon=icons::INBOX title=title text=text>
                             <a class="button button-secondary" href=AppRoute::Triage.href()>"Back to agents"</a>
@@ -373,21 +375,19 @@ impl EndFlow {
                     let seq = self.latest_seq().unwrap_or(request.expected_seq);
                     EndUi::Asking { ask, seq }
                 }
-                Next::Refresh => match api.agents().await {
-                    Ok(list) => match list.into_iter().find(|a| a.id == id) {
-                        Some(agent) => EndUi::Asking {
+                Next::Refresh => {
+                    let fresh = api
+                        .agents()
+                        .await
+                        .map(|list| list.into_iter().find(|a| a.id == id).map(|a| a.seq));
+                    match end::after_refresh(&fresh) {
+                        Reread::Ask(seq) => EndUi::Asking {
                             ask: Ask::Stale,
-                            seq: agent.seq,
+                            seq,
                         },
-                        None => {
-                            EndUi::Shown(end::refusal_text(protocol::EndRefusal::Gone).to_owned())
-                        }
-                    },
-                    Err(_) => EndUi::Asking {
-                        ask: Ask::Stale,
-                        seq: self.latest_seq().unwrap_or(request.expected_seq),
-                    },
-                },
+                        Reread::Show(text) => EndUi::Shown(text.to_owned()),
+                    }
+                }
                 Next::Retry(message) => EndUi::Retry { request, message },
                 Next::Show(message) => EndUi::Shown(message),
             };
