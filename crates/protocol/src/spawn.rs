@@ -85,7 +85,9 @@ impl SpawnKind {
     /// Every kind the protocol knows, in display order.
     pub const ALL: [Self; 2] = [Self::Claude, Self::Codex];
 
-    /// herdr's name for the kind (`agent start --kind <name>`).
+    /// herdr's name for the kind (`agent start --kind <name>`), which is
+    /// also its wire name. Always equal to
+    /// [`AgentKind::from(kind).herdr_name()`](crate::agent::AgentKind::herdr_name).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -492,6 +494,15 @@ mod tests {
             r#"{{"idempotencyKey":"{KEY}","project":"passporter","kind":"claude",
                 "createdAt":1762500000000{extra}}}"#
         ))
+    }
+
+    #[test]
+    fn spawn_names_match_agent_kind_herdr_names() {
+        use crate::agent::AgentKind;
+        for kind in SpawnKind::ALL {
+            assert_eq!(AgentKind::from(kind).herdr_name(), Some(kind.as_str()));
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+        }
     }
 
     #[test]
