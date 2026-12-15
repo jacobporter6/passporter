@@ -28,10 +28,10 @@ use protocol::{ThreadContent, Timestamp, ToolStatus};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{PendingTool, Thread, mark_unknown};
 use crate::diagnostics::{INVALID_JSON, NO_TYPE};
 use crate::diff;
 use crate::render::truncate;
+use crate::thread::{Builder, OnSuccess};
 use crate::time::parse_rfc3339;
 
 /// The tool name shell executions are shown under, as for Claude, so the
@@ -53,9 +53,19 @@ const INJECTED_TAGS: &[&str] = &[
 /// How Codex introduces the AGENTS.md it injects as a user message.
 const AGENTS_MD: &str = "# AGENTS.md instructions";
 
+/// What a Codex parser keeps between lines.
+#[derive(Debug, Default)]
+pub(crate) struct State {
+    /// The session's working directory (from `session_meta` and
+    /// `turn_context`), for relative diff paths.
+    cwd: Option<String>,
+    /// Which Codex turn each thread turn belongs to.
+    turns: Turns,
+}
+
 /// Codex turn ids, to tell a new prompt from a steering message.
 #[derive(Debug, Default)]
-pub(super) struct Turns {
+struct Turns {
     /// The id of the latest turn Codex started (`task_started`).
     context: Option<String>,
     /// The Codex turn of the latest typed message that started a thread
@@ -130,41 +140,41 @@ enum Item {
     Other,
 }
 
-impl Thread {
-    /// Normalizes one Codex rollout line.
-    pub(super) fn codex(&mut self, line: &[u8]) {
+impl State {
+    /// Normalizes one Codex rollout line into `t`.
+    pub(crate) fn ingest(&mut self, t: &mut Builder, line: &[u8]) {
         let Ok(rollout) = serde_json::from_slice::<Rollout>(line) else {
-            return self.diagnostics.malformed(INVALID_JSON);
+            return t.diagnostics_mut().malformed(INVALID_JSON);
         };
         let at = rollout.timestamp.as_deref().and_then(parse_rfc3339);
         match rollout.kind.as_deref() {
             Some("response_item") => match serde_json::from_value::<Item>(rollout.payload) {
-                Ok(item) => self.codex_item(at, item),
-                Err(_) => self.diagnostics.malformed("codex:response_item"),
+                Ok(item) => self.item(t, at, item),
+                Err(_) => t.diagnostics_mut().malformed("codex:response_item"),
             },
             Some(kind @ ("session_meta" | "turn_context")) => {
                 if let Some(cwd) = rollout.payload.get("cwd").and_then(Value::as_str) {
                     self.cwd = Some(cwd.to_owned());
                 }
-                self.diagnostics.skip(&format!("codex:{kind}"));
+                t.diagnostics_mut().skip(&format!("codex:{kind}"));
             }
             Some("event_msg") => {
                 // Written as a turn starts, before its first message (unlike
                 // `turn_context`, written after it).
                 if rollout.payload.get("type").and_then(Value::as_str) == Some("task_started") {
-                    self.codex_turns.context = turn_id(&rollout.payload);
+                    self.turns.context = turn_id(&rollout.payload);
                 }
-                self.diagnostics.skip("codex:event_msg");
+                t.diagnostics_mut().skip("codex:event_msg");
             }
             Some(kind @ ("world_state" | "token_usage_record" | "compacted")) => {
-                self.diagnostics.skip(&format!("codex:{kind}"));
+                t.diagnostics_mut().skip(&format!("codex:{kind}"));
             }
-            Some(kind) => self.diagnostics.skip_type(kind),
-            None => self.diagnostics.malformed(NO_TYPE),
+            Some(kind) => t.diagnostics_mut().skip_type(kind),
+            None => t.diagnostics_mut().malformed(NO_TYPE),
         }
     }
 
-    fn codex_item(&mut self, at: Option<Timestamp>, item: Item) {
+    fn item(&mut self, t: &mut Builder, at: Option<Timestamp>, item: Item) {
         match item {
             Item::Message {
                 role,
@@ -172,17 +182,17 @@ impl Thread {
                 internal_chat_message_metadata_passthrough: meta,
             } => match role.as_str() {
                 "user" => {
-                    let turn = turn_id(&meta).or_else(|| self.codex_turns.context.clone());
-                    self.codex_user(at, &content, turn);
+                    let turn = turn_id(&meta).or_else(|| self.turns.context.clone());
+                    self.user(t, at, &content, turn);
                 }
                 "assistant" => {
                     let text = message_text(&content);
                     if !text.trim().is_empty() {
-                        let text = truncate(text, self.limits.text);
-                        self.push(at, ThreadContent::Assistant { text });
+                        let text = truncate(text, t.limits().text);
+                        t.push(at, ThreadContent::Assistant { text });
                     }
                 }
-                _ => self.diagnostics.skip("codex:message:other-role"),
+                _ => t.diagnostics_mut().skip("codex:message:other-role"),
             },
             Item::FunctionCall {
                 name,
@@ -196,7 +206,7 @@ impl Thread {
                     other => other,
                 };
                 let call = function_call(&name, &arguments);
-                self.codex_call(at, call_id, call);
+                self.call(t, at, call_id, call);
             }
             Item::CustomToolCall {
                 name,
@@ -210,7 +220,7 @@ impl Thread {
                         .unwrap_or_else(|| Call::plain(name.clone(), input.to_owned())),
                     _ => Call::plain(name.clone(), input.to_owned()),
                 };
-                self.codex_call(at, call_id, call);
+                self.call(t, at, call_id, call);
             }
             Item::LocalShellCall {
                 call_id,
@@ -218,21 +228,21 @@ impl Thread {
                 action,
             } => {
                 let Some(call_id) = call_id.or(id) else {
-                    return self.diagnostics.malformed("codex:local_shell_call");
+                    return t.diagnostics_mut().malformed("codex:local_shell_call");
                 };
                 let call = action
                     .get("command")
                     .map_or_else(|| Call::shell(String::new()), shell_call);
-                self.codex_call(at, call_id, call);
+                self.call(t, at, call_id, call);
             }
             Item::FunctionCallOutput { call_id, output }
             | Item::CustomToolCallOutput { call_id, output } => {
-                self.codex_output(at, &call_id, &output);
+                output_of(t, at, &call_id, &output);
             }
             Item::WebSearchCall { action } => {
                 let query = field(&action, &["query", "url"]).unwrap_or_default();
-                let input = truncate(query, self.limits.tool_input);
-                self.push(
+                let input = truncate(query, t.limits().tool_input);
+                t.push(
                     at,
                     ThreadContent::Tool {
                         name: "web_search".to_owned(),
@@ -242,14 +252,20 @@ impl Thread {
                     },
                 );
             }
-            Item::Other => self.diagnostics.skip("codex:response_item:other"),
+            Item::Other => t.diagnostics_mut().skip("codex:response_item:other"),
         }
     }
 
     /// A user-role message sent in Codex turn `turn` (if known): typed
     /// text starts a thread turn unless it was sent into the Codex turn
     /// the current thread turn began with; injected context is skipped.
-    fn codex_user(&mut self, at: Option<Timestamp>, content: &Value, turn: Option<String>) {
+    fn user(
+        &mut self,
+        t: &mut Builder,
+        at: Option<Timestamp>,
+        content: &Value,
+        turn: Option<String>,
+    ) {
         let parts: Vec<String> = parts(content)
             .filter_map(|part| match part {
                 Part::Text(text) if is_injected(text) => None,
@@ -259,76 +275,51 @@ impl Thread {
             .filter(|part| !part.trim().is_empty())
             .collect();
         if parts.is_empty() {
-            return self.diagnostics.skip("user:notice");
+            return t.diagnostics_mut().skip("user:notice");
         }
-        let steering = turn.is_some() && turn == self.codex_turns.started;
+        let steering = turn.is_some() && turn == self.turns.started;
         if !steering {
-            self.start_turn();
-            self.codex_turns.started = turn;
+            t.start_turn();
+            self.turns.started = turn;
         }
-        let text = truncate(parts.join("\n\n"), self.limits.text);
-        self.push(at, ThreadContent::User { text });
+        let text = truncate(parts.join("\n\n"), t.limits().text);
+        t.push(at, ThreadContent::User { text });
     }
 
-    fn codex_call(&mut self, at: Option<Timestamp>, call_id: String, call: Call) {
-        let diffs = call
-            .patch
-            .map(|patch| diff::apply_patch(&patch, self.cwd.as_deref(), self.limits.patch))
-            .unwrap_or_default();
-        let input = truncate(call.input, self.limits.tool_input);
-        let cursor = self.push(
-            at,
-            ThreadContent::Tool {
-                name: call.name,
-                input,
-                output: None,
-                status: ToolStatus::Running,
-            },
-        );
-        let pending = PendingTool {
-            cursor,
-            planned: None,
-            diffs,
-            cwd: None,
-        };
-        if let Some(older) = self.pending.insert(call_id, pending) {
-            mark_unknown(&mut self.store, older.cursor);
-        }
-        self.settle_stale();
-    }
-
-    fn codex_output(&mut self, at: Option<Timestamp>, call_id: &str, output: &Value) {
-        let Some(pending) = self.pending.remove(call_id) else {
-            self.diagnostics.orphan_results += 1;
-            return;
-        };
-        let Output {
-            text,
-            failed,
-            patched,
-        } = output_text(output);
-        let status = if failed {
-            ToolStatus::Error
-        } else {
-            ToolStatus::Ok
-        };
-        let text = truncate(text, self.limits.tool_output);
-        self.store.update(pending.cursor, |content| {
-            if let ThreadContent::Tool {
-                output,
-                status: item_status,
-                ..
-            } = content
-            {
-                *output = (!text.trim().is_empty()).then_some(text);
-                *item_status = status;
-            }
+    fn call(&self, t: &mut Builder, at: Option<Timestamp>, call_id: String, call: Call) {
+        let limits = *t.limits();
+        let on_success = call.patch.map_or(OnSuccess::Nothing, |patch| {
+            OnSuccess::Diffs(diff::apply_patch(&patch, self.cwd.as_deref(), limits.patch))
         });
-        // A patch is shown only once Codex says it applied.
-        if status == ToolStatus::Ok && patched {
-            for diff in pending.diffs {
-                self.push(at, diff);
-            }
+        let input = truncate(call.input, limits.tool_input);
+        t.tool_use(at, call_id, call.name, input, on_success);
+    }
+}
+
+/// Finishes call `call_id` with its `output`.
+fn output_of(t: &mut Builder, at: Option<Timestamp>, call_id: &str, output: &Value) {
+    let Output {
+        text,
+        failed,
+        patched,
+    } = output_text(output);
+    let status = if failed {
+        ToolStatus::Error
+    } else {
+        ToolStatus::Ok
+    };
+    let text = truncate(text, t.limits().tool_output);
+    let output = (!text.trim().is_empty()).then_some(text);
+    let Some(pending) = t.tool_result(call_id, status, output) else {
+        return;
+    };
+    // A patch is shown only once Codex says it applied.
+    if status == ToolStatus::Ok
+        && patched
+        && let OnSuccess::Diffs(diffs) = pending.on_success
+    {
+        for diff in diffs {
+            t.push(at, diff);
         }
     }
 }

@@ -35,14 +35,25 @@ pub struct Refresh {
 }
 
 impl TranscriptReader {
-    /// A reader for the transcript at `path` (which may not exist yet).
+    /// A reader for the transcript at `path` (which may not exist yet),
+    /// feeding `thread` (e.g. [`claude::thread`](crate::claude::thread) or
+    /// [`AgentAdapter::thread`](crate::AgentAdapter::thread)).
     #[must_use]
-    pub fn new(path: impl Into<PathBuf>, scope: Scope) -> Self {
+    pub fn with_thread(path: impl Into<PathBuf>, thread: Thread) -> Self {
         Self {
             tailer: Tailer::new(path),
-            thread: Thread::new(scope),
+            thread,
             reset_unreported: false,
         }
+    }
+
+    /// A reader for the Claude Code transcript at `path`.
+    ///
+    /// Kept for compatibility; prefer [`with_thread`](Self::with_thread).
+    /// Removed in C10.
+    #[must_use]
+    pub fn new(path: impl Into<PathBuf>, scope: Scope) -> Self {
+        Self::with_thread(path, crate::claude::thread(scope))
     }
 
     /// Overrides the size caps for rendered text.
@@ -52,7 +63,10 @@ impl TranscriptReader {
         self
     }
 
-    /// Reads the file as `format` (Claude Code by default).
+    /// Reads the file as `format` (see [`Thread::with_format`]).
+    ///
+    /// Kept for compatibility; prefer [`with_thread`](Self::with_thread).
+    /// Removed in C10.
     #[must_use]
     pub fn with_format(mut self, format: Format) -> Self {
         self.thread = self.thread.with_format(format);
@@ -146,7 +160,7 @@ mod tests {
             "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n",
         )
         .expect("write");
-        let mut reader = TranscriptReader::new(&path, Scope::Main);
+        let mut reader = TranscriptReader::with_thread(&path, crate::claude::thread(Scope::Main));
         // Ingest without draining, as a poll that failed after some lines would.
         let mut sink = Sink {
             thread: &mut reader.thread,

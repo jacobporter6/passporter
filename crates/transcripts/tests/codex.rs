@@ -5,7 +5,7 @@ use std::path::Path;
 
 use protocol::{ThreadContent, ThreadItem, ToolStatus, TurnIndex};
 use serde_json::json;
-use transcripts::{CodexLocator, CodexSession, Format, Scope, Thread, TranscriptReader};
+use transcripts::{CodexLocator, CodexSession, Thread, TranscriptReader, codex};
 
 fn fixture(name: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -15,7 +15,7 @@ fn fixture(name: &str) -> String {
 }
 
 fn thread_of(text: &str) -> Thread {
-    let mut thread = Thread::new(Scope::Main).with_format(Format::Codex);
+    let mut thread = codex::thread();
     for line in text.lines() {
         thread.ingest(line.as_bytes());
     }
@@ -211,7 +211,7 @@ fn a_reader_finds_and_follows_a_rollout() {
         .expect("search");
     assert_eq!(found.as_deref(), Some(path.as_path()));
 
-    let mut reader = TranscriptReader::new(&path, Scope::Main).with_format(Format::Codex);
+    let mut reader = TranscriptReader::with_thread(&path, codex::thread());
     reader.refresh().expect("first read");
     let before = reader.thread().items().len();
     std::fs::OpenOptions::new()
@@ -266,4 +266,63 @@ fn a_message_sent_while_codex_works_stays_in_its_turn() {
         ]
     );
     assert_eq!(thread.diagnostics().orphan_results, 0);
+}
+
+#[test]
+fn two_parses_of_a_rollout_agree() {
+    for name in [
+        "exec_tool_call.jsonl",
+        "interactive_declined_approval.jsonl",
+    ] {
+        let text = fixture(name);
+        let key = |thread: &Thread| -> Vec<_> {
+            thread
+                .items()
+                .iter()
+                .map(|item| (item.cursor, item.turn, item.content.clone()))
+                .collect()
+        };
+        let first = key(&thread_of(&text));
+        assert!(!first.is_empty(), "{name}");
+        assert_eq!(first, key(&thread_of(&text)), "{name}");
+    }
+}
+
+#[test]
+fn a_reset_forgets_the_working_directory() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("rollout.jsonl");
+    let call = json!({"type": "response_item", "payload": {"type": "custom_tool_call",
+        "name": "apply_patch", "call_id": "p1",
+        "input": "*** Begin Patch\n*** Add File: /w/a.txt\n+hi\n*** End Patch\n"}});
+    let applied = json!({"type": "response_item", "payload": {"type": "custom_tool_call_output",
+        "call_id": "p1", "output": "Success. Updated the following files:\nA /w/a.txt\n"}});
+    let meta = json!({"type": "session_meta", "payload": {"id": "s", "cwd": "/w"}});
+    let lines = |lines: &[&serde_json::Value]| -> String {
+        lines.iter().map(|l| l.to_string() + "\n").collect()
+    };
+    let diff_paths = |thread: &Thread| -> Vec<String> {
+        thread
+            .items()
+            .iter()
+            .filter_map(|item| match &item.content {
+                ThreadContent::Diff { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    std::fs::write(&path, lines(&[&meta, &call, &applied])).expect("write");
+    let mut reader = TranscriptReader::with_thread(&path, codex::thread());
+    reader.refresh().expect("first read");
+    assert_eq!(diff_paths(reader.thread()), ["a.txt"]);
+    let before = reader.thread().last_cursor();
+
+    // The rollout is replaced by a shorter one with no `session_meta`.
+    std::fs::write(&path, lines(&[&call, &applied])).expect("rewrite");
+    let refresh = reader.refresh().expect("second read");
+    assert!(refresh.reset);
+    let thread = reader.thread();
+    assert_eq!(diff_paths(thread), ["/w/a.txt"], "the old cwd is gone");
+    assert!(thread.items().iter().all(|item| item.cursor > before));
 }
