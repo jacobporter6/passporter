@@ -1,0 +1,92 @@
+//! Codex CLI: rollouts under `~/.codex/sessions/YYYY/MM/DD/`.
+//!
+//! A live agent's rollout is found by the session herdr names or, without
+//! one, by its working directory ([`CodexLookup`]).
+
+pub(crate) mod locate;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime};
+
+use protocol::AgentKind;
+
+use self::locate::{CodexLocator, CodexLookup, CodexSession};
+use crate::adapter::{AgentAdapter, LiveLookup, LiveWant, Located};
+use crate::error::Result;
+use crate::thread::Format;
+
+/// The [`AgentAdapter`] for the Codex CLI.
+#[derive(Debug, Clone)]
+pub struct CodexAdapter {
+    locator: Arc<CodexLocator>,
+}
+
+impl CodexAdapter {
+    /// An adapter over an explicit sessions directory (e.g. a test fixture).
+    #[must_use]
+    pub fn new(sessions_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            locator: Arc::new(CodexLocator::new(sessions_dir)),
+        }
+    }
+
+    /// An adapter over the sessions directory Codex itself uses:
+    /// `$CODEX_HOME/sessions`, else `$HOME/.codex/sessions`.
+    pub fn from_env() -> Result<Self> {
+        Ok(Self {
+            locator: Arc::new(CodexLocator::from_env()?),
+        })
+    }
+}
+
+impl AgentAdapter for CodexAdapter {
+    fn kind(&self) -> AgentKind {
+        AgentKind::Codex
+    }
+
+    fn root(&self) -> &Path {
+        self.locator.sessions_dir()
+    }
+
+    fn format(&self) -> Format {
+        Format::Codex
+    }
+
+    fn live(&self, want: LiveWant) -> Box<dyn LiveLookup> {
+        let by_folder = want.session.is_none();
+        let wanted = want.session.map_or_else(
+            || CodexSession::LatestIn {
+                cwd: want.cwd,
+                not_before: want.not_before,
+            },
+            CodexSession::Id,
+        );
+        Box::new(Live {
+            lookup: CodexLookup::new(wanted).with_interval(want.scan_every),
+            locator: Arc::clone(&self.locator),
+            by_folder,
+        })
+    }
+}
+
+/// A rollout, named by herdr or matched by folder.
+#[derive(Debug)]
+struct Live {
+    lookup: CodexLookup,
+    locator: Arc<CodexLocator>,
+    by_folder: bool,
+}
+
+impl LiveLookup for Live {
+    fn poll(&mut self, now: Instant, _wall: SystemTime) -> Result<Option<Located>> {
+        Ok(self.lookup.poll(&self.locator, now)?.map(|path| Located {
+            session: self
+                .by_folder
+                .then(|| CodexLocator::session_of(&path))
+                .flatten(),
+            inferred: self.by_folder,
+            path,
+        }))
+    }
+}

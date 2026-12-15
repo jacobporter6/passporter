@@ -31,9 +31,13 @@ pub enum Error {
         path: PathBuf,
     },
 
-    /// Neither `CLAUDE_CONFIG_DIR` nor `HOME` is set.
-    #[error("cannot find Claude's config dir: neither CLAUDE_CONFIG_DIR nor HOME is set")]
-    NoConfigDir,
+    /// Neither the agent's config variable (`CLAUDE_CONFIG_DIR`,
+    /// `CODEX_HOME`) nor `HOME` is set.
+    #[error("cannot find the agent's config dir: neither {var} nor HOME is set")]
+    NoConfigDir {
+        /// The variable looked for first, e.g. `CODEX_HOME`.
+        var: &'static str,
+    },
 
     /// The transcript path names something other than a regular file (a
     /// directory, FIFO or device). Symlinks fail earlier, at open.

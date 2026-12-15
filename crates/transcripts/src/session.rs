@@ -1,4 +1,4 @@
-//! Validated Claude session ids.
+//! Validated agent session ids.
 
 use std::fmt;
 use std::str::FromStr;
@@ -7,10 +7,12 @@ use std::str::FromStr;
 /// such as `agent-a68d166416019d2c0`; the slack is for future formats.
 const MAX_LEN: usize = 128;
 
-/// A Claude Code session id, safe to use as a file name.
+/// An agent session id of any kind (a Claude Code session, a Codex
+/// rollout's id), safe to use as a file name.
 ///
-/// Ids come from herdr's `agent_session`, i.e. from outside this process, and
-/// are joined onto `~/.claude/projects/<slug>/`. Only ASCII letters, digits,
+/// Ids come from herdr's `agent_session`, i.e. from outside this process,
+/// and are joined onto transcript directories such as
+/// `~/.claude/projects/<slug>/`. Only ASCII letters, digits,
 /// `-` and `_` are accepted, so an id can never contain a path separator,
 /// `..`, a NUL or anything a filesystem treats specially.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
