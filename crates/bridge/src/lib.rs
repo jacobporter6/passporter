@@ -286,6 +286,21 @@ async fn open_attachments(settings: AttachmentSettings) -> Result<Arc<Attachment
         .map_err(Error::Attachments)
 }
 
+/// The registry's settings, completed from the adapters and `[spawn]` in
+/// force at start, so whatever set them (config or a test) also decides
+/// which agents are listed with `can.thread` and `can.end`.
+fn registry_settings(
+    registry: RegistrySettings,
+    threads: &ThreadSettings,
+    spawn: &SpawnSettings,
+) -> RegistrySettings {
+    RegistrySettings {
+        transcript_kinds: threads.adapters.kinds().collect(),
+        spawn_workspace: spawn.config.as_ref().map(|c| c.workspace.clone()),
+        ..registry
+    }
+}
+
 /// The settings of what the phone starts in herdr.
 struct LauncherSettings {
     spawn: SpawnSettings,
@@ -362,16 +377,10 @@ where
     let audio = Arc::new(Audio::open(settings.audio).await.map_err(Error::Audio)?);
     let attachments = open_attachments(settings.attachments).await?;
     let hub = Arc::new(Hub::new(settings.stream_queue));
-    // From the adapters in force at start, so whatever set them (config or
-    // a test) also decides which agents are listed with `can.thread`.
-    let registry_settings = RegistrySettings {
-        transcript_kinds: settings.threads.adapters.kinds().collect(),
-        ..settings.registry
-    };
     let registry = registry::spawn(
         Arc::clone(&herdr),
         Arc::clone(&hub),
-        registry_settings,
+        registry_settings(settings.registry, &settings.threads, &settings.spawn),
         shutdown.clone(),
     );
     let threads = Arc::new(Threads::new(settings.threads, Arc::clone(&hub)));

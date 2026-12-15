@@ -3,8 +3,9 @@
 use std::fs;
 use std::path::Path;
 
+use bridge::config::SpawnConfig;
 use herdr::{AgentName, AgentSession, AgentStatus, Herdr, PaneId, StartAgent};
-use protocol::{AgentKind, Lenient, Seq};
+use protocol::{AgentKind, Lenient, Seq, SpawnKind};
 
 use crate::harness::{Bridge, CuttableHerdr};
 
@@ -113,6 +114,87 @@ async fn the_list_is_a_bare_array_clients_can_parse_leniently() {
     assert_eq!(raw[0]["title"], "solo");
     assert!(raw[0]["statusSince"].is_u64(), "camelCase wire names");
 
+    bridge.stop().await.expect("clean stop");
+}
+
+/// Starts an agent named `name` in a new tab of the workspace labeled
+/// `label`, made if missing.
+async fn start_in_tab(herdr: &CuttableHerdr, label: &str, name: &str) -> PaneId {
+    let known = herdr.fake.workspaces().await.expect("workspaces");
+    let workspace = if let Some(ws) = known.into_iter().find(|ws| ws.label == label) {
+        ws.workspace_id
+    } else {
+        let created = herdr.fake.create_workspace(label, None).await;
+        created.expect("workspace").workspace.workspace_id
+    };
+    let tab = herdr
+        .fake
+        .create_tab(&workspace, "web", None)
+        .await
+        .expect("tab");
+    let pane = tab.root_pane.pane_id;
+    herdr
+        .fake
+        .start_agent(&StartAgent {
+            name: AgentName::new(name).expect("name"),
+            kind: "claude".to_owned(),
+            pane: pane.clone(),
+            args: Vec::new(),
+            timeout: None,
+        })
+        .await
+        .expect("start");
+    pane
+}
+
+#[tokio::test]
+async fn only_agents_the_bridge_started_can_be_ended() {
+    // The shape `POST /v1/agents` names agents: `pp-` and 29 hex digits.
+    const SPAWNED: &str = "pp-00000000040008000000000000001";
+    const LOOKALIKE: &str = "pp-00000000040008000000000000002";
+    let herdr = CuttableHerdr::new();
+    let spawned = start_in_tab(&herdr, "passporter", SPAWNED).await;
+    let user = start_in_tab(&herdr, "gadget", LOOKALIKE).await;
+    let odd = start_in_tab(&herdr, "passporter", "pp-x").await;
+    let bridge = Bridge::start_with(herdr, |settings| {
+        settings.spawn.config = Some(SpawnConfig {
+            workspace: "passporter".to_owned(),
+            projects: Vec::new(),
+            projects_root: None,
+            create_projects: false,
+            kinds: vec![SpawnKind::Claude],
+            reap_after: None,
+        });
+    })
+    .await;
+    bridge
+        .wait_for_agents("three agents", |a| a.len() == 3)
+        .await;
+
+    let response = bridge.get_authed("/v1/agents").await;
+    let raw: Vec<serde_json::Value> = serde_json::from_str(&response.body).expect("json");
+    let can_end = |pane: &PaneId| {
+        raw.iter()
+            .find(|a| a["id"] == pane.as_str())
+            .map(|a| a["can"]["end"] == true)
+    };
+    assert_eq!(can_end(&spawned), Some(true), "{}", response.body);
+    assert_eq!(
+        can_end(&user),
+        Some(false),
+        "a spawn-shaped name outside the spawn workspace"
+    );
+    assert_eq!(can_end(&odd), Some(false), "not the spawn shape");
+    bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn without_a_spawn_table_nothing_can_be_ended() {
+    let herdr = CuttableHerdr::new();
+    start_in_tab(&herdr, "passporter", "pp-00000000040008000000000000001").await;
+    let bridge = Bridge::start(herdr).await;
+    let agents = bridge.wait_for_agents("one agent", |a| a.len() == 1).await;
+    assert!(!agents[0].can.end);
     bridge.stop().await.expect("clean stop");
 }
 
