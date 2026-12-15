@@ -15,8 +15,8 @@ use core::pin::Pin;
 
 use js_sys::Array;
 use protocol::{
-    AgentId, IdempotencyKey, ResumeRequest, SessionId, SessionRef, SpawnKind, SpawnRefusal,
-    SpawnResult, Timestamp,
+    AgentId, IdempotencyKey, ResumeRequest, SessionId, SessionRef, SpawnRefusal, SpawnResult,
+    Timestamp,
 };
 use wasm_bindgen::{JsCast, JsValue};
 
@@ -248,13 +248,9 @@ async fn resume(session: SessionRef) -> Option<Said> {
 /// the answer as it crosses the module boundary: `undefined` once the
 /// agent is open, else [`Said::to_js`].
 pub async fn run_named(kind: &str, id: &str) -> JsValue {
-    let kind = SpawnKind::ALL.into_iter().find(|k| k.as_str() == kind);
-    let session = kind
-        .zip(SessionId::new(id).ok())
-        .map(|(kind, id)| SessionRef { kind, id });
-    let said = match session {
-        Some(session) => run(session).await,
-        None => Some(Said::plain("That isn't a session to resume.".to_owned())),
+    let said = match SessionRef::from_segments(kind, id) {
+        Ok(session) => run(session).await,
+        Err(_) => Some(Said::plain("That isn't a session to resume.".to_owned())),
     };
     said.map_or(JsValue::UNDEFINED, |said| said.to_js())
 }
