@@ -1,9 +1,11 @@
 //! Codex CLI: rollouts under `~/.codex/sessions/YYYY/MM/DD/`.
 //!
 //! A live agent's rollout is found by the session herdr names or, without
-//! one, by its working directory ([`CodexLookup`]).
+//! one, by its working directory ([`CodexLookup`]). Its lines are parsed
+//! by `parse.rs`.
 
 pub(crate) mod locate;
+pub(crate) mod parse;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,7 +16,14 @@ use protocol::AgentKind;
 use self::locate::{CodexLocator, CodexLookup, CodexSession};
 use crate::adapter::{AgentAdapter, LiveLookup, LiveWant, Located};
 use crate::error::Result;
-use crate::thread::Format;
+use crate::thread::{Parser, Thread};
+
+/// An empty thread that reads Codex rollout lines, with default
+/// [`Limits`](crate::Limits) and [`Window`](crate::Window).
+#[must_use]
+pub fn thread() -> Thread {
+    Thread::with_parser(Parser::Codex(parse::State::default()))
+}
 
 /// The [`AgentAdapter`] for the Codex CLI.
 #[derive(Debug, Clone)]
@@ -49,8 +58,8 @@ impl AgentAdapter for CodexAdapter {
         self.locator.sessions_dir()
     }
 
-    fn format(&self) -> Format {
-        Format::Codex
+    fn thread(&self) -> Thread {
+        thread()
     }
 
     fn live(&self, want: LiveWant) -> Box<dyn LiveLookup> {

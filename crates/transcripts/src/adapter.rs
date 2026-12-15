@@ -26,7 +26,7 @@ use protocol::AgentKind;
 use crate::error::Result;
 use crate::reader::TranscriptReader;
 use crate::session::SessionId;
-use crate::thread::{Format, Scope};
+use crate::thread::Thread;
 
 /// Everything Passporter knows about one agent kind's transcripts.
 ///
@@ -39,15 +39,16 @@ pub trait AgentAdapter: Send + Sync + fmt::Debug {
     /// The directory every path this adapter returns lies under.
     fn root(&self) -> &Path;
 
-    /// How this kind's transcript lines are parsed.
-    fn format(&self) -> Format;
+    /// An empty thread that parses this kind's lines (its main
+    /// conversation).
+    fn thread(&self) -> Thread;
 
     /// A stateful, throttled lookup for one live agent's transcript.
     fn live(&self, want: LiveWant) -> Box<dyn LiveLookup>;
 
     /// A reader for the main conversation of the transcript at `path`.
     fn reader(&self, path: PathBuf) -> TranscriptReader {
-        TranscriptReader::new(path, Scope::Main).with_format(self.format())
+        TranscriptReader::with_thread(path, self.thread())
     }
 }
 

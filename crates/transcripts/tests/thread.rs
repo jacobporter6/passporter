@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use protocol::{ThreadContent, ThreadCursor, ThreadEpoch, ThreadItem, ToolStatus, TurnIndex};
 use serde_json::{Value, json};
 use transcripts::{
-    INVALID_JSON, Limits, PARSER_VERSION, Refresh, Scope, Thread, TranscriptReader, Window,
+    INVALID_JSON, Limits, PARSER_VERSION, Refresh, Scope, Thread, TranscriptReader, Window, claude,
 };
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/session.jsonl");
@@ -69,7 +69,7 @@ fn shown(items: &[ThreadItem]) -> Vec<String> {
 fn fixture_reader(scratch: &Scratch) -> (TranscriptReader, PathBuf) {
     let path = scratch.file("session.jsonl");
     fs::copy(FIXTURE, &path).expect("copy fixture");
-    let mut reader = TranscriptReader::new(&path, Scope::Main);
+    let mut reader = TranscriptReader::with_thread(&path, claude::thread(Scope::Main));
     reader.refresh().expect("refresh");
     (reader, path)
 }
@@ -258,7 +258,7 @@ fn user(text: &str) -> Value {
 
 #[test]
 fn a_new_turn_settles_abandoned_tools() {
-    let mut thread = Thread::new(Scope::Main);
+    let mut thread = claude::thread(Scope::Main);
     ingest_all(&mut thread, &[user("go"), tool_use("t1", "make")]);
     assert_eq!(thread.resume_cursor(), ThreadCursor(1));
     thread.take_changed();
@@ -277,7 +277,7 @@ fn a_new_turn_settles_abandoned_tools() {
 
 #[test]
 fn injected_text_does_not_split_a_turn_or_settle_tools() {
-    let mut thread = Thread::new(Scope::Main);
+    let mut thread = claude::thread(Scope::Main);
     ingest_all(
         &mut thread,
         &[
@@ -323,7 +323,7 @@ fn messages_from_other_agents_do_not_split_a_turn() {
     let session = json!({"kind": "peer", "from": "uds:/run/s.sock", "fromMode": "bypass",
         "name": "gadget-helper", "body": "Release notes are ready."});
     let task = json!({"kind": "task-notification", "producer": "session-task"});
-    let mut thread = Thread::new(Scope::Main);
+    let mut thread = claude::thread(Scope::Main);
     ingest_all(
         &mut thread,
         &[
@@ -374,7 +374,7 @@ fn messages_from_other_agents_do_not_split_a_turn() {
 
 #[test]
 fn shell_commands_get_their_output_and_hold_the_resume_cursor() {
-    let mut thread = Thread::new(Scope::Main);
+    let mut thread = claude::thread(Scope::Main);
     ingest_all(
         &mut thread,
         &[
@@ -416,7 +416,7 @@ fn shell_commands_get_their_output_and_hold_the_resume_cursor() {
 
 #[test]
 fn a_reused_tool_id_settles_the_older_call() {
-    let mut thread = Thread::new(Scope::Main);
+    let mut thread = claude::thread(Scope::Main);
     ingest_all(
         &mut thread,
         &[
@@ -443,7 +443,7 @@ fn running_tools_are_capped_by_count_and_age() {
         max_pending_age: 5,
         ..Window::default()
     };
-    let mut thread = Thread::new(Scope::Main).with_window(window);
+    let mut thread = claude::thread(Scope::Main).with_window(window);
     ingest_all(
         &mut thread,
         &[
@@ -493,7 +493,7 @@ fn settle_pending_ends_a_session() {
 
 #[test]
 fn the_memory_window_drops_old_items_and_says_so() {
-    let mut thread = Thread::new(Scope::Main).with_window(Window {
+    let mut thread = claude::thread(Scope::Main).with_window(Window {
         max_items: 100,
         ..Window::default()
     });
@@ -583,7 +583,7 @@ fn a_huge_turn_stays_bounded() {
         tool_output: 1024,
         ..Limits::default()
     };
-    let mut reader = TranscriptReader::new(&path, Scope::Main)
+    let mut reader = TranscriptReader::with_thread(&path, claude::thread(Scope::Main))
         .with_limits(limits)
         .with_max_line(1024 * 1024);
     reader.refresh().expect("refresh");
@@ -606,17 +606,17 @@ fn subagent_scope_renders_sidechain_records() {
     let line = json!({"type": "assistant", "isSidechain": true, "agentId": "a1",
         "message": {"content": [{"type": "text", "text": "reviewing"}]}})
     .to_string();
-    let mut main = Thread::new(Scope::Main);
+    let mut main = claude::thread(Scope::Main);
     main.ingest(line.as_bytes());
     assert_eq!(main.items(), []);
-    let mut sub = Thread::new(Scope::Subagent);
+    let mut sub = claude::thread(Scope::Subagent);
     sub.ingest(line.as_bytes());
     assert_eq!(shown(sub.items()), [r#"1 t0 assistant "reviewing""#]);
 }
 
 #[test]
 fn hostile_lines_never_panic() {
-    let mut thread = Thread::new(Scope::Main);
+    let mut thread = claude::thread(Scope::Main);
     let lines: &[&[u8]] = &[
         b"",
         b"null",
@@ -650,8 +650,8 @@ fn hostile_lines_never_panic() {
 
 #[test]
 fn every_reader_gets_its_own_epoch_and_revs_grow() {
-    let mut a = Thread::new(Scope::Main);
-    let b = Thread::new(Scope::Main);
+    let mut a = claude::thread(Scope::Main);
+    let b = claude::thread(Scope::Main);
     assert_ne!(a.identity(), b.identity());
     assert_ne!(a.epoch("boot"), b.epoch("boot"));
 
@@ -665,7 +665,7 @@ fn every_reader_gets_its_own_epoch_and_revs_grow() {
 
 #[test]
 fn typed_text_after_an_injected_block_starts_a_turn() {
-    let mut thread = Thread::new(Scope::Main);
+    let mut thread = claude::thread(Scope::Main);
     ingest_all(
         &mut thread,
         &[
@@ -694,7 +694,7 @@ fn typed_text_after_an_injected_block_starts_a_turn() {
 
 #[test]
 fn queued_prompts_show_in_the_current_turn() {
-    let mut thread = Thread::new(Scope::Main);
+    let mut thread = claude::thread(Scope::Main);
     ingest_all(
         &mut thread,
         &[
@@ -723,7 +723,7 @@ fn running_edits_hold_only_a_capped_plan() {
         patch: 1024,
         ..Limits::default()
     };
-    let mut thread = Thread::new(Scope::Main).with_limits(limits);
+    let mut thread = claude::thread(Scope::Main).with_limits(limits);
     let content = "x\n".repeat(500_000);
     ingest_all(
         &mut thread,
@@ -760,7 +760,8 @@ fn the_realistic_session_shows_only_typed_prompts_as_the_users() {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/realistic.jsonl"
     );
-    let mut reader = TranscriptReader::new(Path::new(REALISTIC), Scope::Main);
+    let mut reader =
+        TranscriptReader::with_thread(Path::new(REALISTIC), claude::thread(Scope::Main));
     reader.refresh().expect("refresh");
     let items = reader.thread().items();
     let users: Vec<&str> = items
@@ -824,4 +825,28 @@ fn the_realistic_session_shows_only_typed_prompts_as_the_users() {
         longest > Some(1500),
         "turn 1 ends in a long reply (past a TL;DR's threshold): {longest:?} words"
     );
+}
+
+#[test]
+fn two_parses_of_a_transcript_agree() {
+    const REALISTIC: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/realistic.jsonl"
+    );
+    for fixture in [FIXTURE, REALISTIC] {
+        let parse = || -> Vec<_> {
+            let mut reader =
+                TranscriptReader::with_thread(Path::new(fixture), claude::thread(Scope::Main));
+            reader.refresh().expect("refresh");
+            reader
+                .thread()
+                .items()
+                .iter()
+                .map(|item| (item.cursor, item.turn, item.content.clone()))
+                .collect()
+        };
+        let first = parse();
+        assert!(!first.is_empty(), "{fixture}");
+        assert_eq!(first, parse(), "{fixture}");
+    }
 }

@@ -19,7 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use protocol::ThreadContent;
-use transcripts::{Diagnostics, Scope, TranscriptReader};
+use transcripts::{Diagnostics, Scope, TranscriptReader, claude};
 
 #[test]
 fn every_corpus_transcript_parses() {
@@ -47,7 +47,7 @@ fn every_corpus_transcript_parses() {
         } else {
             Scope::Main
         };
-        let mut reader = TranscriptReader::new(path, scope);
+        let mut reader = TranscriptReader::with_thread(path, claude::thread(scope));
         if let Err(err) = reader.refresh() {
             failures.push(format!("{}: {err}", path.display()));
             continue;

@@ -2,10 +2,13 @@
 //!
 //! A live agent's transcript is found by the session herdr names
 //! ([`Lookup`]) or, without one, matched by its folder
-//! ([`FolderLookup`]).
+//! ([`FolderLookup`]). Its lines are parsed by `parse.rs`.
 
 pub(crate) mod folder;
 pub(crate) mod locate;
+pub(crate) mod parse;
+pub(crate) mod record;
+mod said;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,7 +21,15 @@ pub use self::locate::project_slug;
 use self::locate::{Locator, Lookup};
 use crate::adapter::{AgentAdapter, LiveLookup, LiveWant, Located};
 use crate::error::Result;
-use crate::thread::Format;
+use crate::thread::{Parser, Scope, Thread};
+
+/// An empty thread that reads Claude Code transcript lines of the
+/// conversation `scope`, with default [`Limits`](crate::Limits) and
+/// [`Window`](crate::Window).
+#[must_use]
+pub fn thread(scope: Scope) -> Thread {
+    Thread::with_parser(Parser::Claude(parse::State::new(scope)))
+}
 
 /// The [`AgentAdapter`] for Claude Code.
 #[derive(Debug, Clone)]
@@ -53,8 +64,8 @@ impl AgentAdapter for ClaudeAdapter {
         self.locator.projects_dir()
     }
 
-    fn format(&self) -> Format {
-        Format::Claude
+    fn thread(&self) -> Thread {
+        thread(Scope::Main)
     }
 
     fn live(&self, want: LiveWant) -> Box<dyn LiveLookup> {

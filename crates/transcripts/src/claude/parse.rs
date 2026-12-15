@@ -1,13 +1,14 @@
-//! Turning `user` and `assistant` records into thread items.
+//! Turning Claude Code transcript records into thread items.
 
-use protocol::{ThreadContent, Timestamp, ToolStatus, TurnIndex};
+use protocol::{ThreadContent, Timestamp, ToolStatus};
 use serde_json::Value;
 
+use super::record::{Block, Content, Kind, Origin, Record, ToolUseResult};
 use super::said::{self, Basis, Said};
-use super::{PendingTool, Scope, Thread, mark_unknown};
+use crate::diagnostics::{INVALID_JSON, NO_TYPE};
 use crate::diff::Planned;
-use crate::record::{Block, Content, Origin, Record, ToolUseResult};
 use crate::render::{content_text, tool_input, truncate};
+use crate::thread::{Builder, OnSuccess, Scope};
 use crate::time::parse_rfc3339;
 
 /// Tags Claude Code wraps around user-role text it writes on the user's
@@ -85,10 +86,36 @@ fn typed_text(content: &Content) -> String {
     }
 }
 
-impl Thread {
-    pub(super) fn user(&mut self, record: Record) {
+/// What a Claude Code parser keeps between lines: only which conversation
+/// it shows.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct State {
+    scope: Scope,
+}
+
+impl State {
+    /// A parser for the conversation `scope`.
+    pub(crate) fn new(scope: Scope) -> Self {
+        Self { scope }
+    }
+
+    /// Normalizes one transcript line into `t`.
+    pub(crate) fn ingest(self, t: &mut Builder, line: &[u8]) {
+        let Ok(record) = serde_json::from_slice::<Record>(line) else {
+            return unparsed(t, line);
+        };
+        match record.kind.as_deref() {
+            Some("user") => self.user(t, record),
+            Some("assistant") => self.assistant(t, record),
+            Some("attachment") => self.attachment(t, record),
+            Some(kind) => t.diagnostics_mut().skip_type(kind),
+            None => t.diagnostics_mut().malformed(NO_TYPE),
+        }
+    }
+
+    fn user(self, t: &mut Builder, record: Record) {
         if let Some(why) = self.skip_reason(&record) {
-            return self.diagnostics.skip(why);
+            return t.diagnostics_mut().skip(why);
         }
         let at = record.timestamp.as_deref().and_then(parse_rfc3339);
         let content = record.message.map(|m| m.content).unwrap_or_default();
@@ -107,8 +134,8 @@ impl Thread {
                         tool_use_id,
                         content,
                         is_error,
-                    } => self.tool_result(tool_use_id, content, *is_error, structured, at),
-                    Block::Unknown => self.diagnostics.unknown_blocks += 1,
+                    } => tool_result(t, tool_use_id, content, *is_error, structured, at),
+                    Block::Unknown => t.diagnostics_mut().unknown_blocks += 1,
                     _ => {}
                 }
             }
@@ -118,37 +145,37 @@ impl Thread {
         if raw.trim().is_empty() {
             return;
         }
-        let said = self.classify(record.origin.0.as_ref(), record.is_meta, &raw);
+        let said = classify(t, record.origin.0.as_ref(), record.is_meta, &raw);
         if said == Said::Prompt {
             let text = typed_text(&content);
             if text.trim().is_empty() {
-                return self.diagnostics.skip("user:notice");
+                return t.diagnostics_mut().skip("user:notice");
             }
-            self.start_turn();
-            let text = truncate(text, self.limits.text);
-            self.push(at, ThreadContent::User { text });
+            t.start_turn();
+            let text = truncate(text, t.limits().text);
+            t.push(at, ThreadContent::User { text });
         } else {
-            self.not_typed(at, said);
+            not_typed(t, at, said);
         }
     }
 
-    pub(super) fn assistant(&mut self, record: Record) {
+    fn assistant(self, t: &mut Builder, record: Record) {
         if let Some(why) = self.skip_reason(&record) {
-            return self.diagnostics.skip(why);
+            return t.diagnostics_mut().skip(why);
         }
         let at = record.timestamp.as_deref().and_then(parse_rfc3339);
         let content = record.message.map(|m| m.content).unwrap_or_default();
         match content {
             Content::Empty => {}
-            Content::Text(text) => self.assistant_text(at, text),
+            Content::Text(text) => assistant_text(t, at, text),
             Content::Blocks(blocks) => {
                 for block in blocks {
                     match block {
-                        Block::Text { text } => self.assistant_text(at, text),
+                        Block::Text { text } => assistant_text(t, at, text),
                         Block::ToolUse { id, name, input } => {
-                            self.tool_use(at, id, name, &input, record.cwd.clone());
+                            tool_use(t, at, id, name, &input, record.cwd.clone());
                         }
-                        Block::Unknown => self.diagnostics.unknown_blocks += 1,
+                        Block::Unknown => t.diagnostics_mut().unknown_blocks += 1,
                         Block::ToolResult { .. }
                         | Block::Image
                         | Block::Thinking
@@ -161,7 +188,7 @@ impl Thread {
 
     /// A queued prompt (typed, or relayed, while the agent was busy) is
     /// shown in the current turn; other attachments are skipped.
-    pub(super) fn attachment(&mut self, record: Record) {
+    fn attachment(self, t: &mut Builder, record: Record) {
         let skip = self.skip_reason(&record);
         let at = record.timestamp.as_deref().and_then(parse_rfc3339);
         let queued = record
@@ -174,71 +201,20 @@ impl Thread {
                 _ => None,
             });
         let (Some((prompt, origin)), None) = (queued, skip) else {
-            return self.diagnostics.skip_type("attachment");
+            return t.diagnostics_mut().skip_type("attachment");
         };
-        match self.classify(origin.0.as_ref(), false, &prompt) {
+        match classify(t, origin.0.as_ref(), false, &prompt) {
             Said::Prompt => {
-                let text = truncate(prompt, self.limits.text);
-                self.push(at, ThreadContent::User { text });
+                let text = truncate(prompt, t.limits().text);
+                t.push(at, ThreadContent::User { text });
             }
-            Said::Meta => self.diagnostics.skip_type("attachment"),
-            said => self.not_typed(at, said),
-        }
-    }
-
-    /// Classifies user-role text, counting the outcome in diagnostics.
-    fn classify(&mut self, origin: Option<&Origin>, is_meta: bool, text: &str) -> Said {
-        let (said, basis) = said::classify(origin, is_meta, text);
-        let key = match basis {
-            Basis::UnknownOrigin => format!(
-                "{} (unknown origin {})",
-                said.name(),
-                origin.and_then(|o| o.kind.as_deref()).unwrap_or_default()
-            ),
-            basis => format!("{} ({basis})", said.name()),
-        };
-        self.diagnostics.said(&key);
-        said
-    }
-
-    /// Shows what the user did not type in the current turn: a shell
-    /// command, its output, or a relayed message. Injected context is
-    /// skipped.
-    fn not_typed(&mut self, at: Option<Timestamp>, said: Said) {
-        match said {
-            Said::Prompt | Said::Meta => self.diagnostics.skip("user:meta"),
-            Said::ShellCommand(command) => {
-                let label = said::shell_label(&command);
-                let cursor = self.push(
-                    at,
-                    ThreadContent::Aside {
-                        label,
-                        text: String::new(),
-                    },
-                );
-                self.shell = Some(cursor);
-            }
-            Said::ShellOutput(output) => {
-                let Some(cursor) = self.shell.take() else {
-                    return self.diagnostics.skip("user:shell-output");
-                };
-                let output = truncate(output, self.limits.tool_output);
-                self.store.update(cursor, |content| {
-                    if let ThreadContent::Aside { text, .. } = content {
-                        *text = output;
-                    }
-                });
-            }
-            Said::Relayed(relay) => {
-                let label = relay.label();
-                let text = truncate(relay.text, self.limits.text);
-                self.push(at, ThreadContent::Aside { label, text });
-            }
+            Said::Meta => t.diagnostics_mut().skip_type("attachment"),
+            said => not_typed(t, at, said),
         }
     }
 
     /// Why a `user`/`assistant` record is not rendered, as a diagnostics key.
-    fn skip_reason(&self, record: &Record) -> Option<&'static str> {
+    fn skip_reason(self, record: &Record) -> Option<&'static str> {
         if record.is_sidechain && self.scope == Scope::Main {
             Some("sidechain")
         } else if record.is_compact_summary {
@@ -247,93 +223,113 @@ impl Thread {
             None
         }
     }
+}
 
-    fn assistant_text(&mut self, at: Option<Timestamp>, text: String) {
-        if !text.trim().is_empty() {
-            let text = truncate(text, self.limits.text);
-            self.push(at, ThreadContent::Assistant { text });
+/// A line that is not a [`Record`]: classify it for diagnostics only.
+fn unparsed(t: &mut Builder, line: &[u8]) {
+    let kind = serde_json::from_slice::<Kind>(line).map(|k| k.kind);
+    let diagnostics = t.diagnostics_mut();
+    match kind {
+        Err(_) => diagnostics.malformed(INVALID_JSON),
+        Ok(Some(Value::String(kind))) if kind == "user" || kind == "assistant" => {
+            diagnostics.malformed(&kind);
         }
+        Ok(Some(Value::String(kind))) => diagnostics.skip_type(&kind),
+        Ok(_) => diagnostics.malformed(NO_TYPE),
     }
+}
 
-    fn tool_use(
-        &mut self,
-        at: Option<Timestamp>,
-        id: String,
-        name: String,
-        input: &Value,
-        cwd: Option<String>,
-    ) {
-        let rendered = truncate(tool_input(&name, input), self.limits.tool_input);
-        let planned = Planned::new(&name, input, self.limits.patch);
-        let cursor = self.push(
-            at,
-            ThreadContent::Tool {
-                name,
-                input: rendered,
-                output: None,
-                status: ToolStatus::Running,
-            },
-        );
-        let pending = PendingTool {
-            cursor,
-            planned,
-            diffs: Vec::new(),
-            cwd,
-        };
-        // A reused id: the older call can no longer be told apart.
-        if let Some(older) = self.pending.insert(id, pending) {
-            mark_unknown(&mut self.store, older.cursor);
-        }
-        self.settle_stale();
-    }
+/// Classifies user-role text, counting the outcome in diagnostics.
+fn classify(t: &mut Builder, origin: Option<&Origin>, is_meta: bool, text: &str) -> Said {
+    let (said, basis) = said::classify(origin, is_meta, text);
+    let key = match basis {
+        Basis::UnknownOrigin => format!(
+            "{} (unknown origin {})",
+            said.name(),
+            origin.and_then(|o| o.kind.as_deref()).unwrap_or_default()
+        ),
+        basis => format!("{} ({basis})", said.name()),
+    };
+    t.diagnostics_mut().said(&key);
+    said
+}
 
-    fn tool_result(
-        &mut self,
-        tool_use_id: &str,
-        content: &Content,
-        is_error: Option<bool>,
-        structured: Option<&ToolUseResult>,
-        at: Option<Timestamp>,
-    ) {
-        let Some(pending) = self.pending.remove(tool_use_id) else {
-            self.diagnostics.orphan_results += 1;
-            return;
-        };
-        let status = if is_error == Some(true) {
-            ToolStatus::Error
-        } else {
-            ToolStatus::Ok
-        };
-        let text = truncate(content_text(content), self.limits.tool_output);
-        self.store.update(pending.cursor, |content| {
-            if let ThreadContent::Tool {
-                output,
-                status: item_status,
-                ..
-            } = content
-            {
-                *output = (!text.is_empty()).then_some(text);
-                *item_status = status;
+/// Shows what the user did not type in the current turn: a shell
+/// command, its output, or a relayed message. Injected context is
+/// skipped.
+fn not_typed(t: &mut Builder, at: Option<Timestamp>, said: Said) {
+    match said {
+        Said::Prompt | Said::Meta => t.diagnostics_mut().skip("user:meta"),
+        Said::ShellCommand(command) => t.shell_aside(at, said::shell_label(&command)),
+        Said::ShellOutput(output) => {
+            let output = truncate(output, t.limits().tool_output);
+            if !t.shell_output(output) {
+                t.diagnostics_mut().skip("user:shell-output");
             }
+        }
+        Said::Relayed(relay) => {
+            let label = relay.label();
+            let text = truncate(relay.text, t.limits().text);
+            t.push(at, ThreadContent::Aside { label, text });
+        }
+    }
+}
+
+fn assistant_text(t: &mut Builder, at: Option<Timestamp>, text: String) {
+    if !text.trim().is_empty() {
+        let text = truncate(text, t.limits().text);
+        t.push(at, ThreadContent::Assistant { text });
+    }
+}
+
+fn tool_use(
+    t: &mut Builder,
+    at: Option<Timestamp>,
+    id: String,
+    name: String,
+    input: &Value,
+    cwd: Option<String>,
+) {
+    let limits = *t.limits();
+    let rendered = truncate(tool_input(&name, input), limits.tool_input);
+    let on_success =
+        Planned::new(&name, input, limits.patch).map_or(OnSuccess::Nothing, |planned| {
+            OnSuccess::Planned { planned, cwd }
         });
-        if status == ToolStatus::Ok
-            && let Some(planned) = pending.planned
-        {
-            let fallback = ToolUseResult::default();
-            let diff = planned.finish(
-                structured.unwrap_or(&fallback),
-                pending.cwd.as_deref(),
-                self.limits.patch,
-            );
-            if let Some(diff) = diff {
-                self.push(at, diff);
-            }
-        }
-    }
+    t.tool_use(at, id, name, rendered, on_success);
+}
 
-    pub(super) fn start_turn(&mut self) {
-        self.settle_pending();
-        self.turn = Some(TurnIndex(self.turn.map_or(1, |t| t.0.saturating_add(1))));
+fn tool_result(
+    t: &mut Builder,
+    tool_use_id: &str,
+    content: &Content,
+    is_error: Option<bool>,
+    structured: Option<&ToolUseResult>,
+    at: Option<Timestamp>,
+) {
+    let status = if is_error == Some(true) {
+        ToolStatus::Error
+    } else {
+        ToolStatus::Ok
+    };
+    let limits = *t.limits();
+    let text = truncate(content_text(content), limits.tool_output);
+    let output = (!text.is_empty()).then_some(text);
+    let Some(pending) = t.tool_result(tool_use_id, status, output) else {
+        return;
+    };
+    if status == ToolStatus::Ok
+        && let OnSuccess::Planned { planned, cwd } = pending.on_success
+    {
+        let fallback = ToolUseResult::default();
+        let diff = planned.finish(
+            structured.unwrap_or(&fallback),
+            cwd.as_deref(),
+            limits.patch,
+        );
+        if let Some(diff) = diff {
+            t.push(at, diff);
+        }
     }
 }
 

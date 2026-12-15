@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use serde_json::Value;
 
-use crate::record::{Block, Content};
+use crate::claude::record::{Block, Content};
 
 /// Size caps for rendered strings, in bytes. Transcripts can embed whole
 /// files; the thread view only needs enough to read at a glance, and every

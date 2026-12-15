@@ -20,7 +20,8 @@
 //! 4. serves them by cursor for `GET /v1/agents/:id/thread?since=`
 //!    ([`Thread::since`], [`Thread::resume_cursor`]).
 //!
-//! [`TranscriptReader`] ties 2–4 together for one file.
+//! [`TranscriptReader`] ties 2–4 together for one file, with a thread from
+//! [`claude::thread`], [`codex::thread`] or [`AgentAdapter::thread`].
 //!
 //! # Robustness
 //!
@@ -39,7 +40,6 @@ mod diff;
 mod error;
 mod fs;
 mod reader;
-mod record;
 mod render;
 mod session;
 mod tail;
