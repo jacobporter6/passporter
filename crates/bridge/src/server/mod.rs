@@ -307,8 +307,7 @@ fn router(state: AppState) -> Router {
     // Starting an agent waits on herdr (shell, startup, first prompt): its
     // own timeout, past the handler's own answer deadline (merged into
     // `/agents`).
-    let spawns = Router::new()
-        .route("/agents", post(crate::spawn::post))
+    let spawns = crate::spawn::router()
         .layer(require_auth)
         .layer(timeout(state.spawner.settings().route_timeout()));
     Router::new()
