@@ -27,9 +27,11 @@ use std::collections::HashMap;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use protocol::{Agent, AgentEvent, AgentId, RunbookRun, Timestamp};
+use protocol::{
+    Agent, AgentEvent, AgentId, RunbookRun, ThreadCursor, ThreadEpoch, ThreadItem, Timestamp,
+};
 
-use crate::agent::model::{Sync, ThreadModel};
+use crate::agent::model::ThreadModel;
 use crate::session;
 use crate::store::{AgentsKey, Snapshot};
 use crate::ui::{AppState, format};
@@ -179,12 +181,7 @@ impl Live {
         } = event
         {
             self.threads.update(|threads| {
-                if let Some(thread) = threads.get_mut(&agent_id)
-                    && thread.apply_event(&epoch, items, resume_cursor) == Sync::Refetch
-                {
-                    // The thread view refetches when it sees an unloaded model.
-                    *thread = ThreadModel::default();
-                }
+                apply_thread_items(threads, &agent_id, &epoch, items, resume_cursor);
             });
             return;
         }
@@ -296,6 +293,21 @@ impl Live {
     }
 }
 
+/// Applies a `thread_items` event to the open thread of `agent_id`, if
+/// any. A new numbering leaves the model unloaded (its revision moved on),
+/// and the thread view refetches when it sees that.
+fn apply_thread_items(
+    threads: &mut HashMap<AgentId, ThreadModel>,
+    agent_id: &AgentId,
+    epoch: &ThreadEpoch,
+    items: Vec<ThreadItem>,
+    resume_cursor: ThreadCursor,
+) {
+    if let Some(thread) = threads.get_mut(agent_id) {
+        thread.apply_event(epoch, items, resume_cursor);
+    }
+}
+
 /// The [`Live`] state from context.
 ///
 /// # Panics
@@ -320,4 +332,44 @@ pub fn start(live: Live) {
         }
     });
     stream::watch_foreground(app, live);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use protocol::{AgentId, ThreadCursor, ThreadEpoch, ThreadPage};
+
+    use super::apply_thread_items;
+    use crate::agent::model::ThreadModel;
+
+    #[test]
+    fn a_new_numbering_unloads_the_thread_and_moves_its_revision_on() {
+        let id: AgentId = "w1:p1".parse().expect("id");
+        let mut model = ThreadModel::default();
+        model.apply_page(
+            ThreadPage {
+                epoch: ThreadEpoch("a".into()),
+                items: Vec::new(),
+                resume_cursor: ThreadCursor(0),
+                truncated_before: None,
+                has_more: false,
+                headlines: Vec::new(),
+                inferred: false,
+            },
+            None,
+        );
+        let before = model.rev();
+        let mut threads = HashMap::from([(id.clone(), model)]);
+        apply_thread_items(
+            &mut threads,
+            &id,
+            &ThreadEpoch("b".into()),
+            Vec::new(),
+            ThreadCursor(0),
+        );
+        let thread = &threads[&id];
+        assert!(!thread.is_loaded(), "refetched by the thread view");
+        assert!(thread.rev() > before, "the host memo sees the change");
+    }
 }

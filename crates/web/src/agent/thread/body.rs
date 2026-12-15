@@ -5,9 +5,11 @@
 //! no stream.
 
 use leptos::prelude::*;
-use protocol::{ThreadItem, TurnIndex};
+use protocol::{ThreadCursor, ThreadItem, TurnIndex};
 
-use super::group::{Line, Plan, Role, Row, group, lay_out, window_start, with_summaries};
+use super::group::{
+    Line, Plan, Role, Row, before_kept, group, lay_out, window_start, with_summaries,
+};
 use super::rows::{Fold, FoldMemory, item, tool_group};
 use crate::agent::model::ThreadModel;
 use crate::ui::markdown::{LinkConfirm, LinkPrompt};
@@ -73,6 +75,14 @@ impl BodyUi {
 /// newest turn starts unfolded in the full transcript, held there while
 /// the user reads above (`at_end`, read when the newest turn changes, says
 /// they do not). `tldr` renders the TL;DR cards.
+///
+/// Opened at `start_at` (a cursor, say a search hit), the window reaches
+/// back to it, its turn opens and its row scrolls into view once. The host
+/// still owns following the end: it should follow only once the user has
+/// reached it ([`FollowBottom::from_above`](crate::ui::follow::FollowBottom::from_above)).
+/// Until the target is revealed the newest turn stays the open one, as
+/// pages load. A target older than the history the bridge keeps gets a
+/// notice instead.
 #[component]
 #[expect(
     unreachable_pub,
@@ -84,8 +94,11 @@ pub(crate) fn ThreadBody(
     ui: BodyUi,
     at_end: Signal<bool>,
     #[prop(optional)] tldr: Option<TldrSlot>,
+    #[prop(optional)] start_at: Option<ThreadCursor>,
 ) -> impl IntoView {
     let full = use_app().full_transcripts;
+    // Whether the view has settled: nothing to reveal, or revealed.
+    let revealed = RwSignal::new(start_at.is_none());
     let shown = RwSignal::new(WINDOW);
     let links: LinkPrompt = RwSignal::new(None);
 
@@ -96,7 +109,7 @@ pub(crate) fn ThreadBody(
             // Before any row reads a choice made for another numbering.
             ui.folds.update_value(|f| f.follow_epoch(model.epoch()));
             let all: Vec<&ThreadItem> = model.items().collect();
-            all[window_start(&all, limit)..]
+            all[window_start(&all, limit, start_at)..]
                 .iter()
                 .map(|item| (*item).clone())
                 .collect::<Vec<_>>()
@@ -120,7 +133,22 @@ pub(crate) fn ThreadBody(
             return None;
         }
         let newest = items.with(|i| i.iter().map(|item| item.turn).max());
-        hold_open_turn(previous.copied().flatten(), newest, at_end.get())
+        hold_open_turn(
+            previous.copied().flatten(),
+            newest,
+            at_end.get(),
+            revealed.get(),
+        )
+    });
+    // The item shown for `start_at`: the first at or after it.
+    let target = Memo::new(move |_| {
+        let at = start_at?;
+        items.with(|items| {
+            items
+                .iter()
+                .find(|item| item.cursor >= at)
+                .map(|item| (item.cursor, item.turn))
+        })
     });
     let ctx = RowCtx {
         links,
@@ -129,7 +157,12 @@ pub(crate) fn ThreadBody(
         turns: ui.turns,
         asked: ui.asked,
         tldr,
+        target: Memo::new(move |_| target.get().map(|(cursor, _)| cursor)),
     };
+    if start_at.is_some() {
+        reveal_once(ctx, target, revealed);
+    }
+    let gone = move || before_kept(start_at, model.with(ThreadModel::truncated_before));
     let row = move |line: Line| thread_row(line, ctx);
 
     let earlier_hidden = move || items.with(Vec::len) < total.get();
@@ -140,6 +173,9 @@ pub(crate) fn ThreadBody(
                 "Show earlier"
             </button>
         </Show>
+        <Show when=gone>
+            <p class="thread-note">"This match is earlier than the kept history"</p>
+        </Show>
         <Show when=history_dropped>
             <p class="thread-note">"Older history is no longer kept by the bridge."</p>
         </Show>
@@ -148,6 +184,34 @@ pub(crate) fn ThreadBody(
         </ol>
         <LinkConfirm prompt=links />
     }
+}
+
+/// Once `target` (the row's cursor and turn) is shown: opens its turn,
+/// scrolls its row into view and sets `revealed`.
+fn reveal_once(
+    ctx: RowCtx,
+    target: Memo<Option<(ThreadCursor, TurnIndex)>>,
+    revealed: RwSignal<bool>,
+) {
+    Effect::new(move |done: Option<bool>| {
+        if done == Some(true) {
+            return true;
+        }
+        let Some((_, turn)) = target.get() else {
+            return false;
+        };
+        if !ctx.folds.with_value(|f| f.opened.contains(&turn)) {
+            ctx.toggle(turn);
+        }
+        // After the rows are rendered and the turn opened.
+        request_animation_frame(|| {
+            if let Ok(Some(row)) = document().query_selector("[data-target]") {
+                row.scroll_into_view();
+            }
+        });
+        revealed.set(true);
+        true
+    });
 }
 
 /// The lines to show: `items` grouped and laid out by `plan`. Tracks the
@@ -177,14 +241,17 @@ fn headed_rows(
 
 /// The turn from which rows start open: the newest one, but held while
 /// the user reads above, so a new turn does not fold what they are reading
-/// (unless the thread restarted below it).
+/// (unless the thread restarted below it). Nothing is held before the
+/// view has `settled` (a view opened at a cursor revealed it), so pages
+/// loading oldest first move it along.
 fn hold_open_turn(
     previous: Option<TurnIndex>,
     newest: Option<TurnIndex>,
     at_end: bool,
+    settled: bool,
 ) -> Option<TurnIndex> {
     match previous {
-        Some(held) if !at_end && newest.is_some_and(|n| n >= held) => Some(held),
+        Some(held) if settled && !at_end && newest.is_some_and(|n| n >= held) => Some(held),
         _ => newest,
     }
 }
@@ -198,9 +265,16 @@ struct RowCtx {
     turns: Trigger,
     asked: RwSignal<Vec<(TurnIndex, bool)>>,
     tldr: Option<TldrSlot>,
+    /// The cursor of the item the view opened at, if any.
+    target: Memo<Option<ThreadCursor>>,
 }
 
 impl RowCtx {
+    /// Whether `cursor` is the item the view opened at (tracked).
+    fn is_target(self, cursor: ThreadCursor) -> bool {
+        self.target.get() == Some(cursor)
+    }
+
     /// Whether the user opened `turn` (tracked).
     fn is_opened(self, turn: TurnIndex) -> bool {
         self.turns.track();
@@ -299,12 +373,17 @@ fn thread_row(line: Line, ctx: RowCtx) -> AnyView {
             .into_any(),
         Row::One(one) => {
             let fold = fold(&one);
-            view! { <li class:turn-start=role == Role::Prompt hidden=hidden class:turn-prompt=clamped>{item(one, links, fold)}</li> }
+            let cursor = one.cursor;
+            let target = move || ctx.is_target(cursor).then_some("");
+            view! { <li class:turn-start=role == Role::Prompt hidden=hidden class:turn-prompt=clamped data-target=target>{item(one, links, fold)}</li> }
                 .into_any()
         }
         Row::Tools(calls) => {
             let fold = fold(&calls[0]);
-            view! { <li hidden=hidden>{tool_group(calls, links, fold)}</li> }.into_any()
+            let cursors: Vec<ThreadCursor> = calls.iter().map(|call| call.cursor).collect();
+            let target = move || cursors.iter().any(|c| ctx.is_target(*c)).then_some("");
+            view! { <li hidden=hidden data-target=target>{tool_group(calls, links, fold)}</li> }
+                .into_any()
         }
     }
 }
@@ -318,10 +397,36 @@ mod tests {
     #[test]
     fn the_open_turn_holds_while_reading_above() {
         let t = |n| Some(TurnIndex(n));
-        assert_eq!(hold_open_turn(None, t(2), false), t(2), "first load");
-        assert_eq!(hold_open_turn(t(2), t(3), true), t(3), "at the end: moves");
-        assert_eq!(hold_open_turn(t(2), t(3), false), t(2), "reading: held");
-        assert_eq!(hold_open_turn(t(5), t(1), false), t(1), "restarted below");
-        assert_eq!(hold_open_turn(t(5), None, false), None);
+        assert_eq!(hold_open_turn(None, t(2), false, true), t(2), "first load");
+        assert_eq!(
+            hold_open_turn(t(2), t(3), true, true),
+            t(3),
+            "at the end: moves"
+        );
+        assert_eq!(
+            hold_open_turn(t(2), t(3), false, true),
+            t(2),
+            "reading: held"
+        );
+        assert_eq!(
+            hold_open_turn(t(5), t(1), false, true),
+            t(1),
+            "restarted below"
+        );
+        assert_eq!(hold_open_turn(t(5), None, false, true), None);
+    }
+
+    #[test]
+    fn a_view_opened_above_holds_only_once_settled() {
+        let t = |n| Some(TurnIndex(n));
+        // Pages load oldest first, away from the end, before the reveal.
+        let first = hold_open_turn(None, t(2), false, false);
+        let second = hold_open_turn(first, t(7), false, false);
+        assert_eq!(second, t(7), "loading: follows the newest turn");
+        assert_eq!(
+            hold_open_turn(second, t(8), false, true),
+            t(7),
+            "settled and reading above: held"
+        );
     }
 }
