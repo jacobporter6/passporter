@@ -127,6 +127,25 @@ fn codex_by_id_finds_the_rollout() {
 }
 
 #[test]
+fn a_named_session_with_no_file_never_falls_back_to_the_folder() {
+    // Another session's transcript sits in the same folder; the named one
+    // has none, so the lookup must find nothing rather than guess.
+    let tmp = tempfile::tempdir().expect("tmp");
+    let claude = ClaudeAdapter::new(tmp.path().join("projects"));
+    claude_write(claude.root(), B);
+    let mut live = claude.live(want(Some(A), None));
+    assert_eq!(poll(live.as_mut()), None);
+    claude_write(claude.root(), B);
+    assert_eq!(poll(live.as_mut()), None);
+
+    let codex = CodexAdapter::new(tmp.path().join("sessions"));
+    rollout(codex.root(), "2026/11/08", "2026-11-08T13-00-00", B, CWD);
+    let mut live = codex.live(want(Some(A), None));
+    assert_eq!(poll(live.as_mut()), None);
+    assert_eq!(poll(live.as_mut()), None);
+}
+
+#[test]
 fn codex_by_folder_takes_the_session_from_the_file_name() {
     let tmp = tempfile::tempdir().expect("tmp");
     let adapter = CodexAdapter::new(tmp.path());
