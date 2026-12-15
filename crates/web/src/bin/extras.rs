@@ -9,7 +9,8 @@
 //! app's WASM. The logic lives in [`web::extras::mount`] and each
 //! feature's `view`; these are only the exports, each surface named by
 //! its [`Surface::name`], plus the composer's photo preview and upload
-//! ([`web::attach::preview`]).
+//! ([`web::attach::preview`]) and the read-only view's Resume
+//! ([`web::history::resume`]).
 
 use js_sys::{Function, Promise};
 use protocol::AttachmentId;
@@ -18,7 +19,7 @@ use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen_futures::future_to_promise;
 use web::extras::Surface;
 use web::extras::mount;
-use web::{attach, platform};
+use web::{attach, history, platform};
 use web_sys::{File, HtmlElement};
 
 /// [`mount::init`]: takes the page's host function. Called once, right after
@@ -69,6 +70,14 @@ pub fn extras_attach(id: &str, file: File, slot: HtmlElement, removed: Function)
         };
         Ok(outcome.map_or_else(|why| JsValue::from_str(&why), |()| JsValue::UNDEFINED))
     })
+}
+
+/// [`history::resume::run_named`]: resumes session `id` of agent kind
+/// `kind` for the read-only view. A promise of `undefined` once its agent
+/// is open, or of what to say instead (`[text, agent id or undefined]`).
+#[wasm_bindgen]
+pub fn extras_resume(kind: String, id: String) -> Promise {
+    future_to_promise(async move { Ok(history::resume::run_named(&kind, &id).await) })
 }
 
 /// [`attach::preview::clear`]: removes the attachment's preview.

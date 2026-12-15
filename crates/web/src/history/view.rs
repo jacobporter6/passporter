@@ -8,25 +8,22 @@
 //! user scrolls up ([`older_page`]) and later ones as they scroll down (or
 //! at once, while the page is too short to scroll);
 //! everything held is shown. "From the start" opens it again at the
-//! first item. Resume starts the session again ([`super::resume`]) and
-//! opens its agent.
+//! first item. Resume starts the session again ([`super::resume`], through
+//! the extras module) and opens its agent.
 
-use core::cell::RefCell;
-
+use js_sys::Array;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use protocol::{SessionRef, ThreadCursor, ThreadPage};
 
-use super::resume::{self, Attempt, Next};
+use super::resume::Said;
+use super::resume_note;
 use crate::agent::model::ThreadModel;
 use crate::agent::thread::{BodyUi, Layout, ThreadBody};
-use crate::idgen::random_key;
-use crate::live::use_live;
+use crate::extras::page::Exports;
 use crate::nav::use_nav;
 use crate::routes::AppRoute;
 use crate::session;
-use crate::spawn;
-use crate::ui::format::now;
 use crate::ui::{AppState, NotFound, PageHeader, use_app};
 
 /// Items fetched before the cursor a view opens at, for context.
@@ -147,11 +144,7 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
         let at = start.get();
         view! { <ThreadBody model=model layout=layout ui=ui at_end=at_end start_at=at whole=true /> }
     };
-    let said = Said {
-        text: RwSignal::new(None),
-        live: RwSignal::new(false),
-    };
-    let resumed = session.clone();
+    let said = RwSignal::new(None::<Said>);
     let note = move || {
         if let Some(message) = paging.error.get() {
             return Some(format!("Couldn't load the session: {message}"));
@@ -167,7 +160,7 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
     view! {
         <section class="page page-history-session">
             <PageHeader title=title subtitle=subtitle back=back>
-                <ResumeButton session=resumed said=said />
+                <ResumeButton session=session said=said />
                 <button
                     type="button"
                     class="button button-secondary button-small"
@@ -178,7 +171,7 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
                 </button>
             </PageHeader>
             <div class="thread history-thread" aria-busy=move || paging.loading.get().to_string()>
-                {resume_note(session, said)}
+                {move || said.get().map(resume_note)}
                 {move || note().map(|text| view! { <p class="thread-note" role="status">{text}</p> })}
                 <button
                     type="button"
@@ -194,54 +187,32 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
     }
 }
 
-thread_local! {
-    /// The last Resume's request, repeated by a retry.
-    static ATTEMPT: RefCell<Attempt> = RefCell::new(Attempt::default());
-}
-
-/// What the last Resume said, when it did not open an agent.
-#[derive(Debug, Clone, Copy)]
-struct Said {
-    /// The message.
-    text: RwSignal<Option<String>>,
-    /// The session is already open: link to its agent while the live
-    /// list has it.
-    live: RwSignal<bool>,
-}
-
-/// Resume, in the header: starts the session again and opens its agent,
-/// or says why not in `said`.
+/// Resume, in the header: has the extras module start the session again
+/// and open its agent ([`super::resume::run_named`]), or say why not in
+/// `said`. Busy until the agent is open.
 #[component]
-fn ResumeButton(session: SessionRef, said: Said) -> impl IntoView {
-    let (app, live, nav) = (use_app(), use_live(), use_nav());
+fn ResumeButton(session: SessionRef, said: RwSignal<Option<Said>>) -> impl IntoView {
+    let exports = Exports::current();
     let busy = RwSignal::new(false);
     let on_click = move |_| {
         if busy.get_untracked() {
             return;
         }
-        said.live.set(false);
-        let Some(request) = ATTEMPT.with_borrow_mut(|a| a.request(&session, random_key, now()))
-        else {
-            said.text
-                .set(Some("This browser can't make a request id.".to_owned()));
-            return;
-        };
         busy.set(true);
-        said.text.set(None);
+        said.set(None);
+        let args = Array::of2(
+            &session.kind.as_str().into(),
+            &session.id.to_string().into(),
+        );
         spawn_local(async move {
-            let next = resume::next(session::api(app).resume(&request).await);
-            if next.is_final() {
-                ATTEMPT.with_borrow_mut(Attempt::settle);
-            }
+            let shown = match exports.call("extras_resume", &args).await {
+                Ok(answer) => Said::from_js(&answer),
+                Err(_) => Some(Said::plain(
+                    "Resume didn't load. Check the connection and try again.".to_owned(),
+                )),
+            };
             let _ = busy.try_set(false);
-            match next {
-                Next::Open(opened) => spawn::open_agent(app, live, nav, opened).await,
-                Next::Live(text) => {
-                    let _ = said.live.try_set(true);
-                    let _ = said.text.try_set(Some(text));
-                }
-                Next::Retry(text) | Next::Show(text) => _ = said.text.try_set(Some(text)),
-            }
+            let _ = said.try_set(shown);
         });
     };
     view! {
@@ -253,30 +224,6 @@ fn ResumeButton(session: SessionRef, said: Said) -> impl IntoView {
         >
             {move || if busy.get() { "Resuming…" } else { "Resume" }}
         </button>
-    }
-}
-
-/// What the last Resume said, with a link to the agent that has the
-/// session when it is already open and the live list has it.
-fn resume_note(session: SessionRef, said: Said) -> impl IntoView {
-    let live = use_live();
-    move || {
-        said.text.get().map(|text| {
-            let agent = said
-                .live
-                .get()
-                .then(|| {
-                    live.agents
-                        .with(|all| resume::live_agent(&session, all.iter().map(|a| &a.id)))
-                })
-                .flatten();
-            view! {
-                <p class="history-note history-failed" role="alert">
-                    {text}
-                    {agent.map(|id| view! { " " <a href=AppRoute::Agent(id).href()>"Open it"</a> })}
-                </p>
-            }
-        })
     }
 }
 

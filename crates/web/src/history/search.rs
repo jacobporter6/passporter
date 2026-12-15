@@ -3,9 +3,9 @@
 //! the hits. A pause in typing searches ([`DEBOUNCE_MS`]); a tap on a hit
 //! is a plain link to the session, opened at the matching item. Each hit
 //! has a Resume button ([`super::resume`]): the page opens the agent it
-//! starts.
+//! starts, or the note under the hit says why not.
 
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use std::rc::Rc;
 
 use leptos::prelude::*;
@@ -14,11 +14,10 @@ use protocol::{HistoryHit, HistoryHits, HistoryQuery, SearchText, SessionRef, Ti
 use wasm_bindgen::JsValue;
 use web_sys::HtmlElement;
 
-use super::resume::{self, Attempt, Next};
-use super::{Span, ago, spans};
+use super::resume::{self, Said};
+use super::{Span, ago, resume_note, spans};
 use crate::extras::Ask;
 use crate::extras::mount::{self, Mounted};
-use crate::idgen::random_key;
 use crate::routes::AppRoute;
 use crate::ui::format::now;
 
@@ -186,50 +185,26 @@ fn search(typed: String, results: RwSignal<Results>, current: impl Fn() -> bool 
     });
 }
 
-thread_local! {
-    /// The last Resume's request, repeated by a retry.
-    static ATTEMPT: RefCell<Attempt> = RefCell::new(Attempt::default());
-}
-
 /// Resumes `session`, unless a resume is out (`busy`, the search's;
-/// `mine` while it is this one), saying why it did not open an agent in
-/// `said`; the page opens the agent it starts.
+/// `mine` while it is this one, until its agent is open), saying why it
+/// opened no agent in `said`.
 fn resume(
-    session: &SessionRef,
+    session: SessionRef,
     busy: RwSignal<bool>,
     mine: RwSignal<bool>,
-    said: RwSignal<Option<String>>,
+    said: RwSignal<Option<Said>>,
 ) {
     if busy.get_untracked() {
         return;
     }
-    let Some(request) = ATTEMPT.with_borrow_mut(|a| a.request(session, random_key, now())) else {
-        said.set(Some("This browser can't make a request id.".to_owned()));
-        return;
-    };
     busy.set(true);
     mine.set(true);
     said.set(None);
     spawn_local(async move {
-        let next = resume::next(mount::api().resume(&request).await);
-        if next.is_final() {
-            ATTEMPT.with_borrow_mut(Attempt::settle);
-        }
+        let shown = resume::run(session).await;
         let _ = busy.try_set(false);
         let _ = mine.try_set(false);
-        let shown = match next {
-            Next::Open(opened) => {
-                if let Ok(json) = serde_json::to_string(&opened) {
-                    let _ =
-                        mount::ask_later(Ask::OpenAgent, &json.into(), &JsValue::UNDEFINED).await;
-                }
-                return;
-            }
-            // The search has no live list to link from.
-            Next::Live(text) => text + " Find it in the agent list.",
-            Next::Retry(text) | Next::Show(text) => text,
-        };
-        let _ = said.try_set(Some(shown));
+        let _ = said.try_set(shown);
     });
 }
 
@@ -268,8 +243,8 @@ fn hit_row(hit: &HistoryHit, at: Timestamp, resuming: RwSignal<bool>) -> impl In
 /// `busy` is the search's.
 fn resume_button(session: SessionRef, busy: RwSignal<bool>) -> impl IntoView + use<> {
     let mine = RwSignal::new(false);
-    let said = RwSignal::new(None::<String>);
-    let on_click = move |_| resume(&session, busy, mine, said);
+    let said = RwSignal::new(None::<Said>);
+    let on_click = move |_| resume(session.clone(), busy, mine, said);
     view! {
         <button
             type="button"
@@ -279,7 +254,7 @@ fn resume_button(session: SessionRef, busy: RwSignal<bool>) -> impl IntoView + u
         >
             {move || if mine.get() { "Resuming…" } else { "Resume" }}
         </button>
-        {move || said.get().map(|text| view! { <p class="history-note history-failed" role="alert">{text}</p> })}
+        {move || said.get().map(resume_note)}
     }
 }
 

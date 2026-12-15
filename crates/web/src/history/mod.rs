@@ -22,6 +22,7 @@ pub mod view;
 use leptos::prelude::*;
 use protocol::Timestamp;
 
+use self::resume::Said;
 use crate::extras::Surface;
 use crate::extras::page::Extra;
 use crate::nav::use_nav;
@@ -64,6 +65,20 @@ pub fn HistoryButton(shown: Signal<bool>) -> impl IntoView {
         >
             <Icon paths=SEARCH_ICON />
         </a>
+    }
+}
+
+/// What a Resume that opened no agent said, with a link to the agent that
+/// has the session when it is already open.
+fn resume_note(said: Said) -> impl IntoView {
+    let link = said
+        .agent
+        .map(|id| view! { " " <a href=AppRoute::Agent(id).href()>"Open it"</a> });
+    view! {
+        <p class="history-note history-failed" role="alert">
+            {said.text}
+            {link}
+        </p>
     }
 }
 

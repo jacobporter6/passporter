@@ -1,16 +1,31 @@
-//! Resume: starting a past session again (`POST /v1/history/resume`), free
-//! of the DOM so it is tested on the host. The request names the session
-//! only (never a path or an argument); a retry after no answer reuses the
-//! idempotency key, as the "New agent" sheet's does
-//! ([`crate::spawn::sheet`]); and each bridge answer maps to what the
-//! button does next.
+//! Resume: starting a past session again (`POST /v1/history/resume`).
+//! The request names the session only (never a path or an argument); a
+//! retry after no answer reuses the idempotency key, as the "New agent"
+//! sheet's does ([`crate::spawn::sheet`]); and each bridge answer maps to
+//! what the button does next. That much is free of the DOM, so it is
+//! tested on the host.
+//!
+//! [`run`] sends it, in the extras module only: the search's hits call it
+//! there, and the read-only view through the module's `extras_resume`
+//! export ([`run_named`]), so the request and the answer's parsing stay
+//! out of the app's WASM.
 
+use core::cell::RefCell;
+use core::pin::Pin;
+
+use js_sys::Array;
 use protocol::{
-    AgentId, IdempotencyKey, ResumeRequest, SessionRef, SpawnRefusal, SpawnResult, Timestamp,
+    AgentId, IdempotencyKey, ResumeRequest, SessionId, SessionRef, SpawnKind, SpawnRefusal,
+    SpawnResult, Timestamp,
 };
+use wasm_bindgen::{JsCast, JsValue};
 
 use crate::api::ApiError;
+use crate::extras::Ask;
+use crate::extras::mount;
+use crate::idgen::random_key;
 use crate::spawn::sheet::{self, Opened};
+use crate::ui::format::now;
 
 /// The request the last Resume sent, remembered so that tapping Resume
 /// again on the same session before the bridge decided repeats it byte
@@ -135,17 +150,113 @@ fn refused(reason: SpawnRefusal, message: String) -> Next {
     Next::Show(copy.to_owned())
 }
 
-/// The running agent that has `session`, among `agents`: what an "already
-/// open" refusal links to.
+/// The running agent that has session `session`, among `agents`: what an
+/// "already open" refusal links to.
 #[must_use]
 pub fn live_agent<'a>(
-    session: &SessionRef,
+    session: &SessionId,
     agents: impl IntoIterator<Item = &'a AgentId>,
 ) -> Option<AgentId> {
     agents
         .into_iter()
-        .find(|id| id.session() == Some(&session.id))
+        .find(|id| id.session() == Some(session))
         .cloned()
+}
+
+/// What a Resume that opened no agent says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Said {
+    /// The message.
+    pub text: String,
+    /// The running agent that has the session already, when the agent list
+    /// has it: the message links to it.
+    pub agent: Option<AgentId>,
+}
+
+impl Said {
+    /// A message without a link.
+    #[must_use]
+    pub const fn plain(text: String) -> Self {
+        Self { text, agent: None }
+    }
+
+    /// As it crosses the module boundary: `[text, agent id or undefined]`.
+    #[must_use]
+    pub fn to_js(&self) -> JsValue {
+        let agent = self
+            .agent
+            .as_ref()
+            .map_or(JsValue::UNDEFINED, |id| id.to_string().into());
+        Array::of2(&self.text.as_str().into(), &agent).into()
+    }
+
+    /// What [`Self::to_js`] made; `None` for anything else (`undefined`:
+    /// the agent opened).
+    #[must_use]
+    pub fn from_js(value: &JsValue) -> Option<Self> {
+        let parts = value.dyn_ref::<Array>()?;
+        Some(Self {
+            text: parts.get(0).as_string()?,
+            agent: parts.get(1).as_string().and_then(|id| id.parse().ok()),
+        })
+    }
+}
+
+thread_local! {
+    /// The last Resume's request, repeated by a retry.
+    static ATTEMPT: RefCell<Attempt> = RefCell::new(Attempt::default());
+}
+
+/// Resumes `session` (in the extras module): sends the request (the same
+/// one again after no answer) and, if an agent starts, has the page open it
+/// and returns once it has (`None`); else what to say. Boxed, so the
+/// search and the export share one copy of it.
+pub fn run(session: SessionRef) -> Pin<Box<dyn Future<Output = Option<Said>>>> {
+    Box::pin(resume(session))
+}
+
+/// [`run`]'s body.
+async fn resume(session: SessionRef) -> Option<Said> {
+    let Some(request) = ATTEMPT.with_borrow_mut(|a| a.request(&session, random_key, now())) else {
+        return Some(Said::plain(
+            "This browser can't make a request id.".to_owned(),
+        ));
+    };
+    let next = next(mount::api().resume(&request).await);
+    if next.is_final() {
+        ATTEMPT.with_borrow_mut(Attempt::settle);
+    }
+    match next {
+        Next::Open(opened) => {
+            if let Ok(json) = serde_json::to_string(&opened) {
+                let _ = mount::ask_later(Ask::OpenAgent, &json.into(), &JsValue::UNDEFINED).await;
+            }
+            None
+        }
+        Next::Live(text) => {
+            let id = session.id.to_string().into();
+            let agent = mount::ask(Ask::LiveAgent, &id, &JsValue::UNDEFINED)
+                .as_string()
+                .and_then(|id| id.parse().ok());
+            Some(Said { text, agent })
+        }
+        Next::Retry(text) | Next::Show(text) => Some(Said::plain(text)),
+    }
+}
+
+/// [`run`] for session `id` of agent kind `kind` (its wire name), with
+/// the answer as it crosses the module boundary: `undefined` once the
+/// agent is open, else [`Said::to_js`].
+pub async fn run_named(kind: &str, id: &str) -> JsValue {
+    let kind = SpawnKind::ALL.into_iter().find(|k| k.as_str() == kind);
+    let session = kind
+        .zip(SessionId::new(id).ok())
+        .map(|(kind, id)| SessionRef { kind, id });
+    let said = match session {
+        Some(session) => run(session).await,
+        None => Some(Said::plain("That isn't a session to resume.".to_owned())),
+    };
+    said.map_or(JsValue::UNDEFINED, |said| said.to_js())
 }
 
 #[cfg(test)]
@@ -308,7 +419,7 @@ mod tests {
             .iter()
             .map(|s| s.parse().unwrap())
             .collect();
-        assert_eq!(live_agent(&session("s1"), &ids), Some(ids[2].clone()));
-        assert_eq!(live_agent(&session("s9"), &ids), None);
+        assert_eq!(live_agent(&session("s1").id, &ids), Some(ids[2].clone()));
+        assert_eq!(live_agent(&session("s9").id, &ids), None);
     }
 }

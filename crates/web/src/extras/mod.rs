@@ -167,11 +167,14 @@ pub enum Ask {
     /// The search of past sessions is now for `a`: the URL keeps it, so
     /// Back from a session returns to it.
     Searched,
+    /// The running agent that has the session with id `a`, when the agent
+    /// list has it: its id (a string), or `undefined`.
+    LiveAgent,
 }
 
 impl Ask {
     /// Every ask.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Token,
         Self::Unauthorized,
         Self::Toast,
@@ -188,6 +191,7 @@ impl Ask {
         Self::PushDisable,
         Self::SetPref,
         Self::Searched,
+        Self::LiveAgent,
     ];
 
     /// The name it crosses the module boundary by.
@@ -210,6 +214,7 @@ impl Ask {
             Self::PushDisable => "push-disable",
             Self::SetPref => "set-pref",
             Self::Searched => "searched",
+            Self::LiveAgent => "live-agent",
         }
     }
 
