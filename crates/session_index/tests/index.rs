@@ -74,13 +74,26 @@ impl Fixture {
         path
     }
 
+    fn codex_path(&self) -> PathBuf {
+        self.sessions()
+            .join("2026/11/08")
+            .join(format!("rollout-2026-11-08T13-53-20-{CODEX_ID}.jsonl"))
+    }
+
+    /// A Codex rollout whose first line is not its `session_meta`: not a
+    /// resumable session. Last written `ago`.
+    fn codex_not_session(&self, ago: Duration) -> PathBuf {
+        let path = self.codex_path();
+        let line = codex_message("user", "input_text", "no meta here");
+        write_old(&path, &format!("{line}\n"));
+        age(&path, ago);
+        path
+    }
+
     /// A Codex session in `/w` saying `user` then `assistant`, last
     /// written an hour ago.
     fn codex_session(&self, user: &str, assistant: &str) -> PathBuf {
-        let path = self
-            .sessions()
-            .join("2026/11/08")
-            .join(format!("rollout-2026-11-08T13-53-20-{CODEX_ID}.jsonl"));
+        let path = self.codex_path();
         let lines = [
             json!({"timestamp": "2026-11-08T13:53:20.000Z", "type": "session_meta",
                 "payload": {"id": CODEX_ID, "timestamp": "2026-11-08T13:53:14.000Z", "cwd": "/w"}}),
@@ -235,7 +248,7 @@ fn another_parser_version_rebuilds() {
     drop(index);
     {
         let conn = rusqlite::Connection::open(fx.index_path()).expect("open");
-        conn.pragma_update(None, "user_version", 1000 + PARSER_VERSION + 1)
+        conn.pragma_update(None, "user_version", 2000 + PARSER_VERSION + 1)
             .expect("version");
     }
     let index = fx.open();
@@ -245,7 +258,7 @@ fn another_parser_version_rebuilds() {
     let version: u32 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 1000 + PARSER_VERSION);
+    assert_eq!(version, 2000 + PARSER_VERSION);
 }
 
 #[test]
@@ -446,4 +459,251 @@ fn the_file_is_private() {
     fs::set_permissions(fx.index_path(), fs::Permissions::from_mode(0o644)).expect("chmod");
     drop(fx.open());
     assert_eq!(mode(&fx.index_path()), 0o600, "tightened on open");
+}
+
+/// Sets the permission bits of `path`; `false` when they do not stop this
+/// process (as root), so a test relying on them has nothing to check.
+#[cfg(unix)]
+fn lock_out(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).expect("chmod");
+    let denied = if path.is_dir() {
+        fs::read_dir(path).is_err()
+    } else {
+        fs::File::open(path).is_err()
+    };
+    if !denied {
+        restore(path);
+    }
+    denied
+}
+
+#[cfg(unix)]
+fn restore(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod");
+}
+
+#[test]
+fn a_non_session_file_is_read_once() {
+    let fx = Fixture::new();
+    let adapters = fx.adapters();
+    fx.claude_session(CLAUDE_ID, "the real one", "a");
+    // Newer, so first in line.
+    fx.codex_not_session(Duration::from_mins(10));
+    let mut index = fx.open();
+    let one = Budget {
+        max_files: 1,
+        ..budget()
+    };
+    let first = index.sync(&adapters, one).expect("sync");
+    assert_eq!((first.indexed, first.skipped, first.more), (0, 1, true));
+    let second = index.sync(&adapters, one).expect("sync");
+    assert_eq!((second.indexed, second.skipped, second.more), (1, 1, false));
+    let third = index.sync(&adapters, one).expect("sync");
+    assert_eq!((third.indexed, third.skipped, third.more), (0, 2, false));
+    assert_eq!(count(&index, "real", None), 1);
+}
+
+#[test]
+fn a_file_that_is_no_longer_a_session_is_dropped() {
+    let fx = Fixture::new();
+    fx.codex_session("hello wombat", "b");
+    let mut index = fx.open();
+    assert_eq!(sync(&mut index, &fx.adapters()).indexed, 1);
+    fx.codex_not_session(Duration::from_mins(10));
+    let again = sync(&mut index, &fx.adapters());
+    assert_eq!((again.indexed, again.skipped), (0, 1));
+    assert_eq!(count(&index, "wombat", None), 0);
+    assert_eq!(
+        index
+            .lookup(AgentKind::Codex, &session(CODEX_ID))
+            .expect("lookup"),
+        None
+    );
+}
+
+#[test]
+fn of_two_copies_of_a_session_the_newer_wins() {
+    let fx = Fixture::new();
+    let adapters = fx.adapters();
+    let original = fx.claude_session(CLAUDE_ID, "the flaky test", "a");
+    let copy = fx.projects().join("-x").join(format!("{CLAUDE_ID}.jsonl"));
+    write_old(&copy, &claude_lines("the flaky test", "a"));
+    age(&copy, Duration::from_hours(2));
+    let path = |index: &Index| {
+        index
+            .lookup(AgentKind::Claude, &session(CLAUDE_ID))
+            .expect("lookup")
+            .expect("indexed")
+            .path
+    };
+
+    let mut index = fx.open();
+    let first = sync(&mut index, &adapters);
+    assert_eq!((first.indexed, first.skipped), (1, 1));
+    assert_eq!(path(&index), original);
+    assert_eq!(count(&index, "flaky", None), 1);
+    for _ in 0..2 {
+        let again = sync(&mut index, &adapters);
+        assert_eq!((again.indexed, again.skipped), (0, 2), "stable");
+        assert_eq!(path(&index), original);
+    }
+
+    age(&copy, Duration::from_mins(30));
+    assert_eq!(sync(&mut index, &adapters).indexed, 1);
+    assert_eq!(path(&index), copy);
+    let again = sync(&mut index, &adapters);
+    assert_eq!((again.indexed, again.skipped), (0, 2), "stable");
+    assert_eq!(count(&index, "flaky", None), 1);
+
+    // The winner gone, the other copy is indexed in the same sync.
+    fs::remove_file(&copy).expect("remove");
+    let gone = sync(&mut index, &adapters);
+    assert_eq!((gone.removed, gone.indexed), (1, 1));
+    assert_eq!(path(&index), original);
+}
+
+#[test]
+fn copies_written_at_the_same_time_do_not_alternate() {
+    let fx = Fixture::new();
+    let adapters = fx.adapters();
+    let original = fx.claude_session(CLAUDE_ID, "the flaky test", "a");
+    let copy = fx.projects().join("-x").join(format!("{CLAUDE_ID}.jsonl"));
+    write_old(&copy, &claude_lines("the flaky test", "a"));
+    let at = SystemTime::now() - Duration::from_hours(1);
+    for file in [&original, &copy] {
+        let file = fs::File::options().write(true).open(file).expect("open");
+        file.set_modified(at).expect("mtime");
+    }
+    let mut index = fx.open();
+    assert_eq!(sync(&mut index, &adapters).indexed, 1);
+    let kept = index
+        .lookup(AgentKind::Claude, &session(CLAUDE_ID))
+        .expect("lookup")
+        .expect("indexed")
+        .path;
+    for _ in 0..3 {
+        let again = sync(&mut index, &adapters);
+        assert_eq!((again.indexed, again.skipped), (0, 2));
+        let now = index
+            .lookup(AgentKind::Claude, &session(CLAUDE_ID))
+            .expect("lookup")
+            .expect("indexed")
+            .path;
+        assert_eq!(now, kept);
+    }
+}
+
+#[test]
+fn max_bytes_bounds_a_sync_after_its_first_file() {
+    let fx = Fixture::new();
+    let adapters = fx.adapters();
+    fx.claude_session(CLAUDE_ID, "one", "a");
+    fx.claude_session(CLAUDE_OTHER, "two", "b");
+    let mut index = fx.open();
+    let tiny = Budget {
+        max_bytes: 1,
+        ..budget()
+    };
+    let first = index.sync(&adapters, tiny).expect("sync");
+    assert_eq!((first.indexed, first.more), (1, true), "larger, yet read");
+    let second = index.sync(&adapters, tiny).expect("sync");
+    assert_eq!((second.indexed, second.more), (1, false));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_listing_keeps_its_rows() {
+    let fx = Fixture::new();
+    fx.claude_session(CLAUDE_ID, "the flaky test", "a");
+    let mut index = fx.open();
+    assert_eq!(sync(&mut index, &fx.adapters()).indexed, 1);
+    if !lock_out(&fx.projects()) {
+        return;
+    }
+    let stats = index.sync(&fx.adapters(), budget());
+    restore(&fx.projects());
+    assert_eq!(stats.expect("sync").removed, 0);
+    assert_eq!(count(&index, "flaky", None), 1);
+    assert!(
+        index
+            .lookup(AgentKind::Claude, &session(CLAUDE_ID))
+            .expect("lookup")
+            .is_some()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_keeps_its_rows_and_waits_for_a_change() {
+    let fx = Fixture::new();
+    let path = fx.claude_session(CLAUDE_ID, "the flaky test", "a");
+    let mut index = fx.open();
+    assert_eq!(sync(&mut index, &fx.adapters()).indexed, 1);
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("open");
+    file.write_all(claude_lines("now the zebra bug", "done").as_bytes())
+        .expect("append");
+    drop(file);
+    age(&path, Duration::from_mins(30));
+    if !lock_out(&path) {
+        return;
+    }
+    let first = index.sync(&fx.adapters(), budget());
+    let second = index.sync(&fx.adapters(), budget());
+    restore(&path);
+    let (first, second) = (first.expect("sync"), second.expect("sync"));
+    assert_eq!((first.indexed, first.skipped), (0, 1));
+    assert_eq!((second.indexed, second.skipped), (0, 1), "not reread");
+    assert_eq!(count(&index, "flaky", None), 1, "kept");
+    assert_eq!(count(&index, "zebra", None), 0);
+
+    age(&path, Duration::from_mins(20));
+    assert_eq!(sync(&mut index, &fx.adapters()).indexed, 1);
+    assert_eq!(count(&index, "zebra", None), 1);
+}
+
+#[test]
+fn messages_are_cleaned_on_the_way_in() {
+    let fx = Fixture::new();
+    let long = format!("{}quokka", "filler ".repeat(1200));
+    fx.claude_session(CLAUDE_ID, "\u{E000} \u{E001}", &long);
+    let mut index = fx.open();
+    assert_eq!(sync(&mut index, &fx.adapters()).indexed, 1);
+    assert_eq!(count(&index, "filler", None), 1);
+    assert_eq!(count(&index, "quokka", None), 0, "past the cap");
+    drop(index);
+    let conn = rusqlite::Connection::open(fx.index_path()).expect("open");
+    let texts: Vec<String> = conn
+        .prepare("SELECT text FROM items")
+        .expect("prepare")
+        .query_map([], |row| row.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!(texts.len(), 1, "the empty message is not stored");
+    assert!(texts[0].len() <= 8 * 1024);
+}
+
+#[test]
+fn damaged_pages_are_recreated() {
+    let fx = Fixture::new();
+    fx.claude_session(CLAUDE_ID, "the flaky test", "a");
+    let mut index = fx.open();
+    sync(&mut index, &fx.adapters());
+    drop(index);
+    let mut bytes = fs::read(fx.index_path()).expect("read");
+    assert!(bytes.len() > 4096, "more than one page");
+    bytes[4096..].fill(0xa5);
+    fs::write(fx.index_path(), bytes).expect("write");
+
+    let mut index = fx.open();
+    assert_eq!(count(&index, "flaky", None), 0, "rebuilt empty");
+    assert_eq!(sync(&mut index, &fx.adapters()).indexed, 1);
+    assert_eq!(count(&index, "flaky", None), 1);
 }

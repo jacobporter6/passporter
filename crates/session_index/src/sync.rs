@@ -42,8 +42,9 @@ pub struct Budget {
 pub struct SyncStats {
     /// (Re)indexed.
     pub indexed: usize,
-    /// Unchanged since they were indexed, not a resumable session, or
-    /// unreadable.
+    /// Unchanged since they were last read, or read and not indexed: not
+    /// a resumable session, a copy of one indexed from a newer file, or
+    /// unreadable. Either way, not read again until they change.
     pub skipped: usize,
     /// Gone from disk, so dropped from the index.
     pub removed: usize,
@@ -91,9 +92,9 @@ struct Changed {
 /// What became of one changed file.
 enum Outcome {
     Indexed,
-    /// Not a resumable session (or another file holds the same session):
-    /// nothing indexed.
-    NotSession,
+    /// Not indexed (not a resumable session, a copy of a session another
+    /// file holds, or unreadable), and remembered as such until it changes.
+    Passed,
 }
 
 /// [`Index::sync`](crate::Index::sync) at wall-clock time `now`.
@@ -103,31 +104,57 @@ pub(crate) fn sync(
     budget: &Budget,
     now: SystemTime,
 ) -> Result<SyncStats> {
-    let known = known(conn)?;
     let mut stats = SyncStats::default();
     let mut listed = HashSet::new();
     let mut unlisted = HashSet::new();
-    let mut changed = Vec::new();
+    let mut found = Vec::new();
     for adapter in adapters.iter() {
         let Some(kind) = adapter.kind().herdr_name() else {
             continue;
         };
-        let files = match adapter.session_files() {
-            Ok(files) => files,
+        match adapter.session_files() {
+            Ok(files) => found.push((adapter, kind, files)),
             Err(err) => {
                 // Keep what is indexed: the listing, not the files, failed.
                 tracing::warn!(kind, %err, "history index: cannot list sessions");
                 unlisted.insert(kind);
-                continue;
             }
-        };
+        }
+    }
+    for (_, _, files) in &found {
+        listed.extend(
+            files
+                .iter()
+                .filter_map(|f| f.path.to_str().map(str::to_owned)),
+        );
+    }
+
+    let tx = transaction(conn)?;
+    for (path, row) in known(&tx)? {
+        if !listed.contains(&path) && !unlisted.contains(row.kind.as_str()) {
+            drop_path(&tx, &path)?;
+            forget(&tx, &path)?;
+            stats.removed += 1;
+        }
+    }
+    // A copy passed over for a session no longer indexed gets its turn.
+    tx.execute(
+        "DELETE FROM unindexed WHERE id IS NOT NULL AND NOT EXISTS
+         (SELECT 1 FROM sessions s WHERE s.kind = unindexed.kind AND s.id = unindexed.id)",
+        [],
+    )
+    .map_err(|e| Error::sqlite("updating", e))?;
+    commit(tx)?;
+
+    let known = known(conn)?;
+    let mut changed = Vec::new();
+    for (adapter, kind, files) in found {
         for file in files {
             // Every id and path stored is text.
             let Some(path) = file.path.to_str().map(str::to_owned) else {
                 stats.skipped += 1;
                 continue;
             };
-            listed.insert(path.clone());
             if known
                 .get(&path)
                 .is_some_and(|k| k.stamp == Stamp::of(&file))
@@ -149,15 +176,6 @@ pub(crate) fn sync(
         }
     }
 
-    let tx = transaction(conn)?;
-    for (path, row) in &known {
-        if !listed.contains(path) && !unlisted.contains(row.kind.as_str()) {
-            drop_path(&tx, path)?;
-            stats.removed += 1;
-        }
-    }
-    tx.commit().map_err(|e| Error::sqlite("updating", e))?;
-
     changed.sort_by_key(|c| std::cmp::Reverse(c.file.modified));
     let mut bytes = 0u64;
     for (files, next) in changed.into_iter().enumerate() {
@@ -170,73 +188,91 @@ pub(crate) fn sync(
         }
         bytes = bytes.saturating_add(next.file.len);
         match index_file(conn, &next)? {
-            Some(Outcome::Indexed) => stats.indexed += 1,
-            Some(Outcome::NotSession) | None => stats.skipped += 1,
+            Outcome::Indexed => stats.indexed += 1,
+            Outcome::Passed => stats.skipped += 1,
         }
     }
     Ok(stats)
 }
 
-/// What the index holds, by path.
+/// What the index holds, by path: the stamp a file was indexed or passed
+/// over at (the latter when both, as after a failed reread).
 fn known(conn: &Connection) -> Result<HashMap<String, Known>> {
     let read = |e| Error::sqlite("reading", e);
-    let mut statement = conn
-        .prepare("SELECT path, kind, len, mtime_ns FROM sessions")
-        .map_err(read)?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get(0)?,
-                Known {
-                    kind: row.get(1)?,
-                    stamp: Stamp {
-                        len: row.get(2)?,
-                        mtime_ns: row.get(3)?,
+    let mut known = HashMap::new();
+    for table in ["sessions", "unindexed"] {
+        let mut statement = conn
+            .prepare(&format!("SELECT path, kind, len, mtime_ns FROM {table}"))
+            .map_err(read)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    Known {
+                        kind: row.get(1)?,
+                        stamp: Stamp {
+                            len: row.get(2)?,
+                            mtime_ns: row.get(3)?,
+                        },
                     },
-                },
-            ))
-        })
-        .map_err(read)?;
-    rows.collect::<rusqlite::Result<_>>().map_err(read)
+                ))
+            })
+            .map_err(read)?;
+        for row in rows {
+            let (path, row): (String, Known) = row.map_err(read)?;
+            known.insert(path, row);
+        }
+    }
+    Ok(known)
 }
 
 /// Replaces what the index holds for one changed file, in one transaction.
-/// `None` when the transcript could not be read: the index keeps what it
-/// had, and the next sync tries again.
-fn index_file(conn: &mut Connection, next: &Changed) -> Result<Option<Outcome>> {
+/// A file that is not indexed is remembered by its stamp, so it is not
+/// read again until it changes. One that could not be read keeps what the
+/// index had for it.
+fn index_file(conn: &mut Connection, next: &Changed) -> Result<Outcome> {
     let adapter = next.adapter.as_ref();
     let session = match adapter.describe(&next.file) {
         Ok(session) => session,
         Err(err) => {
             tracing::warn!(kind = next.kind, %err, "history index: cannot describe a session");
-            return Ok(None);
+            return pass_over(conn, next, None);
         }
     };
     let tx = transaction(conn)?;
     drop_path(&tx, &next.path)?;
     let Some(session) = session else {
-        tx.commit().map_err(|e| Error::sqlite("updating", e))?;
-        return Ok(Some(Outcome::NotSession));
+        pass(&tx, next, None)?;
+        commit(tx)?;
+        return Ok(Outcome::Passed);
     };
-    let updated = millis(next.file.modified);
     let write = |e| Error::sqlite("updating", e);
-    // The same session in two files (a copied transcript): the newer wins.
+    let stamp = Stamp::of(&next.file);
+    // The same session in two files (a copied transcript): the newer file
+    // wins, and on a tie the one indexed already, so syncs never alternate.
     let other: Option<(i64, i64)> = tx
         .query_row(
-            "SELECT rowid, updated FROM sessions WHERE kind = ?1 AND id = ?2",
+            "SELECT rowid, mtime_ns FROM sessions WHERE kind = ?1 AND id = ?2",
             (next.kind, session.id.as_str()),
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(write)?;
-    if let Some((rowid, other_updated)) = other {
-        if other_updated > updated {
-            tx.commit().map_err(write)?;
-            return Ok(Some(Outcome::NotSession));
+    if let Some((rowid, other_mtime)) = other {
+        if other_mtime >= stamp.mtime_ns {
+            pass(&tx, next, Some(session.id.as_str()))?;
+            commit(tx)?;
+            return Ok(Outcome::Passed);
         }
+        tx.execute(
+            "INSERT OR REPLACE INTO unindexed (path, kind, id, len, mtime_ns)
+             SELECT path, kind, id, len, mtime_ns FROM sessions WHERE rowid = ?1",
+            [rowid],
+        )
+        .map_err(write)?;
         drop_session(&tx, rowid)?;
     }
-    let stamp = Stamp::of(&next.file);
+    forget(&tx, &next.path)?;
     tx.execute(
         "INSERT INTO sessions (kind, id, path, cwd, started, updated, len, mtime_ns)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -246,7 +282,7 @@ fn index_file(conn: &mut Connection, next: &Changed) -> Result<Option<Outcome>> 
             &next.path,
             session.cwd.as_deref().and_then(|cwd| cwd.to_str()),
             session.started.map(|at| int(at.unix_millis())),
-            updated,
+            millis(next.file.modified),
             stamp.len,
             stamp.mtime_ns,
         ),
@@ -274,12 +310,41 @@ fn index_file(conn: &mut Connection, next: &Changed) -> Result<Option<Outcome>> 
         return Err(write(err));
     }
     if let Err(err) = read {
-        // Rolled back on drop.
         tracing::warn!(kind = next.kind, %err, "history index: cannot read a session");
-        return Ok(None);
+        drop(tx);
+        return pass_over(conn, next, Some(session.id.as_str()));
     }
-    tx.commit().map_err(write)?;
-    Ok(Some(Outcome::Indexed))
+    commit(tx)?;
+    Ok(Outcome::Indexed)
+}
+
+/// Remembers `next` as passed over at its current stamp, in a transaction
+/// of its own, leaving any rows indexed from it before.
+fn pass_over(conn: &mut Connection, next: &Changed, id: Option<&str>) -> Result<Outcome> {
+    let tx = transaction(conn)?;
+    pass(&tx, next, id)?;
+    commit(tx)?;
+    Ok(Outcome::Passed)
+}
+
+/// Records `next` as not indexed at its current stamp; `id` is the session
+/// it holds, when it is a copy of one indexed from another file.
+fn pass(tx: &Transaction<'_>, next: &Changed, id: Option<&str>) -> Result<()> {
+    let stamp = Stamp::of(&next.file);
+    tx.execute(
+        "INSERT OR REPLACE INTO unindexed (path, kind, id, len, mtime_ns)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        (&next.path, next.kind, id, stamp.len, stamp.mtime_ns),
+    )
+    .map_err(|e| Error::sqlite("updating", e))?;
+    Ok(())
+}
+
+/// Forgets that `path` was passed over.
+fn forget(tx: &Transaction<'_>, path: &str) -> Result<()> {
+    tx.execute("DELETE FROM unindexed WHERE path = ?1", [path])
+        .map_err(|e| Error::sqlite("updating", e))?;
+    Ok(())
 }
 
 /// Stores one message, cleaned (see [`clean`]); an empty one is not
@@ -324,6 +389,10 @@ pub(crate) fn clean(text: &str) -> String {
 fn transaction(conn: &mut Connection) -> Result<Transaction<'_>> {
     conn.transaction()
         .map_err(|e| Error::sqlite("starting a transaction on", e))
+}
+
+fn commit(tx: Transaction<'_>) -> Result<()> {
+    tx.commit().map_err(|e| Error::sqlite("updating", e))
 }
 
 /// Drops the session indexed from `path`, if any, with its messages.
