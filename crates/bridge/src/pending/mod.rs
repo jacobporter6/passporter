@@ -30,7 +30,7 @@
 //! and `choose` or `keys` carrying the old one is stale (409).
 
 pub mod hook;
-mod parse;
+pub(crate) mod parse;
 mod socket;
 mod store;
 
@@ -137,7 +137,8 @@ impl Pendings {
             .read(&agent.pane_id, ReadSource::Visible, None)
             .await?;
         // `screen-<u64>-<hex>` is always a valid id.
-        let dialect = parse::Dialect::for_kind(agent.kind.as_deref());
+        let dialect =
+            crate::agents::profile(crate::registry::agent_kind(agent.kind.as_deref())).dialect;
         let Some(mut dialog) = parse::parse(&screen.text, agent.state_change_seq, dialect) else {
             return Ok(None);
         };

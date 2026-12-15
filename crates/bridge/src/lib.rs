@@ -8,6 +8,7 @@
 //! - [`threads`]: agent threads from Claude transcripts.
 //! - [`pending`]: what blocked agents are asking, parsed from the screen.
 //! - [`tldr`]: TL;DRs of long turns, generated eagerly and cached.
+//! - `agents`: per-kind TUI facts (dialog dialect, `@` mentions).
 //! - [`actions`]: `POST /v1/actions` (idempotency, stale guard, policy, audit).
 //! - [`spawn`]: `POST /v1/agents`, new agents from the phone's project allowlist.
 //! - [`runbooks`]: `POST /v1/runbooks/:name/run`, preconfigured operations.
@@ -24,6 +25,7 @@
 //! The wire types live in `crates/protocol`; this crate never redefines them.
 
 pub mod actions;
+mod agents;
 pub mod attachments;
 pub mod audio;
 pub mod auth;
