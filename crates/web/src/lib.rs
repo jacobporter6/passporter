@@ -29,6 +29,7 @@
 //! - [`runbooks`]: the Runbooks sheet and voice offers of named operations.
 //! - [`spawn`]: the "New agent" sheet, starting agents from the phone.
 //! - [`attach`]: photos sent with a prompt.
+//! - [`history`]: past sessions: their search and a read-only view.
 //! - [`commands`]: terminal mode: the commands in an agent's message, and
 //!   the confirm that runs one.
 
@@ -43,6 +44,7 @@ pub mod app;
 pub mod attach;
 pub mod commands;
 pub mod extras;
+pub mod history;
 pub mod idgen;
 pub mod lazy;
 pub mod live;
