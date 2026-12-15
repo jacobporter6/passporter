@@ -33,9 +33,10 @@
 //! Each agent's workspace label comes from `workspace.list`, read on every
 //! resync and when an agent turns up in a workspace not seen yet (at most
 //! once per workspace between resyncs). It is handed to the hub with the
-//! agent's herdr name ([`Placement`]) before the agent, never to clients. A
-//! herdr that cannot list workspaces only leaves the labels unknown (the
-//! push dispatcher then asks herdr itself).
+//! agent's herdr name and tab ([`Placement`]) before the agent, never to
+//! clients (they only see the `can.end` it decides). A herdr that cannot
+//! list workspaces only leaves the labels unknown (the push dispatcher then
+//! asks herdr itself, and no agent is listed with `can.end`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -50,6 +51,7 @@ use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 use super::backoff::Backoff;
 use super::hub::{Hub, Placement};
+use super::is_spawned;
 use super::mapping;
 use super::quiet::QuietDone;
 use super::repo::RepoCache;
@@ -72,6 +74,9 @@ pub struct RegistrySettings {
     /// The agent kinds the bridge reads transcripts of (one per configured
     /// transcript adapter): their agents are listed with `can.thread`.
     pub transcript_kinds: Vec<AgentKind>,
+    /// The `[spawn]` workspace label (`None`: spawning is off). Agents the
+    /// bridge started there are listed with `can.end`.
+    pub spawn_workspace: Option<String>,
 }
 
 impl Default for RegistrySettings {
@@ -82,6 +87,7 @@ impl Default for RegistrySettings {
             retry_max: Duration::from_secs(30),
             quiet_done: QuietDone::default(),
             transcript_kinds: Vec::new(),
+            spawn_workspace: None,
         }
     }
 }
@@ -455,18 +461,22 @@ impl<H: Herdr + 'static> Driver<H> {
         Placement {
             workspace: self.labels.get(&agent.workspace_id).cloned(),
             name: agent.name.as_ref().map(|name| name.as_str().to_owned()),
+            tab: agent.tab_id.clone(),
+            workspace_id: agent.workspace_id.clone(),
         }
     }
 
     /// `agent` for clients, flagged `quietDone` if it is known to be one
-    /// of the orchestrator's.
+    /// of the orchestrator's, and `can.end` if the bridge started it.
     fn map(&self, agent: &herdr::Agent, now: Timestamp) -> Option<protocol::Agent> {
         let location = self.repos.get(cwd(agent));
         let mut mapped =
             mapping::to_protocol(agent, &location, now, &self.settings.transcript_kinds)
                 .inspect_err(|error| tracing::warn!(%error, "skipping agent"))
                 .ok()?;
-        mapped.quiet_done = self.settings.quiet_done.is_quiet(&self.placement(agent));
+        let placement = self.placement(agent);
+        mapped.quiet_done = self.settings.quiet_done.is_quiet(&placement);
+        mapped.can.end = is_spawned(&placement, self.settings.spawn_workspace.as_deref());
         Some(mapped)
     }
 
@@ -550,7 +560,79 @@ pub(crate) fn now() -> Timestamp {
 
 #[cfg(test)]
 mod tests {
+    use herdr::{AgentName, FakeHerdr, StartAgent};
+
     use super::*;
+
+    /// Starts an agent named `name` in a new tab of the workspace `label`
+    /// (made if missing); its pane and tab.
+    async fn start_in(herdr: &FakeHerdr, label: &str, name: &str) -> (PaneId, herdr::TabId) {
+        let known = herdr.workspaces().await.expect("workspaces");
+        let workspace = if let Some(ws) = known.into_iter().find(|ws| ws.label == label) {
+            ws.workspace_id
+        } else {
+            let created = herdr.create_workspace(label, None).await.expect("ws");
+            created.workspace.workspace_id
+        };
+        let tab = herdr.create_tab(&workspace, "t", None).await.expect("tab");
+        let pane = tab.root_pane.pane_id;
+        herdr
+            .start_agent(&StartAgent {
+                name: AgentName::new(name).expect("name"),
+                kind: "claude".to_owned(),
+                pane: pane.clone(),
+                args: Vec::new(),
+                timeout: None,
+            })
+            .await
+            .expect("start");
+        (pane, tab.tab.tab_id)
+    }
+
+    #[tokio::test]
+    async fn placements_carry_the_tab_and_can_end_marks_spawned_agents() {
+        const SPAWNED: &str = "pp-09978ef8946fd9a85118b84bee7b4";
+        let herdr = Arc::new(FakeHerdr::new());
+        let (spawned, spawned_tab) = start_in(&herdr, "passporter", SPAWNED).await;
+        let (lookalike, _) = start_in(&herdr, "gadget", SPAWNED.replace('4', "5").as_str()).await;
+        let (odd, _) = start_in(&herdr, "passporter", "pp-x").await;
+        let hub = Arc::new(Hub::new(16));
+        let settings = RegistrySettings {
+            spawn_workspace: Some("passporter".to_owned()),
+            ..RegistrySettings::default()
+        };
+        let (trigger, shutdown) = crate::shutdown::channel();
+        let task = spawn(Arc::clone(&herdr), Arc::clone(&hub), settings, shutdown);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while hub.agents().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("three agents");
+
+        let placed = hub.placed_agents();
+        let ends: Vec<(String, bool)> = placed
+            .iter()
+            .map(|(agent, _)| (agent.id.pane().as_str().to_owned(), agent.can.end))
+            .collect();
+        let end_of = |pane: &PaneId| {
+            ends.iter()
+                .find(|(p, _)| p == pane.as_str())
+                .map(|(_, end)| *end)
+        };
+        assert_eq!(end_of(&spawned), Some(true));
+        assert_eq!(end_of(&lookalike), Some(false), "another workspace");
+        assert_eq!(end_of(&odd), Some(false), "not the spawn shape");
+        let (_, placement) = placed
+            .iter()
+            .find(|(agent, _)| agent.id.pane().as_str() == spawned.as_str())
+            .expect("spawned placed");
+        assert_eq!(placement.tab, spawned_tab);
+        assert_eq!(placement.workspace.as_deref(), Some("passporter"));
+        trigger.trigger();
+        task.await.expect("stopped");
+    }
 
     #[tokio::test]
     async fn refresh_requests_are_coalesced() {

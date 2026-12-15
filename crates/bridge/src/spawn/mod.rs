@@ -496,7 +496,9 @@ async fn spawn_agent(state: &AppState, project: &SpawnProject, request: &SpawnRe
 /// `pp-<the key's last 29 hex digits>`: unique per spawn request, and the
 /// same for every retry of it (the tab carries the project's name). Always
 /// a valid herdr name: the key is lowercase hex.
-fn agent_name(key: &protocol::IdempotencyKey) -> Result<AgentName, herdr::InvalidAgentName> {
+pub(crate) fn agent_name(
+    key: &protocol::IdempotencyKey,
+) -> Result<AgentName, herdr::InvalidAgentName> {
     let hex: Vec<char> = key.as_str().chars().filter(|c| *c != '-').collect();
     let tail: String = hex[hex.len().saturating_sub(NAME_KEY_CHARS)..]
         .iter()
