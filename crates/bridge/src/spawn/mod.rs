@@ -41,7 +41,7 @@
 
 mod audit;
 pub mod control;
-mod end;
+pub(crate) mod end;
 mod launch;
 pub(crate) mod projects;
 pub(crate) mod tabs;

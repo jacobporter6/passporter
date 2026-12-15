@@ -4,7 +4,10 @@
 use std::sync::Arc;
 
 use bridge::server::{AuthFuture, AuthRejection, AuthRequest, Authenticator, Principal};
-use herdr::{AgentStatus, Closed, ErrorCode, Fault, Herdr, Method, PaneId, SplitDirection, Target};
+use herdr::{
+    AgentName, AgentStatus, Closed, ErrorCode, Fault, Herdr, Method, PaneId, SplitDirection,
+    StartAgent, Target,
+};
 use protocol::{AgentId, EndRefusal, EndResult, Scope, SpawnResult};
 use serde_json::json;
 
@@ -254,6 +257,63 @@ async fn an_undecided_close_keeps_the_key_for_a_retry() {
         .map(|line| line["outcome"].clone())
         .collect();
     assert_eq!(outcomes, ["unavailable", "ended"]);
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn nothing_is_closed_when_the_audit_log_is_unwritable() {
+    let f = fixture().await;
+    // A directory where the log should be: every append fails. The bridge
+    // keeps the log open once written, so the agent is started straight in
+    // herdr, as a spawn would have, without writing to the log first.
+    std::fs::create_dir_all(&f.audit).expect("block the log");
+    let fake = f.bridge.fake();
+    let created = fake
+        .create_workspace("passporter", None)
+        .await
+        .expect("workspace");
+    let spec = StartAgent {
+        name: AgentName::new("pp-09978ef8946fd9a85118b84bee7b4").expect("name"),
+        kind: "claude".to_owned(),
+        pane: created.root_pane.pane_id,
+        args: Vec::new(),
+        timeout: None,
+    };
+    let started = fake.start_agent(&spec).await.expect("start");
+    let pane = started.pane_id.clone();
+    let listed = f
+        .bridge
+        .wait_for_agents("the agent to be endable", |agents| {
+            agents
+                .iter()
+                .any(|a| a.id.pane().as_str() == pane.as_str() && a.can.end)
+        })
+        .await;
+    let id = listed
+        .iter()
+        .find(|a| a.id.pane().as_str() == pane.as_str())
+        .expect("listed")
+        .id
+        .clone();
+    let seq = f.seq(&id).await;
+
+    let response = f
+        .bridge
+        .post_authed(&format!("/v1/agents/{id}/end"), &end_body(END1, seq, false))
+        .await;
+    assert_eq!(response.status, 503, "{}", response.body);
+    assert!(response.header("retry-after").is_some());
+    assert_eq!(f.closed(), []);
+    assert!(
+        fake.agent(&Target::from(&pane)).await.is_ok(),
+        "the agent is still there"
+    );
+
+    // Undecided: the same key may be retried once the log is back.
+    std::fs::remove_dir(&f.audit).expect("unblock");
+    let (status, result) = f.end(&id, END1, seq, false).await;
+    assert_eq!((status, result), (200, EndResult::Ended));
+    assert_eq!(f.closed().len(), 1);
     f.bridge.stop().await.expect("clean stop");
 }
 
