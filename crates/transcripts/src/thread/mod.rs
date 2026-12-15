@@ -28,21 +28,6 @@ pub use store::Window;
 /// built by an older parser.
 pub const PARSER_VERSION: u32 = 3;
 
-/// Which agent wrote the transcript a [`Thread`] reads.
-///
-/// Kept for compatibility until the bridge builds threads from its
-/// adapters; prefer [`claude::thread`] and [`codex::thread`]. Removed in C10.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Format {
-    /// A Claude Code session transcript (`~/.claude/projects/…`).
-    #[default]
-    Claude,
-    /// A Codex CLI rollout (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`,
-    /// codex-cli 0.166): `session_meta`, `response_item` and `event_msg`
-    /// records. Only `response_item`s are rendered; see `codex/parse.rs`.
-    Codex,
-}
-
 /// Which conversation a [`Thread`] shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Scope {
@@ -175,14 +160,6 @@ impl Default for Thread {
 }
 
 impl Thread {
-    /// An empty Claude Code thread with default [`Limits`] and [`Window`].
-    ///
-    /// Kept for compatibility; prefer [`claude::thread`]. Removed in C10.
-    #[must_use]
-    pub fn new(scope: Scope) -> Self {
-        claude::thread(scope)
-    }
-
     /// An empty thread that reads lines with `parser`, with default
     /// [`Limits`] and [`Window`].
     pub(crate) fn with_parser(parser: Parser) -> Self {
@@ -206,24 +183,6 @@ impl Thread {
     #[must_use]
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.builder.limits = limits;
-        self
-    }
-
-    /// Reads lines as `format`. Switching to Claude from Codex reads the
-    /// main conversation; otherwise the [`Scope`] is kept.
-    ///
-    /// Kept for compatibility; prefer [`claude::thread`] and
-    /// [`codex::thread`]. Removed in C10.
-    #[must_use]
-    pub fn with_format(mut self, format: Format) -> Self {
-        self.parser = match (format, self.parser) {
-            (Format::Claude, Parser::Claude(state)) => Parser::Claude(state),
-            (Format::Claude, Parser::Codex(_)) => {
-                Parser::Claude(claude::parse::State::new(Scope::Main))
-            }
-            (Format::Codex, Parser::Codex(state)) => Parser::Codex(state),
-            (Format::Codex, Parser::Claude(_)) => Parser::Codex(codex::parse::State::default()),
-        };
         self
     }
 

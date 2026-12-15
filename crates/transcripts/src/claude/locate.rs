@@ -14,7 +14,7 @@ use crate::throttle::Throttle;
 
 /// Claude Code keeps slugs up to this length verbatim; longer ones are cut
 /// to it and get a hash suffix that is not reproducible here, so they are
-/// only ever found by scanning (see [`Locator::find`]). This also keeps every
+/// only ever found by scanning (see `Locator::scan`). This also keeps every
 /// path this module builds well under the 255-byte file name limit.
 pub(crate) const MAX_VERBATIM_SLUG: usize = 200;
 
@@ -24,8 +24,8 @@ pub(crate) const MAX_VERBATIM_SLUG: usize = 200;
 /// UTF-16 code unit (Claude Code is JavaScript), so
 /// `/home/dev/git/gadget/.worktrees/login` becomes
 /// `-home-dev-git-gadget--worktrees-login`. Slugs longer than
-/// 200 characters are stored under a hashed name instead; see
-/// [`Locator::transcript_path`].
+/// 200 characters are stored under a hashed name instead, which is found
+/// only by scanning.
 #[must_use]
 pub fn project_slug(cwd: &Path) -> String {
     let mut slug = String::new();
@@ -41,14 +41,14 @@ pub fn project_slug(cwd: &Path) -> String {
 
 /// Resolves transcript paths inside one Claude projects directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Locator {
+pub(crate) struct Locator {
     projects: PathBuf,
 }
 
 impl Locator {
     /// A locator over an explicit projects directory (e.g. a test fixture).
     #[must_use]
-    pub fn new(projects_dir: impl Into<PathBuf>) -> Self {
+    pub(crate) fn new(projects_dir: impl Into<PathBuf>) -> Self {
         Self {
             projects: projects_dir.into(),
         }
@@ -56,13 +56,13 @@ impl Locator {
 
     /// The projects directory Claude Code itself uses:
     /// `$CLAUDE_CONFIG_DIR/projects`, else `$HOME/.claude/projects`.
-    pub fn from_env() -> Result<Self> {
+    pub(crate) fn from_env() -> Result<Self> {
         crate::fs::config_dir("CLAUDE_CONFIG_DIR", ".claude", "projects").map(Self::new)
     }
 
     /// The projects directory this locator searches.
     #[must_use]
-    pub fn projects_dir(&self) -> &Path {
+    pub(crate) fn projects_dir(&self) -> &Path {
         &self.projects
     }
 
@@ -70,31 +70,18 @@ impl Locator {
     /// not it exists yet (a fresh session writes its file lazily).
     ///
     /// `None` when the slug is too long to be stored verbatim: Claude Code
-    /// then uses a hashed directory name that only [`find`](Self::find) can
-    /// discover.
-    pub fn transcript_path(&self, cwd: &Path, session: &SessionId) -> Result<Option<PathBuf>> {
+    /// then uses a hashed directory name that only a scan can discover.
+    pub(crate) fn transcript_path(
+        &self,
+        cwd: &Path,
+        session: &SessionId,
+    ) -> Result<Option<PathBuf>> {
         if !cwd.is_absolute() {
             return Err(Error::RelativeCwd { path: cwd.into() });
         }
         let slug = project_slug(cwd);
         Ok((slug.len() <= MAX_VERBATIM_SLUG)
             .then(|| self.projects.join(slug).join(file_name(session))))
-    }
-
-    /// The existing transcript for `session`, if any.
-    ///
-    /// Tries the derived path first (when there is one), then scans the
-    /// project directories for `<session>.jsonl`, preferring names that share
-    /// the slug's first 200 characters (hashed long slugs, renamed
-    /// checkouts). Session ids are UUIDs, so a hit is unambiguous.
-    ///
-    /// A scan lists every project directory; a caller waiting for a file to
-    /// appear should poll through a [`Lookup`], which throttles scans.
-    pub fn find(&self, cwd: &Path, session: &SessionId) -> Result<Option<PathBuf>> {
-        if let Some(direct) = self.direct(cwd, session)? {
-            return Ok(Some(direct));
-        }
-        self.scan(cwd, session)
     }
 
     /// The derived path, if it exists.
@@ -104,6 +91,12 @@ impl Locator {
             .filter(|path| is_file(path)))
     }
 
+    /// Scans the project directories for `<session>.jsonl`, preferring
+    /// names that share the slug's first 200 characters (hashed long slugs,
+    /// renamed checkouts). Session ids are UUIDs, so a hit is unambiguous.
+    ///
+    /// A scan lists every project directory; a caller waiting for a file to
+    /// appear polls through a [`Lookup`], which throttles scans.
     fn scan(&self, cwd: &Path, session: &SessionId) -> Result<Option<PathBuf>> {
         let slug = project_slug(cwd);
         let prefix = slug.get(..MAX_VERBATIM_SLUG).unwrap_or(&slug);
@@ -133,7 +126,7 @@ impl Locator {
 /// checked each time (one `lstat`), a full scan at most once per interval.
 /// Once found, the transcript is kept.
 #[derive(Debug, Clone)]
-pub struct Lookup {
+pub(crate) struct Lookup {
     cwd: PathBuf,
     session: SessionId,
     throttle: Throttle,
@@ -144,7 +137,7 @@ impl Lookup {
     /// Looks for `session`'s transcript, started in `cwd`, scanning at most
     /// every [`DEFAULT_SCAN_INTERVAL`](crate::DEFAULT_SCAN_INTERVAL).
     #[must_use]
-    pub fn new(cwd: impl Into<PathBuf>, session: SessionId) -> Self {
+    pub(crate) fn new(cwd: impl Into<PathBuf>, session: SessionId) -> Self {
         Self {
             cwd: cwd.into(),
             session,
@@ -155,7 +148,7 @@ impl Lookup {
 
     /// Overrides the minimum time between scans.
     #[must_use]
-    pub fn with_interval(mut self, interval: Duration) -> Self {
+    pub(crate) fn with_interval(mut self, interval: Duration) -> Self {
         self.throttle.set_interval(interval);
         self
     }
@@ -163,7 +156,7 @@ impl Lookup {
     /// The transcript, if it has been found (it is then kept) or can be
     /// found now. `now` is passed in so tests (and callers with their own
     /// clock) control throttling.
-    pub fn poll(&mut self, locator: &Locator, now: Instant) -> Result<Option<PathBuf>> {
+    pub(crate) fn poll(&mut self, locator: &Locator, now: Instant) -> Result<Option<PathBuf>> {
         if self.found.is_none() {
             self.found = match locator.direct(&self.cwd, &self.session)? {
                 Some(direct) => Some(direct),
@@ -189,6 +182,16 @@ mod tests {
 
     fn session(id: &str) -> SessionId {
         SessionId::new(id).expect("valid id")
+    }
+
+    impl Locator {
+        /// What an unthrottled [`Lookup`] finds: the derived path, else a scan.
+        fn find(&self, cwd: &Path, session: &SessionId) -> Result<Option<PathBuf>> {
+            match self.direct(cwd, session)? {
+                Some(direct) => Ok(Some(direct)),
+                None => self.scan(cwd, session),
+            }
+        }
     }
 
     #[test]

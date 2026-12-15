@@ -11,7 +11,7 @@
 //! agent's session id, that names the file (an id that names no file gets
 //! no thread). When it reports none (a Claude agent running without hooks,
 //! as the swarm's do), the transcript is **matched by folder**: the
-//! session most recently written in the agent's cwd ([`FolderLookup`](transcripts::FolderLookup)),
+//! session most recently written in the agent's cwd ([`ClaudeAdapter`](transcripts::claude::ClaudeAdapter)),
 //! or the earliest Codex session started there since herdr detected the
 //! agent ([`Hub::arrived`], less [`ARRIVAL_SLACK`]; the latest for an
 //! agent already running when the bridge subscribed). A match is kept

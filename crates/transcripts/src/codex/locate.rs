@@ -40,7 +40,7 @@ const MAX_META_LINE: u64 = 1024 * 1024;
 
 /// Which session to look for.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CodexSession {
+pub(crate) enum CodexSession {
     /// The session with this id (herdr's `agent_session`), wherever it was
     /// started.
     Id(SessionId),
@@ -61,7 +61,7 @@ pub enum CodexSession {
 /// each rollout's `session_meta` (shared by every search, so N agents
 /// looking by cwd read each file once between them).
 #[derive(Debug)]
-pub struct CodexLocator {
+pub(crate) struct CodexLocator {
     sessions: PathBuf,
     peeked: Mutex<HashMap<PathBuf, Peeked>>,
 }
@@ -81,7 +81,7 @@ enum Peeked {
 impl CodexLocator {
     /// A locator over an explicit sessions directory (e.g. a test fixture).
     #[must_use]
-    pub fn new(sessions_dir: impl Into<PathBuf>) -> Self {
+    pub(crate) fn new(sessions_dir: impl Into<PathBuf>) -> Self {
         Self {
             sessions: sessions_dir.into(),
             peeked: Mutex::new(HashMap::new()),
@@ -90,13 +90,13 @@ impl CodexLocator {
 
     /// The sessions directory Codex itself uses: `$CODEX_HOME/sessions`,
     /// else `$HOME/.codex/sessions`.
-    pub fn from_env() -> Result<Self> {
+    pub(crate) fn from_env() -> Result<Self> {
         crate::fs::config_dir("CODEX_HOME", ".codex", "sessions").map(Self::new)
     }
 
     /// The sessions directory this locator searches.
     #[must_use]
-    pub fn sessions_dir(&self) -> &Path {
+    pub(crate) fn sessions_dir(&self) -> &Path {
         &self.sessions
     }
 
@@ -105,7 +105,7 @@ impl CodexLocator {
     /// also reads the first line of up to [`MAX_PEEKS`] rollouts not read
     /// before, newest first, and finds nothing while more remain to be
     /// read (the next search carries on). Symlinks are never followed.
-    pub fn find(&self, session: &CodexSession) -> Result<Option<PathBuf>> {
+    pub(crate) fn find(&self, session: &CodexSession) -> Result<Option<PathBuf>> {
         let (cwd, not_before) = match session {
             CodexSession::Id(id) => return self.search_id(id),
             CodexSession::LatestIn { cwd, not_before } => (cwd, *not_before),
@@ -189,7 +189,7 @@ impl CodexLocator {
     /// The session a rollout's file name carries, if it is one of Codex's
     /// (`rollout-<start>-<uuid>.jsonl`).
     #[must_use]
-    pub fn session_of(rollout: &Path) -> Option<SessionId> {
+    pub(crate) fn session_of(rollout: &Path) -> Option<SessionId> {
         rollout_session(rollout).and_then(|id| SessionId::new(id).ok())
     }
 
@@ -364,12 +364,10 @@ fn read_meta(path: &Path) -> Peek {
 
 /// Polls for one session's rollout while it may not exist yet, searching
 /// at most once per interval, and keeps it once found. A rollout found by
-/// cwd ([`CodexSession::LatestIn`]) is given up only once it has stopped
-/// growing and a session started in the same cwd after its last write:
-/// what `/new` or a restart in the same pane leaves behind. It never
-/// switches to a session that ran alongside it.
+/// cwd ([`CodexSession::LatestIn`]) is replaced by the rules stated on
+/// [`CodexAdapter`](super::CodexAdapter).
 #[derive(Debug, Clone)]
-pub struct CodexLookup {
+pub(crate) struct CodexLookup {
     session: CodexSession,
     throttle: Throttle,
     found: Option<Found>,
@@ -401,7 +399,7 @@ impl CodexLookup {
     /// Looks for `session`, searching at most every
     /// [`DEFAULT_SCAN_INTERVAL`](crate::DEFAULT_SCAN_INTERVAL).
     #[must_use]
-    pub fn new(session: CodexSession) -> Self {
+    pub(crate) fn new(session: CodexSession) -> Self {
         Self {
             session,
             throttle: Throttle::default(),
@@ -411,14 +409,14 @@ impl CodexLookup {
 
     /// Overrides the minimum time between searches.
     #[must_use]
-    pub fn with_interval(mut self, interval: Duration) -> Self {
+    pub(crate) fn with_interval(mut self, interval: Duration) -> Self {
         self.throttle.set_interval(interval);
         self
     }
 
     /// The rollout held, searching first if a search is due. `now` is
     /// passed in so callers control throttling.
-    pub fn poll(&mut self, locator: &CodexLocator, now: Instant) -> Result<Option<PathBuf>> {
+    pub(crate) fn poll(&mut self, locator: &CodexLocator, now: Instant) -> Result<Option<PathBuf>> {
         if self.throttle.due(now) {
             self.found = self.search(locator)?;
         }

@@ -4,25 +4,12 @@
 //! agent running with hooks disabled (the swarm runs agents with
 //! `disableAllHooks`) never gets one, so its transcript can only be matched
 //! by folder: every session started in a cwd is a `<session>.jsonl` in that
-//! cwd's project directory (see [`Locator`]). [`FolderLookup`] picks one:
+//! cwd's project directory (see [`Locator`]). [`FolderLookup`] implements
+//! the folder-match rules stated on [`ClaudeAdapter`](super::ClaudeAdapter),
+//! with [`MAX_AGE`] as the age limit of a first match.
 //!
-//! - **First match:** the most recently modified session file, modified
-//!   within [`DEFAULT_MAX_AGE`] (an old session is not a fresh agent's)
-//!   and, when the agent's start is known, since then. A file created
-//!   since the agent started wins over one that was not (its own session
-//!   over another pane's in the same cwd).
-//! - **Stable:** the match is kept while it lives, so it never flips
-//!   between the files of two agents in one cwd.
-//! - **Replaced:** it is given up for a newer file that was created after
-//!   the match was last written, once the match has stopped growing: what
-//!   `/clear` or a restart in the same pane leaves behind. Also for a file
-//!   created since the agent started, when the match was not.
-//!
-//! Only regular files directly inside the cwd's project directory are
-//! considered; that directory must be a real directory (not a symlink),
-//! and the cwd must be absolute without `..`. The slug is made of ASCII
-//! letters, digits and `-` only, so it always names a direct child of the
-//! projects directory.
+//! The slug is made of ASCII letters, digits and `-` only, so it always
+//! names a direct child of the projects directory.
 
 use std::collections::HashMap;
 use std::fs;
@@ -36,16 +23,16 @@ use crate::fs::check_cwd;
 use crate::session::SessionId;
 use crate::throttle::Throttle;
 
-/// Default oldest last write of a first match.
-pub const DEFAULT_MAX_AGE: Duration = Duration::from_hours(24);
+/// Oldest last write of a first match.
+pub(crate) const MAX_AGE: Duration = Duration::from_hours(24);
 
 /// A transcript matched by folder rather than named by a session id.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Matched {
+pub(crate) struct Matched {
     /// The transcript.
-    pub path: PathBuf,
+    pub(crate) path: PathBuf,
     /// Its session (the file name).
-    pub session: SessionId,
+    pub(crate) session: SessionId,
 }
 
 /// One session file in a project directory, as listed.
@@ -113,10 +100,9 @@ impl Locator {
 /// Keeps one agent's transcript matched by folder (see the
 /// [module docs](self)), scanning at most once per interval.
 #[derive(Debug, Clone)]
-pub struct FolderLookup {
+pub(crate) struct FolderLookup {
     cwd: PathBuf,
     not_before: Option<SystemTime>,
-    max_age: Duration,
     throttle: Throttle,
     chosen: Option<Chosen>,
     /// When each listed file came to be: its creation time, else (a
@@ -151,11 +137,10 @@ impl FolderLookup {
     /// `not_before`, if known: files last written before then are not
     /// its own.
     #[must_use]
-    pub fn new(cwd: impl Into<PathBuf>, not_before: Option<SystemTime>) -> Self {
+    pub(crate) fn new(cwd: impl Into<PathBuf>, not_before: Option<SystemTime>) -> Self {
         Self {
             cwd: cwd.into(),
             not_before,
-            max_age: DEFAULT_MAX_AGE,
             throttle: Throttle::default(),
             chosen: None,
             births: HashMap::new(),
@@ -165,22 +150,15 @@ impl FolderLookup {
 
     /// Overrides the minimum time between scans.
     #[must_use]
-    pub fn with_interval(mut self, interval: Duration) -> Self {
+    pub(crate) fn with_interval(mut self, interval: Duration) -> Self {
         self.throttle.set_interval(interval);
-        self
-    }
-
-    /// Overrides [`DEFAULT_MAX_AGE`].
-    #[must_use]
-    pub fn with_max_age(mut self, max_age: Duration) -> Self {
-        self.max_age = max_age;
         self
     }
 
     /// The current match, scanning first if a scan is due. `now` and
     /// `wall` (the same moment, monotonic and wall-clock) are passed in so
     /// callers control throttling and age.
-    pub fn poll(
+    pub(crate) fn poll(
         &mut self,
         locator: &Locator,
         now: Instant,
@@ -255,7 +233,7 @@ impl FolderLookup {
                 // A file written "in the future" (clock skew) is recent.
                 let recent = wall
                     .duration_since(f.modified)
-                    .map_or(true, |age| age <= self.max_age);
+                    .map_or(true, |age| age <= MAX_AGE);
                 recent && self.not_before.is_none_or(|start| f.modified >= start)
             })
             .max_by_key(|f| (self.born_since_start(f), f.modified))
@@ -340,7 +318,7 @@ mod tests {
     #[test]
     fn a_stale_session_does_not_match() {
         let d = dir();
-        d.write(A, DEFAULT_MAX_AGE + MIN);
+        d.write(A, MAX_AGE + MIN);
         let mut l = lookup(&d, None);
         assert_eq!(poll(&mut l, &d), None);
         // Nor one written before the agent started.

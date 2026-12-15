@@ -33,6 +33,9 @@ integration tests use `FakeHerdr` and a fake summarizer. See
 - The lints are strict on purpose: no `unsafe`, no `unwrap()` outside tests,
   clippy pedantic, doc comments on public items, errors with context
   (`thiserror` in libraries).
+- Supporting a new agent kind: follow the "Adding an agent kind" checklist
+  on `AgentAdapter` (`crates/transcripts/src/adapter.rs`); see
+  [docs/architecture/transcripts.md](docs/architecture/transcripts.md).
 - Inbound data goes through `crates/protocol` types with strict serde
   (`deny_unknown_fields`).
 - Don't add dependencies casually. Every new crate must pass `cargo deny`

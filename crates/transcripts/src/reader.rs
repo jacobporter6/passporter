@@ -7,7 +7,7 @@ use protocol::ThreadCursor;
 use crate::error::Result;
 use crate::render::Limits;
 use crate::tail::{LineSink, Tailer};
-use crate::thread::{Format, Scope, Thread, Window};
+use crate::thread::{Thread, Window};
 
 /// Follows one transcript file and keeps its normalized [`Thread`] current.
 ///
@@ -47,29 +47,10 @@ impl TranscriptReader {
         }
     }
 
-    /// A reader for the Claude Code transcript at `path`.
-    ///
-    /// Kept for compatibility; prefer [`with_thread`](Self::with_thread).
-    /// Removed in C10.
-    #[must_use]
-    pub fn new(path: impl Into<PathBuf>, scope: Scope) -> Self {
-        Self::with_thread(path, crate::claude::thread(scope))
-    }
-
     /// Overrides the size caps for rendered text.
     #[must_use]
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.thread = self.thread.with_limits(limits);
-        self
-    }
-
-    /// Reads the file as `format` (see [`Thread::with_format`]).
-    ///
-    /// Kept for compatibility; prefer [`with_thread`](Self::with_thread).
-    /// Removed in C10.
-    #[must_use]
-    pub fn with_format(mut self, format: Format) -> Self {
-        self.thread = self.thread.with_format(format);
         self
     }
 
@@ -150,6 +131,7 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::thread::Scope;
 
     #[test]
     fn a_failed_refresh_loses_no_changes() {

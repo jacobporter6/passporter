@@ -1,8 +1,8 @@
 //! Codex CLI: rollouts under `~/.codex/sessions/YYYY/MM/DD/`.
 //!
 //! A live agent's rollout is found by the session herdr names or, without
-//! one, by its working directory ([`CodexLookup`]). Its lines are parsed
-//! by `parse.rs`.
+//! one, by its working directory (`locate.rs`); see [`CodexAdapter`]. Its
+//! lines are parsed by `parse.rs`.
 
 pub(crate) mod locate;
 pub(crate) mod parse;
@@ -26,6 +26,15 @@ pub fn thread() -> Thread {
 }
 
 /// The [`AgentAdapter`] for the Codex CLI.
+///
+/// A rollout is `<sessions>/YYYY/MM/DD/rollout-<start>-<session>.jsonl`,
+/// whose first line names the session's cwd; only the last 31 days are
+/// searched. Without a session, the latest rollout started in the agent's
+/// cwd (since the agent started, when known) is matched, and its session
+/// comes from the file name. A folder match is given up only once it has
+/// stopped growing and a session started in the same cwd after its last
+/// write (what `/new` or a restart in the same pane leaves behind); it
+/// never switches to a session that ran alongside it.
 #[derive(Debug, Clone)]
 pub struct CodexAdapter {
     locator: Arc<CodexLocator>,

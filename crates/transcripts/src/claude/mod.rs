@@ -1,8 +1,8 @@
 //! Claude Code: transcripts under `~/.claude/projects/<cwd-slug>/`.
 //!
 //! A live agent's transcript is found by the session herdr names
-//! ([`Lookup`]) or, without one, matched by its folder
-//! ([`FolderLookup`]). Its lines are parsed by `parse.rs`.
+//! (`locate.rs`) or, without one, matched by its folder (`folder.rs`); see
+//! [`ClaudeAdapter`]. Its lines are parsed by `parse.rs`.
 
 pub(crate) mod folder;
 pub(crate) mod locate;
@@ -32,6 +32,24 @@ pub fn thread(scope: Scope) -> Thread {
 }
 
 /// The [`AgentAdapter`] for Claude Code.
+///
+/// A named session is `<projects>/<cwd-slug>/<session>.jsonl` (found by
+/// scanning when the slug is too long to be stored verbatim). Without a
+/// session, the transcript is matched by folder:
+///
+/// - **First match:** the most recently modified session file in the cwd's
+///   project directory, modified within the last 24 hours and, when the
+///   agent's start is known, since then. A file created since the agent
+///   started wins over one that was not.
+/// - **Stable:** the match is kept while it lives, so it never flips
+///   between the files of two agents in one cwd.
+/// - **Replaced:** it is given up for a newer file created after the match
+///   was last written, once the match has stopped growing (what `/clear` or
+///   a restart in the same pane leaves behind), or for a file created since
+///   the agent started when the match was not.
+///
+/// Only regular files directly inside a real (not symlinked) project
+/// directory are considered, and the cwd must be absolute without `..`.
 #[derive(Debug, Clone)]
 pub struct ClaudeAdapter {
     locator: Arc<Locator>,

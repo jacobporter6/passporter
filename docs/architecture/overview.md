@@ -57,10 +57,30 @@ flowchart TB
 | `crates/bridge` | The service: wraps herdr and transcripts in a typed, authenticated API; serves the PWA | [Bridge](bridge.md) |
 | `crates/web` | The phone app: Leptos compiled to WASM, offline-first | [Web app](web.md) |
 | `crates/protocol` | Wire types compiled into both, so an API mismatch is a build error | [Protocol](protocol.md) |
-| `crates/transcripts` | Claude Code and Codex session files as threads | [Transcripts](transcripts.md) |
+| `crates/transcripts` | Agent session files as threads: one module per agent kind (Claude Code, Codex) behind an adapter | [Transcripts](transcripts.md) |
 | `crates/herdr` | Typed client for herdr's socket API, plus a fake for tests | [herdr integration](herdr.md) |
 | `crates/summarize` | TL;DRs, headlines, status lines and suggestions through `claude -p` | [TL;DR and summaries](../app/summaries.md) |
 | `crates/xtask` | Repository chores: pruning build output, scrubbing the corpus | [Transcript corpus](../corpus.md) |
+
+## Agent kinds
+
+herdr runs many kinds of agent; Passporter treats them alike and keeps
+what differs per kind in two places, each with one list:
+
+- **Files:** `transcripts::Adapters` lists the kinds that have transcripts,
+  one `AgentAdapter` per kind (a module in `crates/transcripts`). The bridge
+  builds it once from its config and dispatches through it, so an agent has
+  a thread exactly when its kind has an adapter. The adapter is a trait
+  object (one stateful lookup per live agent, swappable in tests); parsing
+  inside the crate is an enum, matched per line.
+- **TUI:** `bridge/src/agents/` holds one `Profile` per kind: the dialect
+  its dialogs are screen-parsed with and how a prompt names an attachment.
+
+The kind itself comes from herdr through `protocol::AgentKind`. To find a
+transcript the bridge uses the agent's own cwd before the pane's foreground
+cwd, on purpose: a subshell or tool the agent runs can move the latter.
+Adding a kind is a checklist on `AgentAdapter`
+([Transcripts](transcripts.md#one-module-per-agent-kind)).
 
 ## A request, end to end
 
