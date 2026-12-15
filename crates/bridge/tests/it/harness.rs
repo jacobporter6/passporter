@@ -42,6 +42,9 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message};
+use transcripts::Adapters;
+use transcripts::claude::ClaudeAdapter;
+use transcripts::codex::CodexAdapter;
 
 /// The token [`StubAuth`] accepts for `test-device`.
 pub(crate) const TOKEN: &str = "test-token";
@@ -333,7 +336,17 @@ pub(crate) fn settings(static_dir: &Path) -> Settings {
         write_timeout: Duration::from_secs(30),
         auth_timeout: Duration::from_secs(5),
     };
-    let mut threads = ThreadSettings::new(None);
+    // Both built-in kinds have transcripts, at empty directories a test
+    // replaces with its own (`settings.threads.adapters.with(..)`).
+    let projects = static_dir.with_file_name("claude-projects");
+    let sessions = static_dir.with_file_name("codex-sessions");
+    for dir in [&projects, &sessions] {
+        fs::create_dir_all(dir).expect("transcript dir");
+    }
+    let adapters = Adapters::default()
+        .with(Arc::new(ClaudeAdapter::new(projects)))
+        .with(Arc::new(CodexAdapter::new(sessions)));
+    let mut threads = ThreadSettings::new(adapters);
     threads.poll_every = Duration::from_millis(50);
     Settings {
         server,

@@ -5,6 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use transcripts::codex::CodexAdapter;
 
 use bridge::tldr::SharedSummarizer;
 use herdr::{AgentSession, AgentStatus, PaneId};
@@ -119,7 +120,11 @@ impl Fixture {
         append(&rollout, &text(&cwd));
 
         let bridge = Bridge::start_with(CuttableHerdr::new(), |settings| {
-            settings.threads.codex_sessions_dir = Some(sessions);
+            settings.threads.adapters = settings
+                .threads
+                .adapters
+                .clone()
+                .with(Arc::new(CodexAdapter::new(sessions)));
             settings.tldr.summarizer = fake.map(|fake| SharedSummarizer::new(fake));
         })
         .await;

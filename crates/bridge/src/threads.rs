@@ -1,13 +1,14 @@
 //! Agent threads from agent transcripts (`GET /v1/agents/:id/thread`, and
 //! `thread_items` events on the stream).
 //!
-//! The transcript source depends on the agent kind ([`SourceKind`]): a
-//! Claude agent's session transcript under `~/.claude/projects`, or a
-//! Codex agent's rollout under `~/.codex/sessions`. When herdr reports the
+//! The transcript source depends on the agent kind: the configured
+//! [`AgentAdapter`] for it ([`ThreadSettings::adapters`]), such as a Claude
+//! agent's session transcript under `~/.claude/projects`, or a Codex
+//! agent's rollout under `~/.codex/sessions`. When herdr reports the
 //! agent's session id, that names the file (an id that names no file gets
 //! no thread). When it reports none (a Claude agent running without hooks,
 //! as the swarm's do), the transcript is **matched by folder**: the
-//! session most recently written in the agent's cwd ([`FolderLookup`]),
+//! session most recently written in the agent's cwd ([`FolderLookup`](transcripts::FolderLookup)),
 //! or the earliest Codex session started there since herdr detected the
 //! agent ([`Hub::arrived`], less [`ARRIVAL_SLACK`]; the latest for an
 //! agent already running when the bridge subscribed). A match is kept
@@ -49,17 +50,17 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use protocol::{
-    AgentEvent, AgentId, SessionId, ThreadContent, ThreadCursor, ThreadEpoch, ThreadItem,
-    ThreadPage, TurnIndex,
+    AgentEvent, AgentId, AgentKind, SessionId, ThreadContent, ThreadCursor, ThreadEpoch,
+    ThreadItem, ThreadPage, TurnIndex,
 };
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 use transcripts::{
-    CodexLocator, CodexLookup, CodexSession, DEFAULT_SCAN_INTERVAL, FolderLookup, Format, Locator,
-    Lookup, Refresh, Scope, TranscriptReader,
+    Adapters, AgentAdapter, DEFAULT_SCAN_INTERVAL, LiveLookup, LiveWant, Located, Refresh,
+    TranscriptReader,
 };
 
 use crate::registry::Hub;
@@ -69,8 +70,8 @@ use crate::shutdown::Shutdown;
 /// the event's resume cursor.
 const MAX_EVENT_ITEMS: usize = 100;
 
-/// How long before herdr reported a Codex agent its session may have
-/// started (the `session_meta` timestamp is the process's start, a moment
+/// How long before herdr reported an agent its session may have started
+/// (Codex's `session_meta` timestamp is the process's start, a moment
 /// before herdr recognizes the pane). Kept short: an older session of the
 /// same cwd started within it would be taken for the agent's own.
 const ARRIVAL_SLACK: Duration = Duration::from_secs(30);
@@ -81,10 +82,9 @@ const MAX_QUIET_READERS: usize = 8;
 /// Pacing and bounds for thread readers.
 #[derive(Debug, Clone)]
 pub struct ThreadSettings {
-    /// Claude's projects directory; `None` serves Claude threads empty.
-    pub projects_dir: Option<PathBuf>,
-    /// Codex's sessions directory; `None` serves Codex threads empty.
-    pub codex_sessions_dir: Option<PathBuf>,
+    /// The transcript adapters: an agent of a kind without one has no
+    /// thread.
+    pub adapters: Adapters,
     /// How often held readers are refreshed for pushes.
     pub poll_every: Duration,
     /// Least time between two searches for one agent's transcript (a
@@ -101,13 +101,11 @@ pub struct ThreadSettings {
 
 impl ThreadSettings {
     /// Defaults: refresh every second, search every
-    /// [`DEFAULT_SCAN_INTERVAL`], 16 readers, 15 minutes idle, 500 items,
-    /// no Codex sessions directory.
+    /// [`DEFAULT_SCAN_INTERVAL`], 16 readers, 15 minutes idle, 500 items.
     #[must_use]
-    pub fn new(projects_dir: Option<PathBuf>) -> Self {
+    pub fn new(adapters: Adapters) -> Self {
         Self {
-            projects_dir,
-            codex_sessions_dir: None,
+            adapters,
             poll_every: Duration::from_secs(1),
             scan_every: DEFAULT_SCAN_INTERVAL,
             max_readers: 16,
@@ -117,57 +115,36 @@ impl ThreadSettings {
     }
 }
 
-/// Which kind of transcript an agent writes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SourceKind {
-    /// A Claude Code session transcript.
-    Claude,
-    /// A Codex CLI rollout.
-    Codex,
-}
-
-impl SourceKind {
-    /// The source for an agent kind, if it has one.
-    #[must_use]
-    pub fn of(kind: protocol::AgentKind) -> Option<Self> {
-        match kind {
-            protocol::AgentKind::Claude => Some(Self::Claude),
-            protocol::AgentKind::Codex => Some(Self::Codex),
-            _ => None,
-        }
-    }
-
-    /// The source for a herdr agent kind (`claude`, `codex`, …).
-    #[must_use]
-    pub fn of_herdr(kind: Option<&str>) -> Option<Self> {
-        Self::of(crate::registry::agent_kind(kind))
-    }
-}
-
 /// What the thread endpoint needs to know about an agent.
 #[derive(Debug, Clone)]
 pub struct ThreadSource {
     /// The agent (pane and session).
     pub id: AgentId,
-    /// Where its transcript comes from.
-    pub kind: SourceKind,
+    /// Its kind, which picks the transcript adapter.
+    pub kind: AgentKind,
     /// The agent's working directory, for locating the transcript.
     pub cwd: PathBuf,
 }
 
 impl ThreadSource {
-    /// Where `agent`'s thread comes from, if it has one: a Claude or Codex
-    /// agent with an absolute working directory. With no session in `id`,
-    /// its transcript is matched by folder (see the [module docs](self)).
-    /// Other agents have no transcript.
+    /// Where `agent`'s thread comes from, if it has one: an agent of a
+    /// kind `adapters` has an adapter for, with an absolute working
+    /// directory. With no session in `id`, its transcript is matched by
+    /// folder (see the [module docs](self)). Other agents have no
+    /// transcript.
     #[must_use]
-    pub fn for_agent(id: AgentId, agent: &herdr::Agent) -> Option<Self> {
+    pub fn for_agent(id: AgentId, agent: &herdr::Agent, adapters: &Adapters) -> Option<Self> {
+        // The agent's own cwd (from its hooks or herdr's detection) names
+        // the folder its transcript is filed under; the pane's foreground
+        // cwd is only a fallback, as a subshell or tool the agent runs can
+        // move it elsewhere.
         let cwd = agent
             .cwd
             .as_ref()
             .or(agent.foreground_cwd.as_ref())
             .filter(|cwd| cwd.is_absolute())?;
-        let kind = SourceKind::of_herdr(agent.kind.as_deref())?;
+        let kind = AgentKind::from_herdr(agent.kind.as_deref());
+        adapters.get(kind)?;
         Some(Self {
             id,
             kind,
@@ -181,9 +158,11 @@ impl ThreadSource {
 /// [`ThreadSource::for_agent`]). The cheap test for which agents get
 /// model-written summaries; which session they are keyed on is
 /// [`Threads::summary_source`]'s answer.
+// Interim: this still names the kinds rather than asking the configured
+// adapters; it becomes `agent.can.thread` once the registry sets that.
 #[must_use]
 pub fn has_transcript(agent: &protocol::Agent) -> bool {
-    SourceKind::of(agent.kind).is_some()
+    matches!(agent.kind, AgentKind::Claude | AgentKind::Codex)
 }
 
 /// The held items of one finished turn: what a TL;DR summarizes.
@@ -287,8 +266,6 @@ fn latest_message(thread: &transcripts::Thread) -> Option<LatestMessage> {
 #[derive(Debug)]
 pub struct Threads {
     settings: ThreadSettings,
-    locator: Option<Arc<Locator>>,
-    codex: Option<Arc<CodexLocator>>,
     /// Random per process, so a restart changes every epoch.
     boot: String,
     hub: Arc<Hub>,
@@ -299,7 +276,7 @@ pub struct Threads {
     /// Each agent's transcript lookup, shared by its readers so they agree
     /// on a transcript matched by folder, and kept while the agent is
     /// registered so the match stays stable when readers come and go.
-    lookups: Mutex<HashMap<AgentId, Arc<Mutex<SourceLookup>>>>,
+    lookups: Mutex<HashMap<AgentId, Arc<Mutex<AgentLookup>>>>,
     /// The session of each agent without one in its id whose transcript
     /// was matched by folder: what its summaries are keyed on.
     matched: Mutex<HashMap<AgentId, SessionId>>,
@@ -314,153 +291,56 @@ struct Slot {
 #[derive(Debug)]
 struct Entry {
     id: AgentId,
-    lookup: Arc<Mutex<SourceLookup>>,
+    lookup: Arc<Mutex<AgentLookup>>,
     reader: Option<TranscriptReader>,
     /// The reader's transcript was matched by folder.
     inferred: bool,
 }
 
-/// Where an agent's transcript was found.
+/// One agent's transcript lookup, with the adapter that reads what it
+/// finds.
 #[derive(Debug)]
-struct Located {
-    path: PathBuf,
-    /// Matched by folder: herdr named no session.
-    inferred: bool,
-    /// When matched by folder, its session (from the file name), if that
-    /// is a protocol session id.
-    session: Option<SessionId>,
+struct AgentLookup {
+    adapter: Arc<dyn AgentAdapter>,
+    live: Box<dyn LiveLookup>,
 }
 
-/// Finds one agent's transcript, by kind and by whether herdr names its
-/// session.
-#[derive(Debug)]
-enum SourceLookup {
-    /// A Claude session named by herdr.
-    Claude(Lookup, Arc<Locator>),
-    /// A Claude session matched by folder.
-    ClaudeFolder(FolderLookup, Arc<Locator>),
-    /// A Codex rollout, named by herdr or matched by folder.
-    Codex {
-        lookup: CodexLookup,
-        locator: Arc<CodexLocator>,
-        by_folder: bool,
-    },
-}
-
-impl SourceLookup {
-    /// The lookup for `source` with its kind's locator; `None` without one
-    /// (no directory configured) or when herdr's session id is not a valid
-    /// file-name id. An agent is matched by folder only when herdr reports
-    /// **no** session: one with an unusable id gets no thread rather than
-    /// a guessed one. `arrived` is when herdr detected the agent, if known.
-    fn new(
-        source: &ThreadSource,
-        claude: Option<&Arc<Locator>>,
-        codex: Option<&Arc<CodexLocator>>,
-        arrived: Option<protocol::Timestamp>,
-        scan_every: Duration,
-    ) -> Option<Self> {
-        let session = match source.id.session() {
-            Some(session) => Some(transcripts::SessionId::new(session.as_str()).ok()?),
-            None => None,
-        };
-        let since = arrived.map(|at| {
-            let slack = u64::try_from(ARRIVAL_SLACK.as_millis()).unwrap_or(u64::MAX);
-            at.unix_millis().saturating_sub(slack)
-        });
-        match (source.kind, session) {
-            (SourceKind::Claude, Some(session)) => Some(Self::Claude(
-                Lookup::new(&source.cwd, session).with_interval(scan_every),
-                Arc::clone(claude?),
-            )),
-            (SourceKind::Claude, None) => {
-                let not_before = since.map(|ms| UNIX_EPOCH + Duration::from_millis(ms));
-                Some(Self::ClaudeFolder(
-                    FolderLookup::new(&source.cwd, not_before).with_interval(scan_every),
-                    Arc::clone(claude?),
-                ))
-            }
-            (SourceKind::Codex, session) => {
-                let by_folder = session.is_none();
-                let wanted = session.map_or_else(
-                    || CodexSession::LatestIn {
-                        cwd: source.cwd.clone(),
-                        not_before: since.map(protocol::Timestamp::from_unix_millis),
-                    },
-                    CodexSession::Id,
-                );
-                Some(Self::Codex {
-                    lookup: CodexLookup::new(wanted).with_interval(scan_every),
-                    locator: Arc::clone(codex?),
-                    by_folder,
-                })
-            }
-        }
-    }
-
-    fn format(&self) -> Format {
-        match self {
-            Self::Claude(..) | Self::ClaudeFolder(..) => Format::Claude,
-            Self::Codex { .. } => Format::Codex,
-        }
-    }
-
-    /// The transcript, as found so far (searches are throttled; once found
-    /// it is kept, see [`FolderLookup`] and [`CodexLookup`] for when a
-    /// match is replaced). Blocking.
-    fn poll(&mut self) -> transcripts::Result<Option<Located>> {
-        let now = std::time::Instant::now();
-        let session = |id: &transcripts::SessionId| SessionId::new(id.as_str()).ok();
-        Ok(match self {
-            Self::Claude(lookup, locator) => lookup.poll(locator, now)?.map(|path| Located {
-                path,
-                inferred: false,
-                session: None,
-            }),
-            Self::ClaudeFolder(lookup, locator) => lookup
-                .poll(locator, now, SystemTime::now())?
-                .map(|found| Located {
-                    session: session(&found.session),
-                    path: found.path,
-                    inferred: true,
-                }),
-            Self::Codex {
-                lookup,
-                locator,
-                by_folder,
-            } => lookup.poll(locator, now)?.map(|path| Located {
-                session: by_folder
-                    .then(|| CodexLocator::session_of(&path))
-                    .flatten()
-                    .as_ref()
-                    .and_then(session),
-                inferred: *by_folder,
-                path,
-            }),
-        })
-    }
+/// What to look up for `source`'s transcript; `None` when herdr's session
+/// id is not a valid file-name id. An agent is matched by folder only when
+/// herdr reports **no** session: one with an unusable id gets no thread
+/// rather than a guessed one. `arrived` is when herdr detected the agent,
+/// if known: a folder match never predates it (less [`ARRIVAL_SLACK`]).
+fn live_want(
+    source: &ThreadSource,
+    arrived: Option<protocol::Timestamp>,
+    scan_every: Duration,
+) -> Option<LiveWant> {
+    let session = match source.id.session() {
+        Some(session) => Some(transcripts::SessionId::new(session.as_str()).ok()?),
+        None => None,
+    };
+    let not_before = arrived.map(|at| {
+        let slack = u64::try_from(ARRIVAL_SLACK.as_millis()).unwrap_or(u64::MAX);
+        protocol::Timestamp::from_unix_millis(at.unix_millis().saturating_sub(slack))
+    });
+    Some(LiveWant {
+        cwd: source.cwd.clone(),
+        session,
+        not_before,
+        scan_every,
+    })
 }
 
 impl Threads {
     /// Readers publishing to `hub`.
     #[must_use]
     pub fn new(settings: ThreadSettings, hub: Arc<Hub>) -> Self {
-        let locator = settings
-            .projects_dir
-            .clone()
-            .map(|dir| Arc::new(Locator::new(dir)));
-        let codex = settings
-            .codex_sessions_dir
-            .clone()
-            .map(|dir| Arc::new(CodexLocator::new(dir)));
         let boot = format!(
             "{:016x}",
             RandomState::new().hash_one((std::process::id(), SystemTime::now()))
         );
         Self {
             settings,
-            locator,
-            codex,
             boot,
             hub,
             slots: Mutex::new(HashMap::new()),
@@ -478,7 +358,13 @@ impl Threads {
         self.quiet.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lookups(&self) -> MutexGuard<'_, HashMap<AgentId, Arc<Mutex<SourceLookup>>>> {
+    /// The configured transcript adapters.
+    #[must_use]
+    pub fn adapters(&self) -> &Adapters {
+        &self.settings.adapters
+    }
+
+    fn lookups(&self) -> MutexGuard<'_, HashMap<AgentId, Arc<Mutex<AgentLookup>>>> {
         self.lookups.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -504,7 +390,7 @@ impl Threads {
         id: &AgentId,
         agent: &herdr::Agent,
     ) -> Option<(SessionId, ThreadSource)> {
-        let source = ThreadSource::for_agent(id.clone(), agent)?;
+        let source = ThreadSource::for_agent(id.clone(), agent, self.adapters())?;
         if let Some(session) = self.session_of(id) {
             return Some((session, source));
         }
@@ -523,34 +409,44 @@ impl Threads {
     }
 
     /// The shared lookup for `source`'s agent, created if needed. `None`
-    /// when its transcript cannot be located (see [`SourceLookup::new`]).
-    fn lookup(&self, source: &ThreadSource) -> Option<Arc<Mutex<SourceLookup>>> {
+    /// when its transcript cannot be located: no adapter for its kind, or
+    /// an unusable session id (see [`live_want`]).
+    fn lookup(&self, source: &ThreadSource) -> Option<Arc<Mutex<AgentLookup>>> {
         let mut lookups = self.lookups();
         if let Some(lookup) = lookups.get(&source.id) {
             return Some(Arc::clone(lookup));
         }
-        let lookup = Arc::new(Mutex::new(SourceLookup::new(
+        let adapter = Arc::clone(self.settings.adapters.get(source.kind)?);
+        let want = live_want(
             source,
-            self.locator.as_ref(),
-            self.codex.as_ref(),
             self.hub.arrived(&source.id),
             self.settings.scan_every,
-        )?));
+        )?;
+        let lookup = Arc::new(Mutex::new(AgentLookup {
+            live: adapter.live(want),
+            adapter,
+        }));
         lookups.insert(source.id.clone(), Arc::clone(&lookup));
         Some(lookup)
     }
 
     /// Polls agent `id`'s `lookup` and notes a session matched by folder.
     /// Blocking.
-    fn locate(&self, id: &AgentId, lookup: &mut SourceLookup) -> Option<Located> {
-        let located = match lookup.poll() {
+    fn locate(&self, id: &AgentId, lookup: &mut AgentLookup) -> Option<Located> {
+        let polled = lookup
+            .live
+            .poll(std::time::Instant::now(), SystemTime::now());
+        let located = match polled {
             Ok(located) => located,
             Err(error) => {
                 tracing::debug!(%error, agent = %id, "cannot locate transcript");
                 None
             }
         };
-        let session = located.as_ref().and_then(|l| l.session.clone());
+        let session = located
+            .as_ref()
+            .and_then(|l| l.session.as_ref())
+            .and_then(|session| SessionId::new(session.as_str()).ok());
         let mut matched = self.matched();
         match session {
             Some(session) => matched.insert(id.clone(), session),
@@ -563,9 +459,12 @@ impl Threads {
     /// reader) and reads what was appended. `None` while there is no
     /// transcript; else whether the reader is new, and the read. Blocking.
     fn advance(&self, entry: &mut Entry) -> Option<(bool, transcripts::Result<Refresh>)> {
-        let (located, format) = {
+        let (located, adapter) = {
             let mut lookup = entry.lookup.lock().unwrap_or_else(PoisonError::into_inner);
-            (self.locate(&entry.id, &mut lookup), lookup.format())
+            (
+                self.locate(&entry.id, &mut lookup),
+                Arc::clone(&lookup.adapter),
+            )
         };
         let Some(located) = located else {
             entry.reader = None;
@@ -576,8 +475,7 @@ impl Threads {
             .as_ref()
             .is_none_or(|reader| reader.path() != located.path);
         if fresh {
-            entry.reader =
-                Some(TranscriptReader::new(located.path, Scope::Main).with_format(format));
+            entry.reader = Some(adapter.reader(located.path));
             entry.inferred = located.inferred;
         }
         let reader = entry.reader.as_mut()?;
@@ -880,6 +778,9 @@ impl Threads {
 
 #[cfg(test)]
 mod tests {
+    use transcripts::claude::ClaudeAdapter;
+    use transcripts::codex::CodexAdapter;
+
     use super::*;
 
     fn query(ready: bool, wanted: Option<u32>) -> TurnQuery {
@@ -928,14 +829,58 @@ mod tests {
         assert_eq!(finished_turn(t(3), query(true, Some(4))), None);
     }
 
+    fn herdr_agent(kind: &str, cwd: &str) -> herdr::Agent {
+        serde_json::from_value(serde_json::json!({
+            "terminal_id": "t1", "pane_id": "w1:p2", "tab_id": "w1:t1", "workspace_id": "w1",
+            "agent": kind, "agent_status": "idle", "revision": 1, "focused": false,
+            "cwd": cwd,
+        }))
+        .expect("agent")
+    }
+
+    #[test]
+    fn only_agents_with_a_registered_adapter_have_a_thread_source() {
+        let id: AgentId = "w1:p2".parse().expect("agent id");
+        let claude_only = Adapters::default().with(Arc::new(ClaudeAdapter::new("/projects")));
+        let claude = herdr_agent("claude", "/home/me/git/gadget");
+
+        let found = ThreadSource::for_agent(id.clone(), &claude, &claude_only).expect("source");
+        assert_eq!(found.kind, AgentKind::Claude);
+        assert_eq!(found.cwd, PathBuf::from("/home/me/git/gadget"));
+
+        assert!(
+            ThreadSource::for_agent(id.clone(), &claude, &Adapters::default()).is_none(),
+            "no adapters, no thread"
+        );
+        let codex = herdr_agent("codex", "/home/me/git/gadget");
+        assert!(
+            ThreadSource::for_agent(id.clone(), &codex, &claude_only).is_none(),
+            "a kind with no adapter"
+        );
+        let unknown = herdr_agent("aider", "/home/me/git/gadget");
+        assert!(
+            ThreadSource::for_agent(id.clone(), &unknown, &claude_only).is_none(),
+            "an unknown herdr kind"
+        );
+        let relative = herdr_agent("claude", "gadget");
+        assert!(
+            ThreadSource::for_agent(id, &relative, &claude_only).is_none(),
+            "a relative cwd"
+        );
+    }
+
     const SESSION: &str = "7a1d2c3b-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
 
     fn source(pane: &str, cwd: &std::path::Path) -> ThreadSource {
         ThreadSource {
             id: format!("{pane}~{SESSION}").parse().expect("agent id"),
-            kind: SourceKind::Claude,
+            kind: AgentKind::Claude,
             cwd: cwd.to_path_buf(),
         }
+    }
+
+    fn claude_settings(projects: impl Into<PathBuf>) -> ThreadSettings {
+        ThreadSettings::new(Adapters::default().with(Arc::new(ClaudeAdapter::new(projects))))
     }
 
     fn append(path: &std::path::Path, records: &[serde_json::Value]) {
@@ -964,7 +909,7 @@ mod tests {
         append(&transcript, &[user("go"), assistant("done")]);
 
         let threads = Arc::new(Threads::new(
-            ThreadSettings::new(Some(projects)),
+            claude_settings(projects),
             Arc::new(Hub::new(16)),
         ));
         let ready = TurnQuery {
@@ -1016,7 +961,7 @@ mod tests {
             |text: &str| serde_json::json!({"type": "assistant", "message": {"content": text}});
         append(&transcript, &[user("go"), assistant("one"), user("again")]);
         let threads = Arc::new(Threads::new(
-            ThreadSettings::new(Some(projects)),
+            claude_settings(projects),
             Arc::new(Hub::new(16)),
         ));
         // The user has spoken since the last reply: nothing to offer.
@@ -1035,32 +980,45 @@ mod tests {
 
     #[test]
     fn a_codex_session_id_that_names_no_file_gets_no_guessed_thread() {
-        let codex = Arc::new(CodexLocator::new("/nonexistent"));
+        let codex = Adapters::default().with(Arc::new(CodexAdapter::new("/nonexistent")));
+        let threads =
+            |adapters| Threads::new(ThreadSettings::new(adapters), Arc::new(Hub::new(16)));
         let source = |id: &str| ThreadSource {
             id: id.parse().expect("agent id"),
-            kind: SourceKind::Codex,
+            kind: AgentKind::Codex,
             cwd: PathBuf::from("/repo"),
         };
         // herdr reports a session protocol accepts but no rollout can be
         // named for: no lookup at all, never one by cwd.
         let odd = source("w1:p1~codex:1.2");
         assert!(odd.id.session().is_some());
-        assert!(SourceLookup::new(&odd, None, Some(&codex), None, DEFAULT_SCAN_INTERVAL).is_none());
+        assert!(threads(codex.clone()).lookup(&odd).is_none());
         // No session: looked up by cwd.
         let bare = source("w1:p1");
-        assert!(matches!(
-            SourceLookup::new(&bare, None, Some(&codex), None, DEFAULT_SCAN_INTERVAL),
-            Some(SourceLookup::Codex { .. })
-        ));
-        assert!(SourceLookup::new(&bare, None, None, None, DEFAULT_SCAN_INTERVAL).is_none());
+        assert!(threads(codex).lookup(&bare).is_some());
+        // No adapter for the kind: no lookup.
+        assert!(threads(Adapters::default()).lookup(&bare).is_none());
+    }
+
+    #[test]
+    fn a_folder_match_never_predates_the_arrival_less_the_slack() {
+        let source = ThreadSource {
+            id: "w1:p1".parse().expect("agent id"),
+            kind: AgentKind::Codex,
+            cwd: PathBuf::from("/repo"),
+        };
+        let arrived = protocol::Timestamp::from_unix_millis(1_000_000);
+        let want = live_want(&source, Some(arrived), DEFAULT_SCAN_INTERVAL).expect("a want");
+        assert_eq!(want.session, None);
+        assert_eq!(
+            want.not_before,
+            Some(protocol::Timestamp::from_unix_millis(970_000))
+        );
     }
 
     #[test]
     fn quiet_readers_are_bounded() {
-        let threads = Threads::new(
-            ThreadSettings::new(Some(PathBuf::from("/nonexistent"))),
-            Arc::new(Hub::new(16)),
-        );
+        let threads = Threads::new(claude_settings("/nonexistent"), Arc::new(Hub::new(16)));
         for n in 0..=MAX_QUIET_READERS {
             let pane = format!("w1:p{n}");
             assert!(
