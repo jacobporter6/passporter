@@ -38,6 +38,7 @@
 
 mod audit;
 pub mod control;
+mod launch;
 pub(crate) mod projects;
 pub(crate) mod tabs;
 
@@ -48,12 +49,13 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::{Extension, Json};
-use herdr::{AgentName, ErrorCode, PaneId, ShellWait, StartAgent};
-use protocol::{AgentId, SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult};
+use axum::{Extension, Json, Router};
+use herdr::{AgentName, ShellWait};
+use protocol::{SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult};
 
 use self::audit::SpawnEntry;
 pub use self::control::SpawnControl;
+use self::launch::{LaunchError, LaunchPlan};
 pub use self::projects::Init;
 use self::tabs::Tabs;
 use crate::actions::Budget;
@@ -245,6 +247,13 @@ impl Spawner {
                 },
             })
     }
+}
+
+/// The routes that start agents in a spawn tab (`POST /v1/agents`), all
+/// waiting on herdr: the server gives them their own timeout
+/// ([`SpawnSettings::route_timeout`]) and authentication.
+pub(crate) fn router() -> Router<AppState> {
+    Router::new().route("/agents", axum::routing::post(post))
 }
 
 /// `GET /v1/projects`: the projects and kinds this device may start, and
@@ -447,9 +456,9 @@ async fn decide_and_spawn(
     spawn_agent(state, &project, request).await
 }
 
-/// herdr's part: tab, agent, first prompt, listing.
+/// herdr's part: a tab named for the project in its folder, the agent
+/// started there, first prompt, listing ([`launch::launch`]).
 async fn spawn_agent(state: &AppState, project: &SpawnProject, request: &SpawnRequest) -> Outcome {
-    let spawner = &state.spawner;
     let name = match agent_name(&request.idempotency_key) {
         Ok(name) => name,
         Err(error) => {
@@ -459,111 +468,28 @@ async fn spawn_agent(state: &AppState, project: &SpawnProject, request: &SpawnRe
             });
         }
     };
-    let (tab, pane) = match spawner
-        .tabs
-        .open(project.name.as_str(), &project.path)
-        .await
-    {
-        Ok((tab, pane)) => (tab, pane.pane_id),
-        Err(error) if !error.may_have_taken_effect() => {
-            tracing::warn!(%error, "herdr could not open a tab for a new agent");
-            return Outcome::undecided("herdr is unavailable; nothing was started.");
-        }
-        Err(error) => {
-            // herdr may have made the tab without saying so, and it has no
-            // tab listing to find it by: say so rather than guess.
-            tracing::warn!(%error, "opening a tab for a new agent failed");
-            return Outcome::decided(SpawnResult::Failed {
-                message: format!(
-                    "herdr: {error}. No agent was started, but herdr may have opened an empty \
-                     {} tab in the {} workspace; close it if so.",
-                    project.name,
-                    spawner.tabs.workspace()
-                ),
-            });
-        }
-    };
-    let spec = StartAgent {
-        name: name.clone(),
-        kind: request.kind.as_str().to_owned(),
-        pane,
+    let plan = LaunchPlan {
+        name,
+        kind: request.kind,
+        cwd: project.path.clone(),
+        tab_label: project.name.as_str().to_owned(),
         // Fixed: no native arguments, ever. Claude starts in its normal
         // permission mode, and nothing from the client reaches a command.
         args: Vec::new(),
-        timeout: Some(spawner.settings.start_timeout),
+        first_prompt: request.prompt.clone(),
     };
-    let started = match spawner.control.start(&spec, spawner.settings.shell).await {
-        Ok(agent) => agent,
-        Err(error) if error.code() == Some(&ErrorCode::AgentNameTaken) => {
-            // An earlier try of this same key started it (the ledger forgot
-            // across a restart): open that one, start nothing new.
-            spawner.tabs.close(&tab).await;
-            return replay_started(state, &name, project, request).await;
-        }
-        Err(error) if error.may_have_taken_effect() => {
-            match spawner.control.agent_named(&name).await {
-                Ok(agent) => agent,
-                Err(lookup) => {
-                    tracing::warn!(%error, %lookup, "agent start was ambiguous and the agent is not there");
-                    if lookup.code().is_some_and(ErrorCode::is_not_found) {
-                        spawner.tabs.close(&tab).await;
-                    }
-                    return Outcome::decided(SpawnResult::Failed {
-                        message: format!("herdr: {error}"),
-                    });
-                }
-            }
-        }
-        Err(error) => {
-            tracing::warn!(%error, "agent start failed");
-            spawner.tabs.close(&tab).await;
-            return Outcome::decided(SpawnResult::Failed {
-                message: format!("herdr: {error}"),
-            });
-        }
-    };
-    tracing::info!(agent = %name, pane = %started.pane_id, project = %project.name, kind = request.kind.as_str(), "agent started from the phone");
-    // Settled, a Claude agent has its session, which its id carries: the
-    // id the phone opens is the one its list keeps. One deadline covers
-    // settling and the first prompt, so the route's budget holds.
-    let ready_by = tokio::time::Instant::now() + spawner.settings.ready_wait;
-    let settled = spawner
-        .control
-        .wait_settled(&started.pane_id, spawner.settings.ready_wait)
-        .await;
-    let prompt_error = match &request.prompt {
-        Some(prompt) => first_prompt(state, &started.pane_id, prompt.as_str(), settled, ready_by)
-            .await
-            .err(),
-        None => None,
-    };
-    let agent = state
-        .control
-        .agent(&started.pane_id)
-        .await
-        .unwrap_or(started);
-    spawned(state, &agent, false, prompt_error).await
-}
-
-/// The `spawned` result for `agent`, by the id the phone's list shows.
-async fn spawned(
-    state: &AppState,
-    agent: &herdr::Agent,
-    replayed: bool,
-    prompt_error: Option<String>,
-) -> Outcome {
-    match listed_id(state, agent).await {
-        Some(agent_id) => Outcome::decided(SpawnResult::Spawned {
-            agent_id,
-            replayed,
-            prompt_error,
+    match launch::launch(state, plan).await {
+        Ok(launched) => Outcome::decided(SpawnResult::Spawned {
+            agent_id: launched.agent_id,
+            replayed: launched.replayed,
+            prompt_error: launched.prompt_error,
         }),
-        None => Outcome::decided(SpawnResult::Failed {
-            message: format!(
-                "The agent started in herdr pane {}, which the app cannot open.",
-                agent.pane_id
-            ),
-        }),
+        Err(LaunchError::Unavailable(message)) => Outcome::undecided(&message),
+        Err(LaunchError::Conflict) => Outcome::decided(refused(
+            SpawnRefusal::IdempotencyConflict,
+            "This idempotency key already started an agent for a different request.",
+        )),
+        Err(LaunchError::Failed(message)) => Outcome::decided(SpawnResult::Failed { message }),
     }
 }
 
@@ -591,125 +517,6 @@ pub(crate) fn may_name(prefix: &str) -> bool {
                     .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
         }
         None => fixed.starts_with(prefix),
-    }
-}
-
-/// Sends the first prompt to the agent in `pane`, given how waiting for
-/// it to settle went, retrying a not-yet-ready agent until `deadline`.
-/// `Err` says, for the user, why it was not (or may not have been) sent.
-async fn first_prompt(
-    state: &AppState,
-    pane: &PaneId,
-    text: &str,
-    settled: herdr::Result<herdr::Agent>,
-    deadline: tokio::time::Instant,
-) -> Result<(), String> {
-    let settings = &state.spawner.settings;
-    let asked = || {
-        "The agent asked something before it was ready for your prompt: answer it, then send the prompt.".to_owned()
-    };
-    let not_ready = || {
-        "The agent was not ready for your prompt in time; send it from the agent screen.".to_owned()
-    };
-    match settled {
-        Ok(agent) if agent.agent_status == herdr::AgentStatus::Blocked => return Err(asked()),
-        Ok(_) => {}
-        Err(error) => {
-            tracing::warn!(%error, "waiting for a new agent to settle failed");
-            return Err(not_ready());
-        }
-    }
-    loop {
-        match state.control.prompt(pane, text).await {
-            Ok(_) => return Ok(()),
-            Err(error) if error.code() == Some(&ErrorCode::AgentBlocked) => return Err(asked()),
-            Err(error) if error.may_have_taken_effect() => {
-                tracing::warn!(%error, "first prompt delivery is uncertain");
-                return Err(format!(
-                    "herdr could not confirm your prompt arrived ({error}); check the agent \
-                     before sending it again."
-                ));
-            }
-            Err(error)
-                if matches!(
-                    error.code(),
-                    Some(ErrorCode::AgentNotReady | ErrorCode::AgentLaunchPending)
-                ) && tokio::time::Instant::now() + settings.poll < deadline =>
-            {
-                tokio::time::sleep(settings.poll).await;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "first prompt failed");
-                return Err(not_ready());
-            }
-        }
-    }
-}
-
-/// The answer for a key whose agent an earlier try already started (its
-/// name is taken in herdr, and the ledger forgot the result): that agent,
-/// replayed, if it fits the request; else an idempotency conflict.
-async fn replay_started(
-    state: &AppState,
-    name: &AgentName,
-    project: &SpawnProject,
-    request: &SpawnRequest,
-) -> Outcome {
-    match state.spawner.control.agent_named(name).await {
-        Ok(agent) if !started_for(&agent, project, request.kind) => Outcome::decided(refused(
-            SpawnRefusal::IdempotencyConflict,
-            "This idempotency key already started an agent for a different request.",
-        )),
-        Ok(agent) => {
-            // Whether that try's first prompt went out died with the
-            // ledger: never claim it did, never resend it.
-            let prompt_error = request.prompt.as_ref().map(|_| {
-                "An earlier try of this request started the agent; whether its first prompt \
-                 was sent is unknown, so check the agent before sending it again."
-                    .to_owned()
-            });
-            spawned(state, &agent, true, prompt_error).await
-        }
-        Err(error) => {
-            tracing::warn!(%error, "looking up an already started agent failed");
-            Outcome::decided(SpawnResult::Failed {
-                message: format!("herdr: {error}"),
-            })
-        }
-    }
-}
-
-/// Whether `agent`, found under the name an earlier try of this key gave,
-/// fits this request: the same kind and a pane in the project's folder.
-/// (The first prompt cannot be compared: herdr does not keep it.)
-fn started_for(agent: &herdr::Agent, project: &SpawnProject, kind: protocol::SpawnKind) -> bool {
-    let kind_fits = agent.kind.as_deref().is_none_or(|k| k == kind.as_str());
-    let place_fits = agent
-        .cwd
-        .as_ref()
-        .or(agent.foreground_cwd.as_ref())
-        .is_none_or(|cwd| cwd.starts_with(&project.path));
-    kind_fits && place_fits
-}
-
-/// The new agent's id as the phone's list will know it. Waits (briefly)
-/// for the registry to list the pane under the id herdr's answer gives
-/// (with Claude's session, once it has one); at the deadline, the id the
-/// registry lists the pane under, if any, else the derived one. `None`
-/// for a pane id outside the protocol's charset.
-async fn listed_id(state: &AppState, agent: &herdr::Agent) -> Option<AgentId> {
-    let settings = &state.spawner.settings;
-    let derived = crate::registry::agent_id(agent).ok()?;
-    let deadline = tokio::time::Instant::now() + settings.listed_wait;
-    loop {
-        let listed = state.hub.agent_in(derived.pane()).map(|listed| listed.id);
-        if listed.as_ref() == Some(&derived) {
-            return Some(derived);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Some(listed.unwrap_or(derived));
-        }
-        tokio::time::sleep(settings.poll.min(Duration::from_millis(50))).await;
     }
 }
 
