@@ -99,15 +99,10 @@ pub(crate) fn status(status: herdr::AgentStatus) -> AgentStatus {
     }
 }
 
-/// The protocol kind of a herdr agent kind (`claude`, `codex`, …).
+/// The protocol kind of a herdr agent kind (`claude`, `codex`, …); see
+/// [`AgentKind::from_herdr`].
 pub(crate) fn kind(kind: Option<&str>) -> AgentKind {
-    match kind {
-        Some("claude") => AgentKind::Claude,
-        Some("codex") => AgentKind::Codex,
-        Some("opencode") => AgentKind::Opencode,
-        Some("pi") => AgentKind::Pi,
-        _ => AgentKind::Unknown,
-    }
+    AgentKind::from_herdr(kind)
 }
 
 /// A label: [`display_line`] capped at [`MAX_LABEL_CHARS`]. A label left
@@ -244,6 +239,17 @@ mod tests {
         assert_eq!(kind(Some("codex")), AgentKind::Codex);
         assert_eq!(kind(Some("opencode")), AgentKind::Opencode);
         assert_eq!(kind(Some("pi")), AgentKind::Pi);
+    }
+
+    #[test]
+    fn every_known_herdr_kind_maps_and_others_are_unknown() {
+        assert_eq!(kind(Some("claude")), AgentKind::Claude);
+        assert_eq!(kind(Some("codex")), AgentKind::Codex);
+        assert_eq!(kind(Some("opencode")), AgentKind::Opencode);
+        assert_eq!(kind(Some("pi")), AgentKind::Pi);
+        assert_eq!(kind(Some("aider")), AgentKind::Unknown);
+        assert_eq!(kind(Some("Claude")), AgentKind::Unknown, "case matters");
+        assert_eq!(kind(None), AgentKind::Unknown);
     }
 
     #[test]
