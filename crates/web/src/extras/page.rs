@@ -11,6 +11,8 @@
 //! - [`Surface::Link`]: the URL to confirm.
 //! - [`Surface::Command`]: [`crate::commands::Feed`] as JSON. Drawn by the
 //!   terminal module ([`Surface::module`]), loaded the same way.
+//! - [`Surface::History`]: the query the search opened with; never sent
+//!   again.
 
 use core::cell::RefCell;
 use std::thread::LocalKey;
@@ -30,6 +32,7 @@ use crate::lazy::{self, LazyModule, Showings};
 use crate::live::{Live, use_live};
 use crate::nav::{Nav, use_nav};
 use crate::platform;
+use crate::routes::AppRoute;
 use crate::runbooks::{Runbooks, use_runbooks};
 use crate::session::SessionToken;
 use crate::ui::{AppState, use_app};
@@ -38,16 +41,21 @@ use crate::{push, settings, spawn};
 thread_local! {
     static EXTRAS: LazyModule = const { LazyModule::new("extras") };
     static TERMINAL: LazyModule = const { LazyModule::new("terminal") };
-    static SHOWINGS: RefCell<[Showings; 5]> = RefCell::new(Default::default());
+    static SHOWINGS: RefCell<[Showings; Surface::ALL.len()]> = RefCell::new(Default::default());
     /// What closes each surface on screen, from its [`Extra`].
-    static CLOSERS: RefCell<[Option<Callback<()>>; 5]> = const { RefCell::new([None; 5]) };
+    static CLOSERS: RefCell<[Option<Callback<()>>; Surface::ALL.len()]> =
+        const { RefCell::new([None; Surface::ALL.len()]) };
 }
 
 /// The module that draws `surface` ([`Surface::module`]).
 fn module_of(surface: Surface) -> &'static LocalKey<LazyModule> {
     match surface {
         Surface::Command => &TERMINAL,
-        Surface::NewAgent | Surface::Runbooks | Surface::Settings | Surface::Link => &EXTRAS,
+        Surface::NewAgent
+        | Surface::Runbooks
+        | Surface::Settings
+        | Surface::Link
+        | Surface::History => &EXTRAS,
     }
 }
 
@@ -292,6 +300,17 @@ fn answer(ctx: &Ctx, ask: Ask, a: JsValue, b: JsValue) -> JsValue {
         }
         Ask::SetPref => {
             settings::prefs::set(app, &text, b.is_truthy());
+            JsValue::UNDEFINED
+        }
+        Ask::Searched => {
+            // Only while the search is on screen: a late report must not
+            // pull the user back to it.
+            if nav
+                .route()
+                .with_untracked(|r| matches!(r, Some(AppRoute::History { .. })))
+            {
+                nav.amend(&AppRoute::History { q: text });
+            }
             JsValue::UNDEFINED
         }
         Ask::OpenAgent
