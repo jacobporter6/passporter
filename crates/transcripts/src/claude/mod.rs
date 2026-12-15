@@ -2,13 +2,15 @@
 //!
 //! A live agent's transcript is found by the session herdr names
 //! (`locate.rs`) or, without one, matched by its folder (`folder.rs`); see
-//! [`ClaudeAdapter`]. Its lines are parsed by `parse.rs`.
+//! [`ClaudeAdapter`]. Its lines are parsed by `parse.rs`. Past sessions
+//! are listed and described by `sessions.rs`.
 
 pub(crate) mod folder;
 pub(crate) mod locate;
 pub(crate) mod parse;
 pub(crate) mod record;
 mod said;
+mod sessions;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,8 +21,9 @@ use protocol::AgentKind;
 use self::folder::FolderLookup;
 pub use self::locate::project_slug;
 use self::locate::{Locator, Lookup};
-use crate::adapter::{AgentAdapter, LiveLookup, LiveWant, Located};
+use crate::adapter::{AgentAdapter, LiveLookup, LiveWant, Located, PastSession, SessionFile};
 use crate::error::Result;
+use crate::session::SessionId;
 use crate::thread::{Parser, Scope, Thread};
 
 /// An empty thread that reads Claude Code transcript lines of the
@@ -101,6 +104,18 @@ impl AgentAdapter for ClaudeAdapter {
             lookup: FolderLookup::new(want.cwd, not_before).with_interval(want.scan_every),
             locator,
         })
+    }
+
+    fn session_files(&self) -> Result<Vec<SessionFile>> {
+        sessions::session_files(self.root())
+    }
+
+    fn describe(&self, file: &SessionFile) -> Result<Option<PastSession>> {
+        sessions::describe(file)
+    }
+
+    fn resume_args(&self, id: &SessionId) -> Vec<String> {
+        vec!["--resume".to_owned(), id.to_string()]
     }
 }
 

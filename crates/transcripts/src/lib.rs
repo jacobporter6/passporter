@@ -31,6 +31,14 @@
 //! [`TranscriptReader`] ties these together for one file, with a thread
 //! from [`AgentAdapter::thread`] (or [`claude::thread`], [`codex::thread`]).
 //!
+//! # Past sessions
+//!
+//! [`AgentAdapter::session_files`] lists every main session a kind has
+//! written, [`AgentAdapter::describe`] reads its id, cwd and start, and
+//! [`each_item`] streams its messages once, for a search index.
+//! [`AgentAdapter::owns`] checks a path from elsewhere before it is opened,
+//! and [`AgentAdapter::resume_args`] starts the agent on a past session.
+//!
 //! # Robustness
 //!
 //! Transcripts are untrusted (design §8) and their format is undocumented
@@ -47,6 +55,7 @@ mod diagnostics;
 mod diff;
 mod error;
 mod fs;
+mod items;
 mod reader;
 mod render;
 mod session;
@@ -55,11 +64,14 @@ mod thread;
 mod throttle;
 mod time;
 
-pub use adapter::{Adapters, AgentAdapter, LiveLookup, LiveWant, Located};
+pub use adapter::{
+    Adapters, AgentAdapter, LiveLookup, LiveWant, Located, PastSession, SessionFile,
+};
 // Kept at the root: bridge test fixtures build Claude project paths with it.
 pub use claude::project_slug;
 pub use diagnostics::{Diagnostics, INVALID_JSON, NO_TYPE, OTHER};
 pub use error::{Error, Result};
+pub use items::{Harvested, LOST_TO_WINDOW, Role, each_item};
 pub use reader::{Refresh, TranscriptReader};
 pub use render::Limits;
 pub use session::{InvalidSessionId, SessionId};

@@ -2,10 +2,12 @@
 //!
 //! A live agent's rollout is found by the session herdr names or, without
 //! one, by its working directory (`locate.rs`); see [`CodexAdapter`]. Its
-//! lines are parsed by `parse.rs`.
+//! lines are parsed by `parse.rs`. Past sessions are listed and described
+//! by `sessions.rs`.
 
 pub(crate) mod locate;
 pub(crate) mod parse;
+mod sessions;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,8 +16,9 @@ use std::time::{Instant, SystemTime};
 use protocol::AgentKind;
 
 use self::locate::{CodexLocator, CodexLookup, CodexSession};
-use crate::adapter::{AgentAdapter, LiveLookup, LiveWant, Located};
+use crate::adapter::{AgentAdapter, LiveLookup, LiveWant, Located, PastSession, SessionFile};
 use crate::error::Result;
+use crate::session::SessionId;
 use crate::thread::{Parser, Thread};
 
 /// An empty thread that reads Codex rollout lines, with default
@@ -28,13 +31,18 @@ pub fn thread() -> Thread {
 /// The [`AgentAdapter`] for the Codex CLI.
 ///
 /// A rollout is `<sessions>/YYYY/MM/DD/rollout-<start>-<session>.jsonl`,
-/// whose first line names the session's cwd; only the last 31 days are
-/// searched. Without a session, the latest rollout started in the agent's
-/// cwd (since the agent started, when known) is matched, and its session
-/// comes from the file name. A folder match is given up only once it has
-/// stopped growing and a session started in the same cwd after its last
-/// write (what `/new` or a restart in the same pane leaves behind); it
-/// never switches to a session that ran alongside it.
+/// whose first line names the session's cwd. A live agent's rollout is
+/// searched for in the last 31 days only; past sessions are listed from
+/// every day.
+///
+/// Without a session, a rollout started in the agent's cwd is matched: when
+/// the agent's start is known, the earliest one started at or after it (the
+/// agent's own first session, not one another pane started later in the
+/// same cwd), else the most recent. Its session comes from the file name.
+/// A folder match is given up only once it has stopped growing and a
+/// session started in the same cwd after its last write (what `/new` or a
+/// restart in the same pane leaves behind); it never switches to a session
+/// that ran alongside it.
 #[derive(Debug, Clone)]
 pub struct CodexAdapter {
     locator: Arc<CodexLocator>,
@@ -85,6 +93,18 @@ impl AgentAdapter for CodexAdapter {
             locator: Arc::clone(&self.locator),
             by_folder,
         })
+    }
+
+    fn session_files(&self) -> Result<Vec<SessionFile>> {
+        sessions::session_files(&self.locator)
+    }
+
+    fn describe(&self, file: &SessionFile) -> Result<Option<PastSession>> {
+        Ok(sessions::describe(file))
+    }
+
+    fn resume_args(&self, id: &SessionId) -> Vec<String> {
+        vec!["resume".to_owned(), id.to_string()]
     }
 }
 
