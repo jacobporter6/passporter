@@ -83,6 +83,9 @@ impl BodyUi {
 /// Until the target is revealed the newest turn stays the open one, as
 /// pages load. A target older than the history the bridge keeps gets a
 /// notice instead.
+///
+/// With `whole` (a read-only view that pages by itself), every item held
+/// is shown, so pages the host loads before the target show too.
 #[component]
 #[expect(
     unreachable_pub,
@@ -95,6 +98,7 @@ pub(crate) fn ThreadBody(
     at_end: Signal<bool>,
     #[prop(optional)] tldr: Option<TldrSlot>,
     #[prop(optional)] start_at: Option<ThreadCursor>,
+    #[prop(optional)] whole: bool,
 ) -> impl IntoView {
     let full = use_app().full_transcripts;
     // Whether the view has settled: nothing to reveal, or revealed.
@@ -104,7 +108,7 @@ pub(crate) fn ThreadBody(
 
     let total = Memo::new(move |_| model.with(ThreadModel::len));
     let items = Memo::new(move |_| {
-        let limit = shown.get();
+        let limit = window_limit(whole, shown.get());
         model.with(|model| {
             // Before any row reads a choice made for another numbering.
             ui.folds.update_value(|f| f.follow_epoch(model.epoch()));
@@ -184,6 +188,12 @@ pub(crate) fn ThreadBody(
         </ol>
         <LinkConfirm prompt=links />
     }
+}
+
+/// How many of the newest items the window shows: all of them for a
+/// `whole` thread, else the `shown` the user has reached.
+const fn window_limit(whole: bool, shown: usize) -> usize {
+    if whole { usize::MAX } else { shown }
 }
 
 /// Once `target` (the row's cursor and turn) is shown: opens its turn,
@@ -392,7 +402,13 @@ fn thread_row(line: Line, ctx: RowCtx) -> AnyView {
 mod tests {
     use protocol::TurnIndex;
 
-    use super::hold_open_turn;
+    use super::{hold_open_turn, window_limit};
+
+    #[test]
+    fn a_whole_thread_shows_every_item_held() {
+        assert_eq!(window_limit(false, 240), 240);
+        assert_eq!(window_limit(true, 240), usize::MAX);
+    }
 
     #[test]
     fn the_open_turn_holds_while_reading_above() {

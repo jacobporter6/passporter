@@ -38,7 +38,7 @@ pub enum AppRoute {
         q: String,
     },
     /// One past session, read-only, opened at a cursor (a search hit) or,
-    /// without one, at its end.
+    /// without one, at its first item.
     HistorySession(SessionRef, Option<ThreadCursor>),
 }
 
