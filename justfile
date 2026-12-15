@@ -13,7 +13,7 @@ verify: fmt-check lint test deploy-test
 
 # The full gate (CI runs this): verify + release build + PWA size budget + supply-chain audit,
 # plus the Android checks where the Android toolchain is installed.
-gate: verify build web-size audit android-gate
+gate: verify build web-size web-no-sqlite audit android-gate
 
 fmt:
     cargo fmt --all
@@ -60,6 +60,16 @@ web-build:
 # Fail if the PWA's gzipped WASM is over budget (416 KiB).
 web-size: web-build
     crates/web/scripts/check-size.sh crates/web/dist
+
+# Fail if SQLite reaches the PWA: the history index (crates/session_index) is bridge-only.
+web-no-sqlite:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    deps=$(cargo tree --locked -p web -e normal --prefix none --target all)
+    if grep -E '^(rusqlite|libsqlite3-sys) ' <<<"$deps"; then
+        echo "web: rusqlite/libsqlite3-sys is in the web crate's dependency tree" >&2
+        exit 1
+    fi
 
 # Serve the PWA on 127.0.0.1:8080 with the production CSP (no autoreload).
 web-serve:

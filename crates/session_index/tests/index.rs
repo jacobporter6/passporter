@@ -1,0 +1,449 @@
+//! The history index over runtime-built Claude and Codex trees, read
+//! through the real adapters.
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use protocol::{AgentKind, ThreadContent};
+use serde_json::{Value, json};
+use session_index::{Budget, Index, SyncStats};
+use tempfile::TempDir;
+use transcripts::claude::ClaudeAdapter;
+use transcripts::codex::CodexAdapter;
+use transcripts::{Adapters, AgentAdapter, PARSER_VERSION, SessionId};
+
+const CLAUDE_ID: &str = "bcb59b47-a307-4f07-9239-9e7513f93895";
+const CLAUDE_OTHER: &str = "0d1c2b3a-4f5e-4a6b-8c7d-9e0f1a2b3c4d";
+const CODEX_ID: &str = "019a6338-0bb3-7d52-a4d4-7e2c6f5e8a10";
+
+/// A temporary home with a Claude projects tree, a Codex sessions tree and
+/// an index file.
+struct Fixture {
+    dir: TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().expect("temp dir"),
+        }
+    }
+
+    fn projects(&self) -> PathBuf {
+        self.dir.path().join("projects")
+    }
+
+    fn sessions(&self) -> PathBuf {
+        self.dir.path().join("sessions")
+    }
+
+    fn index_path(&self) -> PathBuf {
+        self.dir.path().join("history.sqlite")
+    }
+
+    fn claude(&self) -> ClaudeAdapter {
+        ClaudeAdapter::new(self.projects())
+    }
+
+    fn codex(&self) -> CodexAdapter {
+        CodexAdapter::new(self.sessions())
+    }
+
+    fn adapters(&self) -> Adapters {
+        Adapters::default()
+            .with(Arc::new(self.claude()))
+            .with(Arc::new(self.codex()))
+    }
+
+    fn open(&self) -> Index {
+        Index::open(&self.index_path()).expect("open")
+    }
+
+    fn claude_path(&self, id: &str) -> PathBuf {
+        self.projects().join("-w").join(format!("{id}.jsonl"))
+    }
+
+    /// A Claude session in `/w` saying `user` then `assistant`, last
+    /// written an hour ago.
+    fn claude_session(&self, id: &str, user: &str, assistant: &str) -> PathBuf {
+        let path = self.claude_path(id);
+        write_old(&path, &claude_lines(user, assistant));
+        path
+    }
+
+    /// A Codex session in `/w` saying `user` then `assistant`, last
+    /// written an hour ago.
+    fn codex_session(&self, user: &str, assistant: &str) -> PathBuf {
+        let path = self
+            .sessions()
+            .join("2026/11/08")
+            .join(format!("rollout-2026-11-08T13-53-20-{CODEX_ID}.jsonl"));
+        let lines = [
+            json!({"timestamp": "2026-11-08T13:53:20.000Z", "type": "session_meta",
+                "payload": {"id": CODEX_ID, "timestamp": "2026-11-08T13:53:14.000Z", "cwd": "/w"}}),
+            codex_message("user", "input_text", user),
+            codex_message("assistant", "output_text", assistant),
+        ];
+        let lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
+        write_old(&path, &(lines.join("\n") + "\n"));
+        path
+    }
+}
+
+fn claude_lines(user: &str, assistant: &str) -> String {
+    let user = json!({"type": "user", "cwd": "/w", "timestamp": "2026-11-08T13:45:33.000Z",
+        "message": {"role": "user", "content": user}});
+    let assistant = json!({"type": "assistant", "timestamp": "2026-11-08T13:45:40.000Z",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": assistant}]}});
+    format!("{user}\n{assistant}\n")
+}
+
+fn codex_message(role: &str, part: &str, text: &str) -> Value {
+    json!({"timestamp": "2026-11-08T13:53:30.000Z", "type": "response_item",
+        "payload": {"type": "message", "role": role, "content": [{"type": part, "text": text}]}})
+}
+
+fn write_old(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    fs::write(path, text).expect("write");
+    age(path, Duration::from_hours(1));
+}
+
+/// Sets `path`'s mtime to `ago` before now.
+fn age(path: &Path, ago: Duration) {
+    let file = fs::File::options().write(true).open(path).expect("open");
+    file.set_modified(SystemTime::now() - ago).expect("mtime");
+}
+
+fn budget() -> Budget {
+    Budget {
+        max_files: 100,
+        max_bytes: u64::MAX,
+        deadline: Instant::now() + Duration::from_secs(60),
+    }
+}
+
+fn sync(index: &mut Index, adapters: &Adapters) -> SyncStats {
+    index.sync(adapters, budget()).expect("sync")
+}
+
+fn ids(index: &Index, text: &str, kind: Option<AgentKind>) -> Vec<(AgentKind, String)> {
+    index
+        .search(text, kind, 10)
+        .expect("search")
+        .into_iter()
+        .map(|hit| (hit.kind, hit.id.to_string()))
+        .collect()
+}
+
+fn count(index: &Index, text: &str, kind: Option<AgentKind>) -> usize {
+    ids(index, text, kind).len()
+}
+
+fn session(id: &str) -> SessionId {
+    SessionId::new(id).expect("id")
+}
+
+#[test]
+fn syncs_skip_reindex_remove_and_defer() {
+    let fx = Fixture::new();
+    let adapters = fx.adapters();
+    let path = fx.claude_session(CLAUDE_ID, "the flaky test again", "fixed the race");
+    let recent = fx.claude_path(CLAUDE_OTHER);
+    write_old(&recent, &claude_lines("still typing", "hmm"));
+    age(&recent, Duration::from_secs(5));
+
+    let mut index = fx.open();
+    let first = sync(&mut index, &adapters);
+    assert_eq!((first.indexed, first.deferred, first.more), (1, 1, false));
+    assert_eq!(
+        ids(&index, "flaky", None),
+        [(AgentKind::Claude, CLAUDE_ID.into())]
+    );
+    assert_eq!(count(&index, "typing", None), 0, "deferred");
+    let found = index
+        .lookup(AgentKind::Claude, &session(CLAUDE_ID))
+        .expect("lookup")
+        .expect("indexed");
+    assert_eq!(found.path, path);
+    assert_eq!(found.cwd, Some(PathBuf::from("/w")));
+    assert!(found.started.is_some());
+
+    let again = sync(&mut index, &adapters);
+    assert_eq!((again.indexed, again.skipped, again.deferred), (0, 1, 1));
+
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("open");
+    file.write_all(claude_lines("now the zebra bug", "done").as_bytes())
+        .expect("append");
+    drop(file);
+    age(&path, Duration::from_mins(30));
+    let grown = sync(&mut index, &adapters);
+    assert_eq!(grown.indexed, 1);
+    assert_eq!(count(&index, "zebra", None), 1);
+    let hit = &index.search("flaky", None, 10).expect("search")[0];
+    assert_eq!(hit.more, 0, "reindexed, not duplicated");
+
+    fs::remove_file(&path).expect("remove");
+    let gone = sync(&mut index, &adapters);
+    assert_eq!(gone.removed, 1);
+    assert_eq!(count(&index, "zebra", None), 0);
+    assert_eq!(
+        index
+            .lookup(AgentKind::Claude, &session(CLAUDE_ID))
+            .expect("lookup"),
+        None
+    );
+}
+
+#[test]
+fn the_budget_bounds_one_sync() {
+    let fx = Fixture::new();
+    let adapters = fx.adapters();
+    fx.claude_session(CLAUDE_ID, "one", "a");
+    fx.claude_session(CLAUDE_OTHER, "two", "b");
+    let mut index = fx.open();
+    let one = Budget {
+        max_files: 1,
+        ..budget()
+    };
+    let first = index.sync(&adapters, one).expect("sync");
+    assert_eq!((first.indexed, first.more), (1, true));
+    let second = index.sync(&adapters, one).expect("sync");
+    assert_eq!((second.indexed, second.skipped, second.more), (1, 1, false));
+    let late = Budget {
+        deadline: Instant::now(),
+        ..budget()
+    };
+    fx.claude_session(CLAUDE_ID, "one more", "a");
+    age(&fx.claude_path(CLAUDE_ID), Duration::from_secs(100));
+    let none = index.sync(&adapters, late).expect("sync");
+    assert_eq!((none.indexed, none.more), (0, true));
+}
+
+#[test]
+fn another_parser_version_rebuilds() {
+    let fx = Fixture::new();
+    fx.claude_session(CLAUDE_ID, "flaky", "a");
+    let mut index = fx.open();
+    sync(&mut index, &fx.adapters());
+    drop(index);
+    {
+        let conn = rusqlite::Connection::open(fx.index_path()).expect("open");
+        conn.pragma_update(None, "user_version", 1000 + PARSER_VERSION + 1)
+            .expect("version");
+    }
+    let index = fx.open();
+    assert_eq!(count(&index, "flaky", None), 0, "rebuilt empty");
+    drop(index);
+    let conn = rusqlite::Connection::open(fx.index_path()).expect("open");
+    let version: u32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .expect("version");
+    assert_eq!(version, 1000 + PARSER_VERSION);
+}
+
+#[test]
+fn a_corrupt_file_is_recreated() {
+    let fx = Fixture::new();
+    fs::write(fx.index_path(), vec![0xa5u8; 8192]).expect("write");
+    fx.claude_session(CLAUDE_ID, "flaky", "a");
+    let mut index = fx.open();
+    assert_eq!(sync(&mut index, &fx.adapters()).indexed, 1);
+    assert_eq!(count(&index, "flaky", None), 1);
+}
+
+#[test]
+fn query_syntax_is_literal() {
+    let fx = Fixture::new();
+    fx.claude_session(
+        CLAUDE_ID,
+        r#"say "hello" * NEAR(alpha beta) -gamma mod:x OR delta"#,
+        "ok",
+    );
+    let mut index = fx.open();
+    sync(&mut index, &fx.adapters());
+    for query in [
+        "\"hello\"",
+        "hel\"lo",
+        "*",
+        "\"",
+        "NEAR(",
+        "NEAR(alpha",
+        "-gamma",
+        "mod:x",
+        "OR",
+        "delta OR",
+        "alpha -",
+        "( ) ^ {",
+        "text:alpha",
+        "\u{E000}alpha",
+    ] {
+        index.search(query, None, 10).expect(query);
+    }
+    assert_eq!(count(&index, "\"hello\"", None), 1);
+    assert_eq!(count(&index, "-gamma", None), 1, "not a NOT");
+    assert_eq!(count(&index, "mod:x", None), 1, "not a column filter");
+    assert_eq!(count(&index, "NEAR(alpha", None), 1);
+    assert_eq!(
+        count(&index, "zzz OR alpha", None),
+        0,
+        "OR is a word, all required"
+    );
+    assert_eq!(count(&index, "alpha NOT beta", None), 0, "NOT too");
+    assert_eq!(count(&index, "hel", None), 1, "the last word is a prefix");
+    assert_eq!(count(&index, "hel alpha", None), 0, "only the last");
+}
+
+#[test]
+fn hits_rank_and_mark() {
+    let fx = Fixture::new();
+    fx.claude_session(
+        CLAUDE_ID,
+        "the flaky test",
+        "flaky flaky flaky: the flaky test is flaky",
+    );
+    fx.claude_session(
+        CLAUDE_OTHER,
+        "unrelated words",
+        "one flaky mention among many words here",
+    );
+    let mut index = fx.open();
+    sync(&mut index, &fx.adapters());
+    let hits = index.search("flaky", None, 10).expect("search");
+    assert_eq!(hits.len(), 2, "one per session");
+    assert_eq!(hits[0].id.as_str(), CLAUDE_ID);
+    assert_eq!(hits[0].more, 1);
+    assert_eq!(hits[1].more, 0);
+    let hit = &hits[1];
+    let marked: Vec<String> = hit
+        .marks
+        .iter()
+        .map(|[start, end]| {
+            hit.snippet
+                .chars()
+                .skip(*start as usize)
+                .take((end - start) as usize)
+                .collect()
+        })
+        .collect();
+    assert_eq!(marked, ["flaky"]);
+    assert!(!hit.snippet.contains('\u{E000}'));
+    assert_eq!(index.search("flaky", None, 1).expect("search").len(), 1);
+}
+
+#[test]
+fn the_kind_filter_works() {
+    let fx = Fixture::new();
+    fx.claude_session(CLAUDE_ID, "shared word", "a");
+    fx.codex_session("shared word", "b");
+    let mut index = fx.open();
+    assert_eq!(sync(&mut index, &fx.adapters()).indexed, 2);
+    let mut both = ids(&index, "shared", None);
+    both.sort_by_key(|(_, id)| id.clone());
+    assert_eq!(
+        both,
+        [
+            (AgentKind::Codex, CODEX_ID.into()),
+            (AgentKind::Claude, CLAUDE_ID.into())
+        ]
+    );
+    assert_eq!(
+        ids(&index, "shared", Some(AgentKind::Codex)),
+        [(AgentKind::Codex, CODEX_ID.into())]
+    );
+    assert_eq!(
+        ids(&index, "shared", Some(AgentKind::Claude)),
+        [(AgentKind::Claude, CLAUDE_ID.into())]
+    );
+    assert_eq!(count(&index, "shared", Some(AgentKind::Pi)), 0);
+    assert_eq!(count(&index, "shared", Some(AgentKind::Unknown)), 0);
+    assert!(
+        index
+            .lookup(AgentKind::Codex, &session(CODEX_ID))
+            .expect("lookup")
+            .is_some()
+    );
+    assert!(
+        index
+            .lookup(AgentKind::Claude, &session(CODEX_ID))
+            .expect("lookup")
+            .is_none()
+    );
+}
+
+#[test]
+fn a_hit_cursor_is_a_fresh_reader_cursor() {
+    let fx = Fixture::new();
+    let claude = fx.claude_session(CLAUDE_ID, "first words", "the answer is quokka");
+    let codex = fx.codex_session("hello there", "the wombat reply");
+    let mut index = fx.open();
+    sync(&mut index, &fx.adapters());
+    for (adapter, path, word) in [
+        (&fx.claude() as &dyn AgentAdapter, claude, "quokka"),
+        (&fx.codex() as &dyn AgentAdapter, codex, "wombat"),
+    ] {
+        let hits = index.search(word, None, 10).expect("search");
+        let hit = hits.first().expect(word);
+        let mut reader = adapter.reader(path);
+        reader.refresh().expect("read");
+        let item = reader
+            .thread()
+            .items()
+            .iter()
+            .find(|item| {
+                matches!(&item.content, ThreadContent::Assistant { text } if text.contains(word))
+            })
+            .expect("the item");
+        assert_eq!(hit.cursor, item.cursor, "{word}");
+        assert_eq!(hit.turn, item.turn, "{word}");
+    }
+}
+
+#[test]
+fn subagent_files_are_never_indexed() {
+    let fx = Fixture::new();
+    fx.claude_session(CLAUDE_ID, "main words", "a");
+    let lines = claude_lines("secret subagent words", "b");
+    write_old(
+        &fx.projects()
+            .join("-w")
+            .join(CLAUDE_ID)
+            .join("subagents/agent-a68d166416019d2c0.jsonl"),
+        &lines,
+    );
+    write_old(
+        &fx.projects().join("-w/agent-a68d166416019d2c0.jsonl"),
+        &lines,
+    );
+    let mut index = fx.open();
+    assert_eq!(sync(&mut index, &fx.adapters()).indexed, 1);
+    assert_eq!(count(&index, "subagent", None), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_file_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = Fixture::new();
+    let mut index = fx.open();
+    fx.claude_session(CLAUDE_ID, "words", "a");
+    sync(&mut index, &fx.adapters());
+    let mode = |path: &Path| fs::metadata(path).expect("stat").permissions().mode() & 0o777;
+    assert_eq!(mode(&fx.index_path()), 0o600);
+    let wal = fx.dir.path().join("history.sqlite-wal");
+    if wal.exists() {
+        assert_eq!(mode(&wal), 0o600);
+    }
+    drop(index);
+
+    fs::set_permissions(fx.index_path(), fs::Permissions::from_mode(0o644)).expect("chmod");
+    drop(fx.open());
+    assert_eq!(mode(&fx.index_path()), 0o600, "tightened on open");
+}
