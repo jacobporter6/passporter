@@ -18,7 +18,7 @@ use crate::events::{Envelope, Event, Subscription};
 use crate::ids::{AgentName, PaneId, TabId, Target, WorkspaceId};
 use crate::model::{
     Agent, AgentStatus, CreatedTab, CreatedWorkspace, Pane, ReadSource, Screen, ServerInfo,
-    SplitDirection, Workspace,
+    SplitDirection, Tab, Workspace,
 };
 
 /// Everything Passporter needs from herdr. Implemented by [`SocketClient`]
@@ -146,6 +146,9 @@ pub trait Herdr: Send + Sync {
         pane: &PaneId,
         keys: &[&str],
     ) -> impl Future<Output = Result<()>> + Send;
+
+    /// One tab (`tab.get`), with how many panes it holds now.
+    fn tab(&self, tab: &TabId) -> impl Future<Output = Result<Tab>> + Send;
 
     fn close_pane(&self, pane: &PaneId) -> impl Future<Output = Result<()>> + Send;
 
@@ -412,6 +415,11 @@ struct PaneReply {
     pane: Pane,
 }
 
+#[derive(Deserialize)]
+struct TabReply {
+    tab: Tab,
+}
+
 fn timeout_ms(timeout: Option<Duration>) -> Option<u64> {
     timeout.map(|t| u64::try_from(t.as_millis()).unwrap_or(u64::MAX))
 }
@@ -627,6 +635,14 @@ impl Herdr for SocketClient {
             json!({"pane_id": pane.as_str(), "keys": keys}),
         )
         .await
+    }
+
+    async fn tab(&self, tab: &TabId) -> Result<Tab> {
+        let params = json!({"tab_id": tab.as_str()});
+        let reply: TabReply = self
+            .call("tab.get", params, &["tab_info"], self.request_timeout)
+            .await?;
+        Ok(reply.tab)
     }
 
     async fn close_pane(&self, pane: &PaneId) -> Result<()> {
@@ -899,6 +915,42 @@ mod tests {
         let err = gone
             .client()
             .pane(&PaneId::new("w9:p9"))
+            .await
+            .expect_err("gone");
+        assert!(err.code().is_some_and(ErrorCode::is_not_found), "{err}");
+    }
+
+    /// The request and reply shapes of herdr 0.9.1's `tab.get`
+    /// (`TabTarget` in, `tab_info` with a `TabInfo` out).
+    #[tokio::test]
+    async fn gets_a_tab_with_its_pane_count() {
+        let server = TestServer::replying(|req| {
+            assert_eq!(req["method"], "tab.get");
+            assert_eq!(req["params"], json!({"tab_id": "w5:t2"}));
+            vec![ok(
+                req,
+                &json!({"type": "tab_info", "tab": {
+                    "tab_id": "w5:t2", "workspace_id": "w5", "label": "pp-agent",
+                    "number": 2, "focused": false, "pane_count": 1,
+                    "agent_status": "idle",
+                }}),
+            )]
+        });
+        let tab = server
+            .client()
+            .tab(&TabId::new("w5:t2"))
+            .await
+            .expect("tab");
+        assert_eq!(tab.tab_id, TabId::new("w5:t2"));
+        assert_eq!(tab.pane_count, 1);
+
+        let gone = TestServer::replying(|req| {
+            vec![json!({"id": req["id"], "error": {"code": "tab_not_found",
+                                                  "message": "tab w9:t9 not found"}})]
+        });
+        let err = gone
+            .client()
+            .tab(&TabId::new("w9:t9"))
             .await
             .expect_err("gone");
         assert!(err.code().is_some_and(ErrorCode::is_not_found), "{err}");
