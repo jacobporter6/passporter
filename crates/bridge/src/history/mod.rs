@@ -50,6 +50,9 @@ const DEFAULT_LIMIT: u16 = 20;
 /// budget: searches get the index in between.
 const BATCH_PAUSE: Duration = Duration::from_millis(200);
 
+/// How often idle archive readers are dropped.
+const SWEEP_EVERY: Duration = Duration::from_mins(1);
+
 /// What one sync batch may do. The deadline also bounds how long a search
 /// can wait for the index.
 const BATCH_FILES: usize = 256;
@@ -222,25 +225,33 @@ impl History {
 
     /// Keeps the index up to date until `shutdown`: a first sync
     /// [`HistorySettings::first_sync_after`] start, then one every
-    /// `reindex_secs`, batches back to back while there is more.
+    /// `reindex_secs`, batches back to back while there is more. Idle
+    /// archive readers are dropped every [`SWEEP_EVERY`] in between.
     pub(crate) fn spawn_indexer(self: &Arc<Self>, mut shutdown: Shutdown) -> JoinHandle<()> {
         let this = Arc::clone(self);
         tokio::spawn(async move {
-            let mut wait = this.settings.first_sync_after;
+            let mut next = tokio::time::Instant::now() + this.settings.first_sync_after;
+            let mut sweep = tokio::time::interval(SWEEP_EVERY);
+            sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
-                    () = tokio::time::sleep(wait) => {}
+                    () = tokio::time::sleep_until(next) => {}
+                    _ = sweep.tick() => {
+                        this.archive.sweep(Instant::now());
+                        continue;
+                    }
                     () = shutdown.wait() => break,
                 }
                 let batch = Arc::clone(&this);
                 let more = tokio::task::spawn_blocking(move || batch.sync_batch())
                     .await
                     .unwrap_or(false);
-                wait = if more {
+                let wait = if more {
                     BATCH_PAUSE
                 } else {
                     this.settings.config.reindex_every
                 };
+                next = tokio::time::Instant::now() + wait;
             }
         })
     }

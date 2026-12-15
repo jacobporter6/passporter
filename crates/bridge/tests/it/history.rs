@@ -3,6 +3,7 @@
 //! read-only `GET /v1/history/{kind}/{id}/thread`.
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -184,9 +185,13 @@ async fn search_finds_user_and_assistant_text_of_both_kinds_but_not_tool_output(
     );
     assert_ne!(codex_only.hits, []);
 
-    // Raw FTS syntax is matched literally, never run.
-    let (status, _) = get(&bridge, "/v1/history?q=zebra%20OR%20okapi").await;
-    assert_eq!(status, 200);
+    // Raw FTS syntax is matched literally, never run: `OR` is one more
+    // word every hit must have, and bare operators are no error.
+    assert_eq!(search(&bridge, "zebra%20OR%20okapi").await.hits, []);
+    for raw in ["%22", "NEAR(", "zebra%20AND%20NOT", "*", "%5E"] {
+        let (status, body) = get(&bridge, &format!("/v1/history?q={raw}")).await;
+        assert_eq!(status, 200, "{raw}: {body}");
+    }
     for bad in [
         "",
         "?kind=claude",
@@ -231,6 +236,55 @@ async fn the_hit_cursor_is_on_the_page_opened_from_it() {
         let later: ThreadPage = serde_json::from_str(&body).expect("page");
         assert!(later.items.iter().all(|item| item.cursor > hit.cursor));
     }
+    bridge.stop().await.expect("stops");
+}
+
+#[tokio::test]
+async fn a_search_never_syncs_but_a_thread_page_reads_the_file_again() {
+    let trees = Trees::new();
+    let bridge = trees.bridge().await;
+    let _ = search(&bridge, "zebra").await;
+
+    // The next sync is an hour off: a new session stays unfound.
+    let late = trees
+        .projects()
+        .join("-home-me-git-gamma")
+        .join("00000000-0000-4000-8000-00000000000c.jsonl");
+    write_old(
+        &late,
+        &[json!({"type": "user", "cwd": "/home/me/git/gamma",
+            "timestamp": "2026-11-09T09:00:00.000Z",
+            "message": {"role": "user", "content": "the quokka session"}})],
+    );
+    for _ in 0..3 {
+        assert_eq!(search(&bridge, "quokka").await.hits, []);
+    }
+
+    // A held reader picks up what was appended since its last page.
+    let path = format!("/v1/history/claude/{CLAUDE_ID}/thread");
+    let (status, body) = get(&bridge, &path).await;
+    assert_eq!(status, 200, "{body}");
+    let first: ThreadPage = serde_json::from_str(&body).expect("page");
+    let mut file = fs::File::options()
+        .append(true)
+        .open(trees.claude_path())
+        .expect("open");
+    let line = json!({"type": "assistant", "timestamp": "2026-11-08T13:46:00.000Z",
+        "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "the axolotl line came later"}]}});
+    writeln!(file, "{line}").expect("append");
+    drop(file);
+    let (status, body) = get(&bridge, &path).await;
+    assert_eq!(status, 200, "{body}");
+    let second: ThreadPage = serde_json::from_str(&body).expect("page");
+    assert_eq!(second.epoch, first.epoch, "the same reader");
+    assert!(
+        second.items.iter().any(|item| matches!(
+            &item.content,
+            ThreadContent::Assistant { text, .. } if text.contains("axolotl")
+        )),
+        "{body}"
+    );
     bridge.stop().await.expect("stops");
 }
 

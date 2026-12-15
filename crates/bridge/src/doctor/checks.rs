@@ -546,8 +546,7 @@ fn ago(elapsed: Duration) -> String {
     match secs {
         0..60 => format!("{secs} s"),
         60..3600 => format!("{} min", secs / 60),
-        3600..172_800 => format!("{} h", secs / 3600),
-        _ => format!("{} days", secs / 86_400),
+        _ => days(elapsed),
     }
 }
 
