@@ -8,11 +8,14 @@
 //!   ([`crate::extras::Ask::Searched`]) so the URL keeps it for Back.
 //! - [`view`](mod@view): one past session, read-only, at
 //!   `/history/:kind/:id#c:cursor`, in the app itself.
+//! - [`resume`]: starting a past session again, from that view or a hit:
+//!   the request, its retries and what each answer means (host-tested).
 //!
 //! Snippets and threads are agent output, untrusted (design §8): a
 //! snippet is split by its marks into plain text spans ([`spans`]), never
 //! read as Markdown or HTML.
 
+pub mod resume;
 pub mod search;
 pub mod view;
 

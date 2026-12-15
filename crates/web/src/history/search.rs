@@ -1,20 +1,24 @@
 //! The search of past sessions, drawn by the extras module
 //! ([`crate::extras::mount`]) below the page's header: a search box, then
 //! the hits. A pause in typing searches ([`DEBOUNCE_MS`]); a tap on a hit
-//! is a plain link to the session, opened at the matching item.
+//! is a plain link to the session, opened at the matching item. Each hit
+//! has a Resume button ([`super::resume`]): the page opens the agent it
+//! starts.
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use protocol::{HistoryHit, HistoryHits, HistoryQuery, SearchText, Timestamp};
+use protocol::{HistoryHit, HistoryHits, HistoryQuery, SearchText, SessionRef, Timestamp};
 use wasm_bindgen::JsValue;
 use web_sys::HtmlElement;
 
+use super::resume::{self, Attempt, Next};
 use super::{Span, ago, spans};
 use crate::extras::Ask;
 use crate::extras::mount::{self, Mounted};
+use crate::idgen::random_key;
 use crate::routes::AppRoute;
 use crate::ui::format::now;
 
@@ -51,6 +55,7 @@ enum Results {
 fn Search(initial: String) -> impl IntoView {
     let text = RwSignal::new(initial.clone());
     let results = RwSignal::new(Results::Idle);
+    let resuming = RwSignal::new(false);
     // The newest search: an older answer arriving late is dropped.
     let latest = Rc::new(Cell::new(0_u32));
 
@@ -109,7 +114,7 @@ fn Search(initial: String) -> impl IntoView {
                 {move || results.with(|r| {
                     let at = now();
                     match r {
-                        Results::Found(found) => found.hits.iter().map(|hit| hit_row(hit, at)).collect_view(),
+                        Results::Found(found) => found.hits.iter().map(|hit| hit_row(hit, at, resuming)).collect_view(),
                         _ => Vec::new(),
                     }
                 })}
@@ -181,8 +186,55 @@ fn search(typed: String, results: RwSignal<Results>, current: impl Fn() -> bool 
     });
 }
 
-/// One hit: a link to its session at the matching item.
-fn hit_row(hit: &HistoryHit, at: Timestamp) -> impl IntoView + use<> {
+thread_local! {
+    /// The last Resume's request, repeated by a retry.
+    static ATTEMPT: RefCell<Attempt> = RefCell::new(Attempt::default());
+}
+
+/// Resumes `session`, unless a resume is out (`busy`, the search's;
+/// `mine` while it is this one), saying why it did not open an agent in
+/// `said`; the page opens the agent it starts.
+fn resume(
+    session: &SessionRef,
+    busy: RwSignal<bool>,
+    mine: RwSignal<bool>,
+    said: RwSignal<Option<String>>,
+) {
+    if busy.get_untracked() {
+        return;
+    }
+    let Some(request) = ATTEMPT.with_borrow_mut(|a| a.request(session, random_key, now())) else {
+        said.set(Some("This browser can't make a request id.".to_owned()));
+        return;
+    };
+    busy.set(true);
+    mine.set(true);
+    said.set(None);
+    spawn_local(async move {
+        let next = resume::next(mount::api().resume(&request).await);
+        if next.is_final() {
+            ATTEMPT.with_borrow_mut(Attempt::settle);
+        }
+        let _ = busy.try_set(false);
+        let _ = mine.try_set(false);
+        let shown = match next {
+            Next::Open(opened) => {
+                if let Ok(json) = serde_json::to_string(&opened) {
+                    let _ =
+                        mount::ask_later(Ask::OpenAgent, &json.into(), &JsValue::UNDEFINED).await;
+                }
+                return;
+            }
+            // The search has no live list to link from.
+            Next::Live(text) => text + " Find it in the agent list.",
+            Next::Retry(text) | Next::Show(text) => text,
+        };
+        let _ = said.try_set(Some(shown));
+    });
+}
+
+/// One hit: a link to its session at the matching item, and Resume.
+fn hit_row(hit: &HistoryHit, at: Timestamp, resuming: RwSignal<bool>) -> impl IntoView + use<> {
     let href = AppRoute::HistorySession(hit.session.clone(), Some(hit.cursor)).href();
     let more = (hit.more > 0).then(|| {
         let n = hit.more;
@@ -207,7 +259,27 @@ fn hit_row(hit: &HistoryHit, at: Timestamp) -> impl IntoView + use<> {
                 <span class="history-snippet">{snippet}</span>
                 {more}
             </a>
+            {resume_button(hit.session.clone(), resuming)}
         </li>
+    }
+}
+
+/// A hit's Resume, and what its last resume said. One resume at a time:
+/// `busy` is the search's.
+fn resume_button(session: SessionRef, busy: RwSignal<bool>) -> impl IntoView + use<> {
+    let mine = RwSignal::new(false);
+    let said = RwSignal::new(None::<String>);
+    let on_click = move |_| resume(&session, busy, mine, said);
+    view! {
+        <button
+            type="button"
+            class="button button-secondary button-small"
+            disabled=move || busy.get()
+            on:click=on_click
+        >
+            {move || if mine.get() { "Resuming…" } else { "Resume" }}
+        </button>
+        {move || said.get().map(|text| view! { <p class="history-note history-failed" role="alert">{text}</p> })}
     }
 }
 
