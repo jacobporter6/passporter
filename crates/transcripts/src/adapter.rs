@@ -53,6 +53,70 @@ pub trait AgentAdapter: Send + Sync + fmt::Debug {
     fn reader(&self, path: PathBuf) -> TranscriptReader {
         TranscriptReader::with_thread(path, self.thread())
     }
+
+    /// Every main-session transcript under [`root`](Self::root), past or
+    /// live, at any age: no subagent or sidechain files. Directories are
+    /// listed and entries `lstat`ed, never read; symlinks are never
+    /// followed. A missing root has none.
+    fn session_files(&self) -> Result<Vec<SessionFile>>;
+
+    /// The id, working directory and start of the session in `file`, from
+    /// a bounded read of its start; `None` when it is not a resumable main
+    /// session.
+    fn describe(&self, file: &SessionFile) -> Result<Option<PastSession>>;
+
+    /// The arguments to start this kind's CLI with so it resumes session
+    /// `id` (herdr's `agent.start`).
+    fn resume_args(&self, id: &SessionId) -> Vec<String>;
+
+    /// Whether `path` is a regular, non-symlink file whose canonical path
+    /// lies under the canonical [`root`](Self::root): the check a path
+    /// from anywhere but this adapter (e.g. an index) must pass before it
+    /// is opened.
+    fn owns(&self, path: &Path) -> bool {
+        crate::fs::is_owned_file(self.root(), path)
+    }
+}
+
+/// One transcript file, as listed (`lstat`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionFile {
+    /// The file.
+    pub path: PathBuf,
+    /// Its length in bytes.
+    pub len: u64,
+    /// When it was last written.
+    pub modified: SystemTime,
+}
+
+impl SessionFile {
+    /// `path` as it is now: `None` unless it is a regular file (symlinks
+    /// are not followed).
+    pub(crate) fn stat(path: PathBuf) -> Option<Self> {
+        let meta = std::fs::symlink_metadata(&path)
+            .ok()
+            .filter(|m| m.file_type().is_file())?;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            path,
+        })
+    }
+}
+
+/// A main session described by [`AgentAdapter::describe`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PastSession {
+    /// The agent kind that wrote it.
+    pub kind: AgentKind,
+    /// Its session id, as [`AgentAdapter::resume_args`] takes it.
+    pub id: SessionId,
+    /// Its transcript.
+    pub file: SessionFile,
+    /// The working directory it ran in: absolute without `..`, when known.
+    pub cwd: Option<PathBuf>,
+    /// When it started, when known.
+    pub started: Option<protocol::Timestamp>,
 }
 
 /// What a live agent's transcript is looked up by.

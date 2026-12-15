@@ -208,12 +208,27 @@ impl CodexLocator {
 
     /// The `YYYY/MM/DD` directories, newest first, at most [`MAX_DAYS`].
     fn days(&self) -> Result<Vec<PathBuf>> {
+        self.days_upto(MAX_DAYS)
+    }
+
+    /// The rollouts in every `YYYY/MM/DD` directory, however old, newest
+    /// first.
+    pub(super) fn all_rollouts(&self) -> Result<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        for day in self.days_upto(usize::MAX)? {
+            found.extend(rollouts(&day)?);
+        }
+        Ok(found)
+    }
+
+    /// The `YYYY/MM/DD` directories, newest first, at most `max`.
+    fn days_upto(&self, max: usize) -> Result<Vec<PathBuf>> {
         let mut days = Vec::new();
         for year in numbered_dirs(&self.sessions, 4)? {
             for month in numbered_dirs(&year, 2)? {
                 for day in numbered_dirs(&month, 2)? {
                     days.push(day);
-                    if days.len() >= MAX_DAYS {
+                    if days.len() >= max {
                         return Ok(days);
                     }
                 }
@@ -272,7 +287,7 @@ fn entries(dir: &Path) -> Result<impl Iterator<Item = (String, fs::FileType, Pat
 
 /// The session id in a rollout file name: the UUID after the timestamp
 /// (`rollout-2026-11-08T13-45-33-<uuid>.jsonl`).
-fn rollout_session(path: &Path) -> Option<&str> {
+pub(super) fn rollout_session(path: &Path) -> Option<&str> {
     let stem = path.file_name()?.to_str()?.strip_suffix(".jsonl")?;
     // A UUID is 36 characters (the last five `-`-separated groups), after
     // a `-`.
@@ -296,14 +311,17 @@ fn name_time(path: &Path) -> Option<Timestamp> {
 
 /// What a rollout's `session_meta` first line says about it.
 #[derive(Debug, Clone)]
-struct Meta {
-    cwd: String,
+pub(super) struct Meta {
+    /// The session's working directory, as recorded (unchecked).
+    pub(super) cwd: String,
     /// When the session started (`payload.timestamp`, else the record's).
-    started: Option<Timestamp>,
+    pub(super) started: Option<Timestamp>,
+    /// The session id it records (`payload.id`), if any.
+    pub(super) id: Option<String>,
 }
 
 /// What a rollout's first line turned out to be.
-enum Peek {
+pub(super) enum Peek {
     /// A `session_meta` record.
     Meta(Meta),
     /// A complete line (or one past [`MAX_META_LINE`]) that is not one:
@@ -315,7 +333,7 @@ enum Peek {
 }
 
 /// The first line of a rollout, read up to [`MAX_META_LINE`].
-fn read_meta(path: &Path) -> Peek {
+pub(super) fn read_meta(path: &Path) -> Peek {
     #[derive(Deserialize)]
     struct Line {
         #[serde(rename = "type")]
@@ -329,6 +347,8 @@ fn read_meta(path: &Path) -> Peek {
         cwd: String,
         #[serde(default)]
         timestamp: Option<String>,
+        #[serde(default)]
+        id: Option<String>,
     }
     let Ok(file) = File::open(path) else {
         return Peek::Unfinished;
@@ -359,6 +379,7 @@ fn read_meta(path: &Path) -> Peek {
     Peek::Meta(Meta {
         cwd: line.payload.cwd,
         started,
+        id: line.payload.id,
     })
 }
 
