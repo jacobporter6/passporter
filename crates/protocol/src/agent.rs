@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{AgentId, Seq};
+use crate::spawn::SpawnKind;
 use crate::status_line::StatusLine;
 use crate::time::Timestamp;
 
@@ -79,8 +80,9 @@ impl AgentStatus {
     }
 }
 
-/// Which agent CLI runs in the pane. Transcript and hook features are
-/// Claude-only; the rest works for every kind through herdr (design §4).
+/// Which agent CLI runs in the pane. Transcripts exist for Claude and
+/// Codex, permission hooks for Claude only; the rest works for every kind
+/// through herdr (design §4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
@@ -95,6 +97,45 @@ pub enum AgentKind {
     /// Anything else.
     #[serde(other)]
     Unknown,
+}
+
+impl AgentKind {
+    /// The kind herdr reports for a pane (`agent` in its pane list), or
+    /// [`Unknown`](Self::Unknown) for no agent or one this build does not
+    /// know.
+    #[must_use]
+    pub fn from_herdr(kind: Option<&str>) -> Self {
+        match kind {
+            Some("claude") => Self::Claude,
+            Some("codex") => Self::Codex,
+            Some("opencode") => Self::Opencode,
+            Some("pi") => Self::Pi,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// herdr's name for the kind, the inverse of
+    /// [`from_herdr`](Self::from_herdr); `None` for
+    /// [`Unknown`](Self::Unknown). Equal to the serde name.
+    #[must_use]
+    pub const fn herdr_name(self) -> Option<&'static str> {
+        match self {
+            Self::Claude => Some("claude"),
+            Self::Codex => Some("codex"),
+            Self::Opencode => Some("opencode"),
+            Self::Pi => Some("pi"),
+            Self::Unknown => None,
+        }
+    }
+}
+
+impl From<SpawnKind> for AgentKind {
+    fn from(kind: SpawnKind) -> Self {
+        match kind {
+            SpawnKind::Claude => Self::Claude,
+            SpawnKind::Codex => Self::Codex,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -144,6 +185,39 @@ mod tests {
         let wire = serde_json::to_value(&agent).unwrap();
         assert_eq!(wire["ask"], "Run `cargo test`?");
         assert_eq!(serde_json::from_value::<Agent>(wire).unwrap(), agent);
+    }
+
+    const KNOWN_KINDS: [AgentKind; 4] = [
+        AgentKind::Claude,
+        AgentKind::Codex,
+        AgentKind::Opencode,
+        AgentKind::Pi,
+    ];
+
+    #[test]
+    fn herdr_names_round_trip() {
+        for kind in KNOWN_KINDS {
+            let name = kind.herdr_name().unwrap();
+            assert_eq!(AgentKind::from_herdr(Some(name)), kind, "{name}");
+        }
+        assert_eq!(AgentKind::Unknown.herdr_name(), None);
+    }
+
+    #[test]
+    fn unknown_or_missing_herdr_kinds_are_unknown() {
+        assert_eq!(AgentKind::from_herdr(Some("aider")), AgentKind::Unknown);
+        assert_eq!(AgentKind::from_herdr(Some("")), AgentKind::Unknown);
+        assert_eq!(AgentKind::from_herdr(None), AgentKind::Unknown);
+    }
+
+    #[test]
+    fn herdr_name_is_the_serde_name() {
+        for kind in KNOWN_KINDS {
+            assert_eq!(
+                serde_json::to_value(kind).unwrap(),
+                kind.herdr_name().unwrap(),
+            );
+        }
     }
 
     #[test]
