@@ -35,9 +35,13 @@
 //! [`SpawnSettings::answer_within`]: with the result, or, for a spawn still
 //! under way, a transient "still starting" that the client retries with
 //! the same key; the route's own timeout lies beyond that.
+//!
+//! `POST /v1/agents/{id}/end` closes the tab of an agent started here
+//! ([`end`]).
 
 mod audit;
 pub mod control;
+pub(crate) mod end;
 mod launch;
 pub(crate) mod projects;
 pub(crate) mod tabs;
@@ -55,6 +59,7 @@ use protocol::{SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult};
 
 use self::audit::SpawnEntry;
 pub use self::control::SpawnControl;
+use self::end::Ending;
 use self::launch::{LaunchError, LaunchPlan};
 pub use self::projects::Init;
 use self::tabs::Tabs;
@@ -187,6 +192,8 @@ pub struct Spawner {
     settings: SpawnSettings,
     control: Arc<dyn SpawnControl>,
     ledger: Arc<Ledger<SpawnRequest>>,
+    /// Ends of agents started here (`POST /v1/agents/{id}/end`).
+    end_ledger: Arc<Ledger<Ending>>,
     limit: RateLimiter<Budget>,
     /// Per-device budget for new projects.
     create_limit: RateLimiter<Budget>,
@@ -215,6 +222,7 @@ impl Spawner {
     ) -> Self {
         Self {
             ledger: Ledger::new(settings.idempotency_capacity),
+            end_ledger: Ledger::new(settings.idempotency_capacity),
             limit: RateLimiter::new(settings.rate),
             create_limit: RateLimiter::new(settings.create_rate),
             settings,
@@ -249,11 +257,14 @@ impl Spawner {
     }
 }
 
-/// The routes that start agents in a spawn tab (`POST /v1/agents`), all
-/// waiting on herdr: the server gives them their own timeout
-/// ([`SpawnSettings::route_timeout`]) and authentication.
+/// The routes for agents in a spawn tab: starting one (`POST /v1/agents`)
+/// and ending one (`POST /v1/agents/{id}/end`), all waiting on herdr: the
+/// server gives them their own timeout ([`SpawnSettings::route_timeout`])
+/// and authentication.
 pub(crate) fn router() -> Router<AppState> {
-    Router::new().route("/agents", axum::routing::post(post))
+    Router::new()
+        .route("/agents", axum::routing::post(post))
+        .route("/agents/{id}/end", axum::routing::post(end::post))
 }
 
 /// `GET /v1/projects`: the projects and kinds this device may start, and
