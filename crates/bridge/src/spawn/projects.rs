@@ -539,6 +539,7 @@ mod tests {
             projects_root: Some(root.to_owned()),
             create_projects: true,
             kinds: vec![SpawnKind::Claude],
+            reap_after: None,
         }
     }
 

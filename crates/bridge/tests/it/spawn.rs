@@ -75,6 +75,7 @@ async fn fixture_in(
         projects_root: None,
         create_projects: false,
         kinds: vec![SpawnKind::Claude],
+        reap_after: None,
     };
     let herdr = CuttableHerdr::new();
     prepare(&herdr.fake);

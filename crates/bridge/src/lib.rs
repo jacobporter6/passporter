@@ -462,6 +462,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
@@ -475,6 +477,31 @@ mod tests {
         );
         let v6 = Config::parse("listen = \"[::1]:0\"").expect("parses");
         assert!(Settings::from_config(&v6).is_ok());
+    }
+
+    #[test]
+    fn transcript_dirs_configure_the_adapter_of_their_kind() {
+        let config = Config::parse(
+            "claude_projects_dir = \"/srv/claude/projects\"\n\
+             codex_sessions_dir = \"/srv/codex/sessions\"",
+        )
+        .expect("parses");
+        let settings = Settings::from_config(&config).expect("allowed");
+        let root = |kind| {
+            settings
+                .threads
+                .adapters
+                .get(kind)
+                .map(|adapter| adapter.root().to_owned())
+        };
+        assert_eq!(
+            root(AgentKind::Claude),
+            Some(PathBuf::from("/srv/claude/projects"))
+        );
+        assert_eq!(
+            root(AgentKind::Codex),
+            Some(PathBuf::from("/srv/codex/sessions"))
+        );
     }
 
     #[test]
