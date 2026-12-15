@@ -1,0 +1,327 @@
+//! A thread's rows from its [`ThreadModel`], whatever holds the model: the
+//! live agent screen or a read-only view of a past session. It groups,
+//! folds, heads and windows the items ([`super::group`]) and renders the
+//! rows ([`super::rows`]); it knows no agent, fetches nothing and follows
+//! no stream.
+
+use leptos::prelude::*;
+use protocol::{ThreadItem, TurnIndex};
+
+use super::group::{Line, Plan, Role, Row, group, lay_out, window_start, with_summaries};
+use super::rows::{Fold, FoldMemory, item, tool_group};
+use crate::agent::model::ThreadModel;
+use crate::ui::markdown::{LinkConfirm, LinkPrompt};
+use crate::ui::use_app;
+
+/// Items rendered at first; "Show earlier" adds this many more.
+const WINDOW: usize = 120;
+
+/// What lays the thread out, besides its items and the device's "Show full
+/// transcripts by default".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Layout {
+    /// The agent works on the thread's newest turn: that turn is in
+    /// progress.
+    pub(crate) busy: bool,
+    /// The latest turn just finished, so a missing headline is likely
+    /// still being made ("Summarising…").
+    pub(crate) summarising: bool,
+}
+
+/// The TL;DR card for a turn (`None`: the latest finished one) and whether
+/// it is provisional (of the turn in progress). A host without TL;DRs
+/// passes none, and its turns have no "Summarise".
+pub(crate) type TldrSlot = Callback<(Option<TurnIndex>, bool), AnyView>;
+
+/// The thread's fold and TL;DR choices, kept by the host so they outlast
+/// the body (switching to Screen and back).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BodyUi {
+    folds: StoredValue<FoldMemory>,
+    /// Fires when the user opens or closes a turn (see
+    /// [`FoldMemory::opened`]).
+    turns: Trigger,
+    /// The user's TL;DR choices per turn: shown (asked to summarise,
+    /// `true`) or hidden (`false`) under its head; other turns show their
+    /// default (only the latest finished one has a card). Turn numbers
+    /// come from the transcript, so they outlive a new numbering of
+    /// cursors.
+    asked: RwSignal<Vec<(TurnIndex, bool)>>,
+}
+
+impl Default for BodyUi {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BodyUi {
+    /// Nothing chosen.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            folds: StoredValue::new(FoldMemory::default()),
+            turns: Trigger::new(),
+            asked: RwSignal::new(Vec::new()),
+        }
+    }
+}
+
+/// The rows of the thread in `model`, laid out by `layout` (with the
+/// device's "Show full transcripts by default"): "Show earlier" for items
+/// beyond the window, then each turn's prompt, head and the rest. The
+/// newest turn starts unfolded in the full transcript, held there while
+/// the user reads above (`at_end`, read when the newest turn changes, says
+/// they do not). `tldr` renders the TL;DR cards.
+#[component]
+#[expect(
+    unreachable_pub,
+    reason = "#[component] makes the props builder `pub`, whatever the component's visibility"
+)]
+pub(crate) fn ThreadBody(
+    model: Signal<ThreadModel>,
+    layout: Signal<Layout>,
+    ui: BodyUi,
+    at_end: Signal<bool>,
+    #[prop(optional)] tldr: Option<TldrSlot>,
+) -> impl IntoView {
+    let full = use_app().full_transcripts;
+    let shown = RwSignal::new(WINDOW);
+    let links: LinkPrompt = RwSignal::new(None);
+
+    let total = Memo::new(move |_| model.with(ThreadModel::len));
+    let items = Memo::new(move |_| {
+        let limit = shown.get();
+        model.with(|model| {
+            // Before any row reads a choice made for another numbering.
+            ui.folds.update_value(|f| f.follow_epoch(model.epoch()));
+            let all: Vec<&ThreadItem> = model.items().collect();
+            all[window_start(&all, limit)..]
+                .iter()
+                .map(|item| (*item).clone())
+                .collect::<Vec<_>>()
+        })
+    });
+    let plan = move || {
+        let layout = layout.get();
+        Plan {
+            summary: !full.get(),
+            // Filled in with the items: their newest turn.
+            live: layout.busy.then_some(TurnIndex(0)),
+            summarising: layout.summarising,
+        }
+    };
+    let rows = headed_rows(model, items, plan, ui.asked);
+    let truncated = Memo::new(move |_| model.with(ThreadModel::truncated));
+    let open_turn = Memo::new(move |previous: Option<&Option<TurnIndex>>| {
+        // Summary-first, everything starts folded: a turn's last message
+        // shows its first lines.
+        if !full.get() {
+            return None;
+        }
+        let newest = items.with(|i| i.iter().map(|item| item.turn).max());
+        hold_open_turn(previous.copied().flatten(), newest, at_end.get())
+    });
+    let ctx = RowCtx {
+        links,
+        folds: ui.folds,
+        open_turn,
+        turns: ui.turns,
+        asked: ui.asked,
+        tldr,
+    };
+    let row = move |line: Line| thread_row(line, ctx);
+
+    let earlier_hidden = move || items.with(Vec::len) < total.get();
+    let history_dropped = move || truncated.get() && !earlier_hidden();
+    view! {
+        <Show when=earlier_hidden>
+            <button type="button" class="button button-secondary button-small show-earlier" on:click=move |_| shown.update(|n| *n += WINDOW)>
+                "Show earlier"
+            </button>
+        </Show>
+        <Show when=history_dropped>
+            <p class="thread-note">"Older history is no longer kept by the bridge."</p>
+        </Show>
+        <ol class="thread-items" role="list">
+            <For each=rows key=Line::key children=row />
+        </ol>
+        <LinkConfirm prompt=links />
+    }
+}
+
+/// The lines to show: `items` grouped and laid out by `plan`. Tracks the
+/// model's headline revision, not the model itself.
+fn headed_rows(
+    model: Signal<ThreadModel>,
+    items: Memo<Vec<ThreadItem>>,
+    plan: impl Fn() -> Plan + Send + Sync + 'static,
+    asked: RwSignal<Vec<(TurnIndex, bool)>>,
+) -> impl Fn() -> Vec<Line> {
+    let headlines_rev = Memo::new(move |_| model.with(ThreadModel::headlines_rev));
+    // Laid out apart from the TL;DR choices: a Summarise tap only adds or
+    // drops a card.
+    let laid = Memo::new(move |_| {
+        headlines_rev.track();
+        let items = items.get();
+        let mut plan = plan();
+        plan.live = plan.live.and(items.last().map(|item| item.turn));
+        let rows = group(items);
+        let lines = model.with_untracked(|m| {
+            lay_out(rows, (m.headlines(), headlines_rev.get_untracked()), plan)
+        });
+        (lines, plan.live)
+    });
+    move || laid.with(|(lines, live)| asked.with(|asked| with_summaries(lines, asked, *live)))
+}
+
+/// The turn from which rows start open: the newest one, but held while
+/// the user reads above, so a new turn does not fold what they are reading
+/// (unless the thread restarted below it).
+fn hold_open_turn(
+    previous: Option<TurnIndex>,
+    newest: Option<TurnIndex>,
+    at_end: bool,
+) -> Option<TurnIndex> {
+    match previous {
+        Some(held) if !at_end && newest.is_some_and(|n| n >= held) => Some(held),
+        _ => newest,
+    }
+}
+
+/// What every row of one thread shares.
+#[derive(Debug, Clone, Copy)]
+struct RowCtx {
+    links: LinkPrompt,
+    folds: StoredValue<FoldMemory>,
+    open_turn: Memo<Option<TurnIndex>>,
+    turns: Trigger,
+    asked: RwSignal<Vec<(TurnIndex, bool)>>,
+    tldr: Option<TldrSlot>,
+}
+
+impl RowCtx {
+    /// Whether the user opened `turn` (tracked).
+    fn is_opened(self, turn: TurnIndex) -> bool {
+        self.turns.track();
+        self.folds.with_value(|f| f.opened.contains(&turn))
+    }
+
+    /// Opens or closes `turn`.
+    fn toggle(self, turn: TurnIndex) {
+        self.folds
+            .update_value(|f| match f.opened.iter().position(|t| *t == turn) {
+                Some(at) => _ = f.opened.swap_remove(at),
+                None => f.opened.push(turn),
+            });
+        self.turns.notify();
+    }
+
+    /// Whether the user asked to summarise `turn` (tracked).
+    fn is_asked(self, turn: TurnIndex) -> bool {
+        self.asked.with(|asked| asked.contains(&(turn, true)))
+    }
+
+    /// Shows `turn`'s TL;DR card on request, or hides it (the latest
+    /// finished turn's default card too).
+    fn toggle_asked(self, turn: TurnIndex) {
+        let show = !self.is_asked(turn);
+        self.asked.update(|asked| {
+            asked.retain(|(t, _)| *t != turn);
+            asked.push((turn, show));
+        });
+    }
+}
+
+/// One line of the list, with where its folds find their state.
+fn thread_row(line: Line, ctx: RowCtx) -> AnyView {
+    let Line { row, role } = line;
+    let links = ctx.links;
+    let fold = |item: &ThreadItem| Fold {
+        cursor: item.cursor,
+        turn: item.turn,
+        folds: ctx.folds,
+        open_turn: ctx.open_turn,
+    };
+    let turn = row.first().map_or(TurnIndex(0), |item| item.turn);
+    // Behind the turn's toggle, or clamped until it opens.
+    let hidden = move || role == Role::Detail && !ctx.is_opened(turn);
+    let clamped = move || role == Role::Prompt && !ctx.is_opened(turn);
+    match row {
+        Row::Head {
+            turn,
+            text,
+            so_far,
+            note,
+            more,
+            ..
+        } => {
+            let placeholder = text.is_none();
+            // An empty label (no headline, nothing to say) is not shown.
+            let label = text.unwrap_or_else(|| note.label().unwrap_or_default().to_owned());
+            // The separator is for screen readers and copied text only.
+            let marker = so_far.then(|| {
+                view! { <span class="turn-so-far"><span class="visually-hidden">" — "</span>"so far"</span> }
+            });
+            let summarise = ctx.tldr.is_some().then(|| {
+                view! {
+                    <button
+                        type="button"
+                        class="turn-summarise"
+                        aria-expanded=move || ctx.is_asked(turn).to_string()
+                        on:click=move |_| ctx.toggle_asked(turn)
+                    >
+                        {move || if ctx.is_asked(turn) { "Hide TL;DR" } else { "Summarise" }}
+                    </button>
+                }
+            });
+            view! {
+                <li class="turn-headline">
+                    <h3 class:turn-note=placeholder>{label}{marker}</h3>
+                    <button
+                        type="button"
+                        class="turn-toggle"
+                        hidden=!more
+                        aria-expanded=move || ctx.is_opened(turn).to_string()
+                        on:click=move |_| ctx.toggle(turn)
+                    >
+                        // "Show " or "Hide " comes from `app.css`, by state.
+                        "full turn"
+                    </button>
+                    {summarise}
+                </li>
+            }
+            .into_any()
+        }
+        Row::Tldr { turn, so_far, .. } => ctx
+            .tldr
+            .map(|card| view! { <li class="turn-tldr">{card.run((turn, so_far))}</li> })
+            .into_any(),
+        Row::One(one) => {
+            let fold = fold(&one);
+            view! { <li class:turn-start=role == Role::Prompt hidden=hidden class:turn-prompt=clamped>{item(one, links, fold)}</li> }
+                .into_any()
+        }
+        Row::Tools(calls) => {
+            let fold = fold(&calls[0]);
+            view! { <li hidden=hidden>{tool_group(calls, links, fold)}</li> }.into_any()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use protocol::TurnIndex;
+
+    use super::hold_open_turn;
+
+    #[test]
+    fn the_open_turn_holds_while_reading_above() {
+        let t = |n| Some(TurnIndex(n));
+        assert_eq!(hold_open_turn(None, t(2), false), t(2), "first load");
+        assert_eq!(hold_open_turn(t(2), t(3), true), t(3), "at the end: moves");
+        assert_eq!(hold_open_turn(t(2), t(3), false), t(2), "reading: held");
+        assert_eq!(hold_open_turn(t(5), t(1), false), t(1), "restarted below");
+        assert_eq!(hold_open_turn(t(5), None, false), None);
+    }
+}
