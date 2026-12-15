@@ -95,6 +95,15 @@ impl FollowBottom {
         Self::track(Some(missed))
     }
 
+    /// Like [`Self::new`], but off until the user first reaches the end:
+    /// for a page opened at a point above it.
+    #[must_use]
+    pub fn from_above() -> Self {
+        let follow = Self::track(None);
+        follow.stick.set_value(false);
+        follow
+    }
+
     fn track(missed: Option<Missed>) -> Self {
         let stick = StoredValue::new(true);
         let handle = window_event_listener(leptos::ev::scroll, move |_| {

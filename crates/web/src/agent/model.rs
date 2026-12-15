@@ -44,7 +44,9 @@ pub struct ThreadModel {
     epoch: Option<ThreadEpoch>,
     items: BTreeMap<ThreadCursor, ThreadItem>,
     resume: ThreadCursor,
-    truncated: bool,
+    /// Where the bridge's kept history starts, once it said it dropped
+    /// older items.
+    truncated_before: Option<ThreadCursor>,
     /// The bridge matched the transcript by folder (as of the last page).
     inferred: bool,
     /// Headlines of turns.
@@ -90,7 +92,14 @@ impl ThreadModel {
     /// Whether the bridge dropped older history.
     #[must_use]
     pub const fn truncated(&self) -> bool {
-        self.truncated
+        self.truncated_before.is_some()
+    }
+
+    /// The first cursor the bridge still keeps, once it dropped older
+    /// history (the latest page's word on it).
+    #[must_use]
+    pub const fn truncated_before(&self) -> Option<ThreadCursor> {
+        self.truncated_before
     }
 
     /// Whether the bridge matched the transcript by the agent's folder
@@ -151,7 +160,7 @@ impl ThreadModel {
             }
         }
         if page.truncated_before.is_some() {
-            self.truncated = true;
+            self.truncated_before = page.truncated_before;
         }
         self.inferred = page.inferred;
         // A page from the start carries the bridge's recent set; a later
@@ -398,6 +407,10 @@ mod tests {
         first.truncated_before = Some(ThreadCursor(3));
         assert_eq!(model.apply_page(first, None), Sync::Merged { more: true });
         assert!(model.truncated());
+        assert_eq!(model.truncated_before(), Some(ThreadCursor(3)));
+        // A later page that says nothing of it keeps it.
+        model.apply_page(page("a", vec![], 3), Some(ThreadCursor(3)));
+        assert_eq!(model.truncated_before(), Some(ThreadCursor(3)));
     }
 
     #[test]

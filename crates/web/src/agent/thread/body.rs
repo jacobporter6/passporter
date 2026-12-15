@@ -5,11 +5,14 @@
 //! no stream.
 
 use leptos::prelude::*;
-use protocol::{ThreadItem, TurnIndex};
+use protocol::{ThreadCursor, ThreadItem, TurnIndex};
 
-use super::group::{Line, Plan, Role, Row, group, lay_out, window_start, with_summaries};
+use super::group::{
+    Line, Plan, Role, Row, before_kept, group, lay_out, window_start, with_summaries,
+};
 use super::rows::{Fold, FoldMemory, item, tool_group};
 use crate::agent::model::ThreadModel;
+use crate::ui::follow::FollowBottom;
 use crate::ui::markdown::{LinkConfirm, LinkPrompt};
 use crate::ui::use_app;
 
@@ -73,6 +76,12 @@ impl BodyUi {
 /// newest turn starts unfolded in the full transcript, held there while
 /// the user reads above (`at_end`, read when the newest turn changes, says
 /// they do not). `tldr` renders the TL;DR cards.
+///
+/// Opened at `start_at` (a cursor, say a search hit), the window reaches
+/// back to it, its turn opens and its row scrolls into view once, and the
+/// body follows the end itself, only once the user has reached it (`at_end`
+/// is then not read). A target older than the history the bridge keeps
+/// gets a notice instead.
 #[component]
 #[expect(
     unreachable_pub,
@@ -84,8 +93,19 @@ pub(crate) fn ThreadBody(
     ui: BodyUi,
     at_end: Signal<bool>,
     #[prop(optional)] tldr: Option<TldrSlot>,
+    #[prop(optional)] start_at: Option<ThreadCursor>,
 ) -> impl IntoView {
     let full = use_app().full_transcripts;
+    let at_end = match start_at {
+        Some(_) => {
+            let follow = FollowBottom::from_above();
+            follow.on_change(move || {
+                model.with(|m| m.items().next_back().map(|l| (l.cursor, l.rev)))
+            });
+            Signal::derive(move || follow.at_end())
+        }
+        None => at_end,
+    };
     let shown = RwSignal::new(WINDOW);
     let links: LinkPrompt = RwSignal::new(None);
 
@@ -96,7 +116,7 @@ pub(crate) fn ThreadBody(
             // Before any row reads a choice made for another numbering.
             ui.folds.update_value(|f| f.follow_epoch(model.epoch()));
             let all: Vec<&ThreadItem> = model.items().collect();
-            all[window_start(&all, limit)..]
+            all[window_start(&all, limit, start_at)..]
                 .iter()
                 .map(|item| (*item).clone())
                 .collect::<Vec<_>>()
@@ -122,6 +142,16 @@ pub(crate) fn ThreadBody(
         let newest = items.with(|i| i.iter().map(|item| item.turn).max());
         hold_open_turn(previous.copied().flatten(), newest, at_end.get())
     });
+    // The item shown for `start_at`: the first at or after it.
+    let target = Memo::new(move |_| {
+        let at = start_at?;
+        items.with(|items| {
+            items
+                .iter()
+                .find(|item| item.cursor >= at)
+                .map(|item| (item.cursor, item.turn))
+        })
+    });
     let ctx = RowCtx {
         links,
         folds: ui.folds,
@@ -129,7 +159,12 @@ pub(crate) fn ThreadBody(
         turns: ui.turns,
         asked: ui.asked,
         tldr,
+        target: Memo::new(move |_| target.get().map(|(cursor, _)| cursor)),
     };
+    if start_at.is_some() {
+        reveal_once(ctx, target);
+    }
+    let gone = move || before_kept(start_at, model.with(ThreadModel::truncated_before));
     let row = move |line: Line| thread_row(line, ctx);
 
     let earlier_hidden = move || items.with(Vec::len) < total.get();
@@ -140,6 +175,9 @@ pub(crate) fn ThreadBody(
                 "Show earlier"
             </button>
         </Show>
+        <Show when=gone>
+            <p class="thread-note">"This match is earlier than the kept history"</p>
+        </Show>
         <Show when=history_dropped>
             <p class="thread-note">"Older history is no longer kept by the bridge."</p>
         </Show>
@@ -148,6 +186,29 @@ pub(crate) fn ThreadBody(
         </ol>
         <LinkConfirm prompt=links />
     }
+}
+
+/// Once `target` (the row's cursor and turn) is shown: opens its turn and
+/// scrolls its row into view.
+fn reveal_once(ctx: RowCtx, target: Memo<Option<(ThreadCursor, TurnIndex)>>) {
+    Effect::new(move |done: Option<bool>| {
+        if done == Some(true) {
+            return true;
+        }
+        let Some((_, turn)) = target.get() else {
+            return false;
+        };
+        if !ctx.folds.with_value(|f| f.opened.contains(&turn)) {
+            ctx.toggle(turn);
+        }
+        // After the rows are rendered and the turn opened.
+        request_animation_frame(|| {
+            if let Ok(Some(row)) = document().query_selector("[data-target]") {
+                row.scroll_into_view();
+            }
+        });
+        true
+    });
 }
 
 /// The lines to show: `items` grouped and laid out by `plan`. Tracks the
@@ -198,9 +259,16 @@ struct RowCtx {
     turns: Trigger,
     asked: RwSignal<Vec<(TurnIndex, bool)>>,
     tldr: Option<TldrSlot>,
+    /// The cursor of the item the view opened at, if any.
+    target: Memo<Option<ThreadCursor>>,
 }
 
 impl RowCtx {
+    /// Whether `cursor` is the item the view opened at (tracked).
+    fn is_target(self, cursor: ThreadCursor) -> bool {
+        self.target.get() == Some(cursor)
+    }
+
     /// Whether the user opened `turn` (tracked).
     fn is_opened(self, turn: TurnIndex) -> bool {
         self.turns.track();
@@ -299,12 +367,17 @@ fn thread_row(line: Line, ctx: RowCtx) -> AnyView {
             .into_any(),
         Row::One(one) => {
             let fold = fold(&one);
-            view! { <li class:turn-start=role == Role::Prompt hidden=hidden class:turn-prompt=clamped>{item(one, links, fold)}</li> }
+            let cursor = one.cursor;
+            let target = move || ctx.is_target(cursor).then_some("");
+            view! { <li class:turn-start=role == Role::Prompt hidden=hidden class:turn-prompt=clamped data-target=target>{item(one, links, fold)}</li> }
                 .into_any()
         }
         Row::Tools(calls) => {
             let fold = fold(&calls[0]);
-            view! { <li hidden=hidden>{tool_group(calls, links, fold)}</li> }.into_any()
+            let cursors: Vec<ThreadCursor> = calls.iter().map(|call| call.cursor).collect();
+            let target = move || cursors.iter().any(|c| ctx.is_target(*c)).then_some("");
+            view! { <li hidden=hidden data-target=target>{tool_group(calls, links, fold)}</li> }
+                .into_any()
         }
     }
 }
