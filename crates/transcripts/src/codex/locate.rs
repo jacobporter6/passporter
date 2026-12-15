@@ -364,10 +364,8 @@ fn read_meta(path: &Path) -> Peek {
 
 /// Polls for one session's rollout while it may not exist yet, searching
 /// at most once per interval, and keeps it once found. A rollout found by
-/// cwd ([`CodexSession::LatestIn`]) is given up only once it has stopped
-/// growing and a session started in the same cwd after its last write:
-/// what `/new` or a restart in the same pane leaves behind. It never
-/// switches to a session that ran alongside it.
+/// cwd ([`CodexSession::LatestIn`]) is replaced by the rules stated on
+/// [`CodexAdapter`](super::CodexAdapter).
 #[derive(Debug, Clone)]
 pub(crate) struct CodexLookup {
     session: CodexSession,

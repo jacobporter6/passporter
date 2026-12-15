@@ -4,25 +4,12 @@
 //! agent running with hooks disabled (the swarm runs agents with
 //! `disableAllHooks`) never gets one, so its transcript can only be matched
 //! by folder: every session started in a cwd is a `<session>.jsonl` in that
-//! cwd's project directory (see [`Locator`]). [`FolderLookup`] picks one:
+//! cwd's project directory (see [`Locator`]). [`FolderLookup`] implements
+//! the folder-match rules stated on [`ClaudeAdapter`](super::ClaudeAdapter),
+//! with [`MAX_AGE`] as the age limit of a first match.
 //!
-//! - **First match:** the most recently modified session file, modified
-//!   within [`MAX_AGE`] (an old session is not a fresh agent's)
-//!   and, when the agent's start is known, since then. A file created
-//!   since the agent started wins over one that was not (its own session
-//!   over another pane's in the same cwd).
-//! - **Stable:** the match is kept while it lives, so it never flips
-//!   between the files of two agents in one cwd.
-//! - **Replaced:** it is given up for a newer file that was created after
-//!   the match was last written, once the match has stopped growing: what
-//!   `/clear` or a restart in the same pane leaves behind. Also for a file
-//!   created since the agent started, when the match was not.
-//!
-//! Only regular files directly inside the cwd's project directory are
-//! considered; that directory must be a real directory (not a symlink),
-//! and the cwd must be absolute without `..`. The slug is made of ASCII
-//! letters, digits and `-` only, so it always names a direct child of the
-//! projects directory.
+//! The slug is made of ASCII letters, digits and `-` only, so it always
+//! names a direct child of the projects directory.
 
 use std::collections::HashMap;
 use std::fs;
