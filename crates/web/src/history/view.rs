@@ -5,7 +5,8 @@
 //! follows no stream, and has no reply bar and no TL;DR. It opens at the
 //! cursor (a search hit; the first item without one) with a page from a
 //! little before it ([`first_since`]), then fetches older pages as the
-//! user scrolls up ([`older_page`]) and later ones as they scroll down;
+//! user scrolls up ([`older_page`]) and later ones as they scroll down (or
+//! at once, while the page is too short to scroll);
 //! everything held is shown. "From the start" opens it again at the
 //! first item.
 
@@ -112,11 +113,7 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
     open(app, &session, model, paging);
     let on_scroll = window_event_listener(leptos::ev::scroll, {
         let session = session.clone();
-        move |_| match near_edge() {
-            Some(Edge::Top) => load_older(app, session.clone(), model, paging),
-            Some(Edge::Bottom) => load_later(app, session.clone(), model, paging),
-            None => {}
-        }
+        move |_| page_on(app, &session, model, paging, false)
     });
     on_cleanup(move || on_scroll.remove());
     let from_start = {
@@ -183,23 +180,76 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
     }
 }
 
-/// An end of the page the user has scrolled near.
+/// An end of the page to fetch the next page at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Edge {
     Top,
     Bottom,
 }
 
-/// Which end of the page the viewport is near, if either.
-fn near_edge() -> Option<Edge> {
-    let window = web_sys::window()?;
-    let y = window.scroll_y().ok()?;
-    if y < NEAR_EDGE {
-        return Some(Edge::Top);
+/// Where the window is scrolled, in CSS pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Viewport {
+    /// How far down the page the window is scrolled.
+    y: f64,
+    /// The window's height.
+    height: f64,
+    /// The page's height.
+    total: f64,
+}
+
+impl Viewport {
+    /// The window's, if it can be read.
+    fn read() -> Option<Self> {
+        let window = web_sys::window()?;
+        Some(Self {
+            y: window.scroll_y().ok()?,
+            height: window.inner_height().ok()?.as_f64()?,
+            total: f64::from(window.document()?.document_element()?.scroll_height()),
+        })
     }
-    let height = window.inner_height().ok()?.as_f64()?;
-    let total = f64::from(window.document()?.document_element()?.scroll_height());
-    (y + height > total - NEAR_EDGE).then_some(Edge::Bottom)
+
+    /// Whether the page is too short to scroll away from both ends: no
+    /// scroll event would fetch more.
+    fn short(self) -> bool {
+        self.total <= self.height + NEAR_EDGE
+    }
+
+    /// Which end to fetch a page at, given whether there is an older page
+    /// and a later one: an end the window is near that has one, older
+    /// first. A page too short to scroll is near both ends.
+    fn fetch_at(self, older: bool, later: bool) -> Option<Edge> {
+        if older && self.y < NEAR_EDGE {
+            Some(Edge::Top)
+        } else if later && self.y + self.height > self.total - NEAR_EDGE {
+            Some(Edge::Bottom)
+        } else {
+            None
+        }
+    }
+}
+
+/// Fetches the page at the end of the page the window is near, if any.
+/// With `short_only`, only while the page is too short to scroll, so
+/// that a short page keeps fetching until it fills the window or holds
+/// the whole session.
+fn page_on(
+    app: AppState,
+    session: &SessionRef,
+    model: RwSignal<ThreadModel>,
+    paging: Paging,
+    short_only: bool,
+) {
+    let Some(viewport) = Viewport::read().filter(|v| !short_only || v.short()) else {
+        return;
+    };
+    let older = older_page(paging.base.get_untracked()).is_some();
+    let later = paging.next.with_untracked(Option::is_some);
+    match viewport.fetch_at(older, later) {
+        Some(Edge::Top) => load_older(app, session.clone(), model, paging),
+        Some(Edge::Bottom) => load_later(app, session.clone(), model, paging),
+        None => {}
+    }
 }
 
 /// Opens the view at its start: drops what is held, then fetches the
@@ -274,10 +324,19 @@ fn load(
             Way::Later => since,
         };
         match model.try_update(|m| merge(m, page, joined)) {
-            Some(true) => match way {
-                Way::Older(_) => _ = paging.base.try_update(|base| *base = (*base).min(since)),
-                Way::Later => _ = paging.next.try_set(more.then_some(resume)),
-            },
+            Some(true) => {
+                match way {
+                    Way::Older(_) => _ = paging.base.try_update(|base| *base = (*base).min(since)),
+                    Way::Later => _ = paging.next.try_set(more.then_some(resume)),
+                }
+                // Once the new rows are laid out: a page that does not
+                // fill the window fires no scroll event, so fetch on here.
+                request_animation_frame(move || {
+                    if current() {
+                        page_on(app, &session, model, paging, true);
+                    }
+                });
+            }
             // The session was read afresh: what was held is gone.
             Some(false) => open(app, &session, model, paging),
             None => {}
@@ -310,6 +369,50 @@ mod tests {
         assert_eq!(
             first_since(ThreadCursor(u64::MAX)),
             ThreadCursor(u64::MAX - 40)
+        );
+    }
+
+    fn viewport(y: f64, total: f64) -> Viewport {
+        Viewport {
+            y,
+            height: 800.0,
+            total,
+        }
+    }
+
+    #[test]
+    fn a_short_page_fetches_older_then_later() {
+        let short = viewport(0.0, 600.0);
+        assert!(short.short());
+        assert_eq!(short.fetch_at(true, true), Some(Edge::Top));
+        assert_eq!(short.fetch_at(false, true), Some(Edge::Bottom));
+        assert_eq!(
+            short.fetch_at(false, false),
+            None,
+            "the whole session is held"
+        );
+        assert!(!viewport(0.0, 1300.0).short(), "it scrolls");
+    }
+
+    #[test]
+    fn a_page_scrolling_less_than_the_edge_still_fetches_later() {
+        // Scrolled to its foot, which is under NEAR_EDGE down.
+        let page = viewport(300.0, 1100.0);
+        assert_eq!(page.fetch_at(false, true), Some(Edge::Bottom));
+        assert_eq!(page.fetch_at(true, true), Some(Edge::Top));
+    }
+
+    #[test]
+    fn a_page_fetches_only_near_an_end() {
+        let page = viewport(2000.0, 6000.0);
+        assert_eq!(page.fetch_at(true, true), None);
+        assert_eq!(
+            viewport(5000.0, 6000.0).fetch_at(true, true),
+            Some(Edge::Bottom)
+        );
+        assert_eq!(
+            viewport(100.0, 6000.0).fetch_at(true, true),
+            Some(Edge::Top)
         );
     }
 
