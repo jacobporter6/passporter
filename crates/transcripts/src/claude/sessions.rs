@@ -27,14 +27,19 @@ const MAX_BYTES: u64 = 1024 * 1024;
 
 /// The main-session transcripts under `projects`: regular `*.jsonl` files
 /// directly inside real (not symlinked) project directories, named by a
-/// valid session id that is not a subagent's (`agent-…`).
+/// valid session id that is not a subagent's (`agent-…`). A project
+/// directory that cannot be listed is skipped.
 pub(super) fn session_files(projects: &Path) -> Result<Vec<SessionFile>> {
     let mut found = Vec::new();
     for (dir, kind) in listing(projects)? {
         if !kind.is_dir() {
             continue;
         }
-        for (path, kind) in listing(&dir)? {
+        // An unreadable project costs only its own sessions.
+        let Ok(entries) = listing(&dir) else {
+            continue;
+        };
+        for (path, kind) in entries {
             if kind.is_file()
                 && session_of(&path).is_some()
                 && let Some(file) = SessionFile::stat(path)
@@ -102,10 +107,13 @@ fn head(mut reader: impl BufRead) -> io::Result<(Option<PathBuf>, Option<Timesta
     Ok((None, started))
 }
 
-/// The session a main transcript's file name carries.
+/// The session a main transcript's file name carries. A name starting
+/// with `-` carries none: the id ends up on a command line
+/// ([`resume_args`](crate::AgentAdapter::resume_args)), where it would
+/// read as a flag.
 fn session_of(path: &Path) -> Option<SessionId> {
     let stem = path.file_name()?.to_str()?.strip_suffix(".jsonl")?;
-    if stem.starts_with("agent-") {
+    if stem.starts_with("agent-") || stem.starts_with('-') {
         return None;
     }
     SessionId::new(stem).ok()
@@ -167,6 +175,10 @@ mod tests {
         write(&projects.join("-w/a/nested.jsonl"), "{}\n");
         write(&projects.join("-w/notes.txt"), "");
         write(&projects.join("-w/bad.name.jsonl"), "");
+        write(
+            &projects.join("-w/--dangerously-skip-permissions.jsonl"),
+            "{}\n",
+        );
         write(&projects.join("stray.jsonl"), "");
         write(&dir.path().join("elsewhere/-v/b.jsonl"), "{}\n");
         symlink(dir.path().join("elsewhere/-v"), projects.join("-v")).expect("symlink");
@@ -180,6 +192,37 @@ mod tests {
 
         let missing = ClaudeAdapter::new(dir.path().join("none"));
         assert_eq!(missing.session_files().expect("missing root"), []);
+    }
+
+    #[test]
+    fn a_dash_led_name_is_no_session() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("-w/--x.jsonl");
+        write(&path, "{\"cwd\":\"/w\"}\n");
+        let file = SessionFile::stat(path).expect("file");
+        let adapter = ClaudeAdapter::new(dir.path());
+        assert_eq!(adapter.session_files().expect("list"), []);
+        assert_eq!(adapter.describe(&file).expect("read"), None);
+    }
+
+    #[test]
+    fn an_unreadable_project_is_skipped() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        write(&dir.path().join(format!("-a/{ID}.jsonl")), "{}\n");
+        write(&dir.path().join(format!("-b/{ID}.jsonl")), "{}\n");
+        let locked = dir.path().join("-b");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod");
+        // Root reads it anyway: nothing to test then.
+        let readable = fs::read_dir(&locked).is_ok();
+        let files = ClaudeAdapter::new(dir.path()).session_files();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("chmod");
+        if readable {
+            return;
+        }
+        let files = files.expect("list");
+        assert_eq!(names(&files, dir.path()), [format!("-a/{ID}.jsonl")]);
     }
 
     #[test]

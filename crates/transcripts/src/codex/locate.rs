@@ -212,11 +212,13 @@ impl CodexLocator {
     }
 
     /// The rollouts in every `YYYY/MM/DD` directory, however old, newest
-    /// first.
+    /// first. A day directory that cannot be listed is skipped.
     pub(super) fn all_rollouts(&self) -> Result<Vec<PathBuf>> {
         let mut found = Vec::new();
         for day in self.days_upto(usize::MAX)? {
-            found.extend(rollouts(&day)?);
+            if let Ok(day) = rollouts(&day) {
+                found.extend(day);
+            }
         }
         Ok(found)
     }
