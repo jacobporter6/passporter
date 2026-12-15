@@ -49,12 +49,17 @@ pub(super) fn session_files(projects: &Path) -> Result<Vec<SessionFile>> {
 /// The session `file` holds: its id (the file name), the cwd of its first
 /// record that names one and the timestamp of its first record that has
 /// one, from at most [`MAX_LINES`] lines and [`MAX_BYTES`]. `None` when the
-/// file is not named as a main session.
+/// file is not named as a main session, or is gone (Claude Code prunes old
+/// transcripts).
 pub(super) fn describe(file: &SessionFile) -> Result<Option<PastSession>> {
     let Some(id) = session_of(&file.path) else {
         return Ok(None);
     };
-    let opened = File::open(&file.path).map_err(|e| Error::io("opening", &file.path, e))?;
+    let opened = match File::open(&file.path) {
+        Ok(opened) => opened,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(Error::io("opening", &file.path, err)),
+    };
     let (cwd, started) = head(BufReader::new(opened.take(MAX_BYTES)))
         .map_err(|e| Error::io("reading", &file.path, e))?;
     Ok(Some(PastSession {
@@ -107,21 +112,19 @@ fn session_of(path: &Path) -> Option<SessionId> {
 }
 
 /// The entries of `dir` with their type (symlinks not followed). A missing
-/// `dir` is empty.
+/// `dir` is empty; an entry that cannot be read is skipped.
 fn listing(dir: &Path) -> Result<Vec<(PathBuf, fs::FileType)>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(Error::io("listing", dir, err)),
     };
-    let mut found = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| Error::io("listing", dir, e))?;
-        if let Ok(kind) = entry.file_type() {
-            found.push((entry.path(), kind));
-        }
-    }
-    Ok(found)
+    Ok(entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            Some((entry.path(), entry.file_type().ok()?))
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -231,6 +234,17 @@ mod tests {
         let late = format!("{}{{\"cwd\":\"/w\"}}\n", "{}\n".repeat(MAX_LINES));
         assert_eq!(cwd_of(&late), None, "past the line cap");
         assert_eq!(cwd_of("{\"cwd\":\"/w\"}\n"), Some(PathBuf::from("/w")));
+    }
+
+    #[test]
+    fn a_vanished_file_describes_as_none() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("-w").join(format!("{ID}.jsonl"));
+        write(&path, "{\"cwd\":\"/w\"}\n");
+        let file = SessionFile::stat(path.clone()).expect("file");
+        fs::remove_file(&path).expect("remove");
+        let adapter = ClaudeAdapter::new(dir.path());
+        assert_eq!(adapter.describe(&file).expect("not an error"), None);
     }
 
     #[test]

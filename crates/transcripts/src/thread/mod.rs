@@ -353,6 +353,13 @@ impl Thread {
         }
     }
 
+    /// User and assistant messages the memory window dropped before
+    /// [`take_changed`](Self::take_changed) reported them, over the
+    /// thread's lifetime.
+    pub(crate) fn unseen_dropped(&self) -> u64 {
+        self.builder.store.unseen_dropped()
+    }
+
     pub(crate) fn note_oversized(&mut self, lines: usize) {
         self.builder.diagnostics.oversized_lines += lines as u64;
     }

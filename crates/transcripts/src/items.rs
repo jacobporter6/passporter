@@ -44,8 +44,9 @@ pub struct Harvested {
 /// read. Memory stays bounded by the thread's [`Window`](crate::Window), as
 /// for a live reader; the changes each line makes are drained before the
 /// next line is read, so the window drops only messages already passed on,
-/// unless a single line alone outgrows it (counted in the result's
-/// `skipped` under [`LOST_TO_WINDOW`]).
+/// unless a single line alone outgrows it (the user and assistant messages
+/// lost that way are counted in the result's `skipped` under
+/// [`LOST_TO_WINDOW`]).
 ///
 /// Returns what was skipped, as a reader would count it.
 pub fn each_item(
@@ -54,42 +55,39 @@ pub fn each_item(
     max_bytes: u64,
     sink: impl FnMut(Harvested),
 ) -> Result<Diagnostics> {
+    harvest_thread(adapter.thread(), path, max_bytes, sink)
+}
+
+/// [`each_item`] with the thread it parses into.
+fn harvest_thread(
+    thread: Thread,
+    path: &Path,
+    max_bytes: u64,
+    sink: impl FnMut(Harvested),
+) -> Result<Diagnostics> {
     let mut tailer = Tailer::new(path).with_end(max_bytes);
-    let mut harvest = Harvest {
-        thread: adapter.thread(),
-        sink,
-        lost: 0,
-    };
+    let mut harvest = Harvest { thread, sink };
     let poll = tailer.poll(&mut harvest)?;
     harvest.thread.note_oversized(poll.oversized);
     let mut diagnostics = harvest.thread.diagnostics().clone();
-    for _ in 0..harvest.lost {
-        diagnostics.skip(LOST_TO_WINDOW);
-    }
+    diagnostics.skip_n(LOST_TO_WINDOW, harvest.thread.unseen_dropped());
     Ok(diagnostics)
 }
 
-/// The [`Diagnostics::skipped`] key counting items the memory window
-/// dropped before [`each_item`] could pass them on.
+/// The [`Diagnostics::skipped`] key counting user and assistant messages
+/// the memory window dropped before [`each_item`] could pass them on.
 pub const LOST_TO_WINDOW: &str = "lost to window";
 
 /// Feeds lines into a thread and passes on each new message.
 struct Harvest<F> {
     thread: Thread,
     sink: F,
-    /// Items dropped before they were seen.
-    lost: u64,
 }
 
 impl<F: FnMut(Harvested)> LineSink for Harvest<F> {
     fn line(&mut self, line: &[u8]) {
         let before = self.thread.last_cursor();
         self.thread.ingest(line);
-        self.lost += self
-            .thread
-            .first_cursor()
-            .0
-            .saturating_sub(before.0.saturating_add(1));
         // Messages are complete when pushed and never updated: only new
         // cursors can be messages not yet passed on.
         for cursor in self.thread.take_changed() {
@@ -120,6 +118,7 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::Window;
     use crate::claude::ClaudeAdapter;
     use crate::codex::CodexAdapter;
 
@@ -147,6 +146,13 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    fn small_window(max_items: usize) -> Thread {
+        ClaudeAdapter::new("/p").thread().with_window(Window {
+            max_items,
+            ..Window::default()
+        })
     }
 
     fn harvest(adapter: &dyn AgentAdapter, path: &Path, max_bytes: u64) -> Vec<Harvested> {
@@ -206,5 +212,49 @@ mod tests {
         assert_eq!(texts(cut), ["one"]);
         assert_eq!(texts(u64::MAX), ["one", "two"]);
         assert_eq!(texts(0), Vec::<String>::new());
+    }
+
+    #[test]
+    fn counts_messages_a_single_line_pushes_out_of_the_window() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("t.jsonl");
+        let blocks: Vec<String> = (0..6)
+            .map(|i| format!("{{\"type\":\"text\",\"text\":\"m{i}\"}}"))
+            .collect();
+        let line = format!(
+            "{{\"type\":\"assistant\",\"message\":{{\"content\":[{}]}}}}\n",
+            blocks.join(",")
+        );
+        fs::write(&path, line).expect("write");
+
+        let mut found = Vec::new();
+        let diagnostics =
+            harvest_thread(small_window(4), &path, u64::MAX, |h| found.push(h.text)).expect("read");
+        let texts: Vec<_> = (0..6).map(|i| format!("m{i}")).collect();
+        let lost = diagnostics
+            .skipped
+            .get(LOST_TO_WINDOW)
+            .copied()
+            .unwrap_or(0);
+        // The fifth push trims the window of four to three; the sixth fits.
+        assert_eq!(lost, 2, "six items in a window of four");
+        assert_eq!(found, texts[2..], "the held tail is passed on");
+    }
+
+    #[test]
+    fn many_lines_under_a_small_window_lose_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("t.jsonl");
+        let lines = (0..10)
+            .map(|i| format!("{{\"type\":\"user\",\"message\":{{\"content\":\"u{i}\"}}}}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&path, lines + "\n").expect("write");
+
+        let mut found = Vec::new();
+        let diagnostics =
+            harvest_thread(small_window(2), &path, u64::MAX, |h| found.push(h.text)).expect("read");
+        assert!(!diagnostics.skipped.contains_key(LOST_TO_WINDOW));
+        assert_eq!(found, (0..10).map(|i| format!("u{i}")).collect::<Vec<_>>());
     }
 }
