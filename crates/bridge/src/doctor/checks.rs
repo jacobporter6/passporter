@@ -11,6 +11,8 @@ use std::time::{Duration, SystemTime};
 use herdr::Herdr;
 use tokio::net::TcpStream;
 
+#[cfg(test)]
+use super::Status;
 use super::{Check, Finding, UnitState, printable, shell_quote};
 use crate::Transport;
 use crate::config::{Config, ConfigError, is_private_mode as is_private};
@@ -443,6 +445,112 @@ pub(super) fn auth(config: &Config) -> Finding {
     }
 }
 
+/// The `[history]` index: where it is, its size, when a sync last wrote
+/// it, and whether this build's SQLite has FTS5. Reads metadata only: the
+/// index itself is never opened (opening may rebuild it).
+pub(super) fn history(config: &Config, now: SystemTime) -> Finding {
+    const CHECK: Check = Check::History;
+    if !config.history.enabled {
+        return Finding::off(
+            CHECK,
+            "[history] enabled = false: no past-session search or resume",
+            "remove enabled = false from [history] to index past sessions",
+        );
+    }
+    if !fts5_available() {
+        return Finding::fail(
+            CHECK,
+            "this build's SQLite has no FTS5: the bridge cannot index past sessions",
+            "build passporter with rusqlite's bundled SQLite (the workspace default)",
+        );
+    }
+    let path = &config.history.index;
+    let meta = match fs::metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Finding::ok(
+                CHECK,
+                format!(
+                    "{} not built yet (the bridge builds it on start); FTS5 available",
+                    path.display()
+                ),
+            );
+        }
+        Err(error) => {
+            return Finding::fail(
+                CHECK,
+                format!("cannot inspect {}: {error}", path.display()),
+                "run doctor as the user the bridge runs as",
+            );
+        }
+        Ok(meta) => meta,
+    };
+    if !meta.is_file() {
+        return Finding::fail(
+            CHECK,
+            format!("{} is not a file", path.display()),
+            format!(
+                "move it aside ({}): the index is a cache, rebuilt on start",
+                shell_quote(path)
+            ),
+        );
+    }
+    // A sync writes the write-ahead log first; it is checkpointed later.
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let wal = fs::metadata(PathBuf::from(wal)).ok();
+    let size = meta.len() + wal.as_ref().map_or(0, Metadata::len);
+    let written = [Some(&meta), wal.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|meta| meta.modified().ok())
+        .max();
+    let written = written.map_or_else(
+        || "never written".to_owned(),
+        |at| {
+            format!(
+                "last written {} ago",
+                ago(now.duration_since(at).unwrap_or_default())
+            )
+        },
+    );
+    Finding::ok(
+        CHECK,
+        format!(
+            "{} is {}, {written}; FTS5 available",
+            path.display(),
+            size_text(size)
+        ),
+    )
+}
+
+/// Whether this build's SQLite can make an FTS5 table (tried in memory).
+fn fts5_available() -> bool {
+    rusqlite::Connection::open_in_memory()
+        .and_then(|conn| conn.execute_batch("CREATE VIRTUAL TABLE temp.probe USING fts5(text)"))
+        .is_ok()
+}
+
+/// `bytes` in KiB or MiB.
+fn size_text(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    if bytes < KIB * KIB {
+        format!("{} KiB", bytes.div_ceil(KIB))
+    } else {
+        format!("{} MiB", bytes.div_ceil(KIB * KIB))
+    }
+}
+
+/// `elapsed` in seconds, minutes, hours or days.
+fn ago(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    match secs {
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{} min", secs / 60),
+        3600..172_800 => format!("{} h", secs / 3600),
+        _ => format!("{} days", secs / 86_400),
+    }
+}
+
 /// herdr answers a ping on the socket the bridge under the systemd unit
 /// would use: `herdr_socket`, else herdr's default session socket. The
 /// unit has no `HERDR_SOCKET_PATH` (herdr sets it only inside its panes), so
@@ -562,5 +670,57 @@ pub(super) fn push(config: &Config) -> Finding {
             };
             Finding::fail(CHECK, error.to_string(), hint)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(text: &str) -> Config {
+        Config::parse(text).expect("parses")
+    }
+
+    #[test]
+    fn history_reports_the_index_without_opening_it() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let index = dir.path().join("history.sqlite");
+        let enabled = config(&format!("[history]\nindex = \"{}\"", index.display()));
+        let now = SystemTime::now();
+
+        let missing = history(&enabled, now);
+        assert_eq!(missing.status, Status::Ok, "{missing:?}");
+        assert!(missing.detail.contains("not built yet"), "{missing:?}");
+        assert!(missing.detail.contains("FTS5 available"), "{missing:?}");
+        assert!(!index.exists(), "doctor creates nothing");
+
+        fs::write(&index, vec![0; 3000]).expect("write");
+        fs::File::options()
+            .write(true)
+            .open(&index)
+            .and_then(|file| file.set_modified(now - Duration::from_secs(150)))
+            .expect("mtime");
+        let built = history(&enabled, now);
+        assert_eq!(built.status, Status::Ok, "{built:?}");
+        assert!(built.detail.contains("is 3 KiB"), "{built:?}");
+        assert!(built.detail.contains("last written 2 min ago"), "{built:?}");
+        assert_eq!(fs::read(&index).expect("read").len(), 3000, "untouched");
+
+        fs::remove_file(&index).expect("rm");
+        fs::create_dir(&index).expect("dir");
+        assert_eq!(history(&enabled, now).status, Status::Fail);
+
+        let off = history(&config("[history]\nenabled = false"), now);
+        assert_eq!(off.status, Status::Off, "{off:?}");
+    }
+
+    #[test]
+    fn sizes_and_ages_read_well() {
+        assert_eq!(size_text(0), "0 KiB");
+        assert_eq!(size_text(1025), "2 KiB");
+        assert_eq!(size_text(5 * 1024 * 1024), "5 MiB");
+        assert_eq!(ago(Duration::from_secs(5)), "5 s");
+        assert_eq!(ago(Duration::from_secs(7200)), "2 h");
+        assert_eq!(ago(Duration::from_hours(72)), "3 days");
     }
 }
