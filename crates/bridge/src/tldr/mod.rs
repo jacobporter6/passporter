@@ -1879,14 +1879,14 @@ fn arrived_finished(statuses: &HashMap<AgentId, AgentStatus>, event: &AgentEvent
     }
 }
 
-/// Tracks the status of each agent that may have a transcript (Claude or
-/// Codex, see [`has_transcript`]) through `event` and returns the
-/// agents that just finished a turn: went from working or blocked to idle
-/// or done. A snapshot is compared with the statuses it replaces, so
-/// turns that finished while the watcher lagged are still caught; the
-/// first snapshot only records statuses, so a restart does not summarize
-/// every idle agent (they get a backfilled headline instead, see
-/// [`arrived_finished`]).
+/// Tracks the status of each agent that may have a transcript (a kind
+/// with a configured adapter, see [`has_transcript`]) through `event` and
+/// returns the agents that just finished a turn: went from working or
+/// blocked to idle or done. A snapshot is compared with the statuses it
+/// replaces, so turns that finished while the watcher lagged are still
+/// caught; the first snapshot only records statuses, so a restart does
+/// not summarize every idle agent (they get a backfilled headline
+/// instead, see [`arrived_finished`]).
 fn finished_turns(
     statuses: &mut HashMap<AgentId, AgentStatus>,
     event: &AgentEvent,
