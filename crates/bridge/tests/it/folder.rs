@@ -37,7 +37,7 @@ impl Folder {
         fs::create_dir_all(tmp.path().join("repo")).expect("repo");
         let cwd = tmp.path().join(cwd);
         let projects = tmp.path().join("projects");
-        let project = projects.join(transcripts::project_slug(&cwd));
+        let project = projects.join(transcripts::claude::project_slug(&cwd));
         fs::create_dir_all(&project).expect("project dir");
         prepare(&project);
         let bridge = Bridge::start_with(CuttableHerdr::new(), |settings| {

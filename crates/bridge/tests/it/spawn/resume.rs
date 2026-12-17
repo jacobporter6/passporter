@@ -60,7 +60,7 @@ async fn resumable(opts: Opts) -> Fixture {
     let web = base.join("repos/web");
     write_old(
         &projects
-            .join(transcripts::project_slug(&web))
+            .join(transcripts::claude::project_slug(&web))
             .join(format!("{CLAUDE_ID}.jsonl")),
         &[
             json!({"type": "user", "cwd": web, "timestamp": "2026-11-08T13:45:33.000Z",

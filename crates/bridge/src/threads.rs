@@ -902,7 +902,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let cwd = tmp.path().join("repo");
         let projects = tmp.path().join("projects");
-        let project = projects.join(transcripts::project_slug(&cwd));
+        let project = projects.join(transcripts::claude::project_slug(&cwd));
         std::fs::create_dir_all(&project).expect("project dir");
         let transcript = project.join(format!("{SESSION}.jsonl"));
         let user = |text: &str| serde_json::json!({"type": "user", "message": {"content": text}});
@@ -955,7 +955,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let cwd = tmp.path().join("repo");
         let projects = tmp.path().join("projects");
-        let project = projects.join(transcripts::project_slug(&cwd));
+        let project = projects.join(transcripts::claude::project_slug(&cwd));
         std::fs::create_dir_all(&project).expect("project dir");
         let transcript = project.join(format!("{SESSION}.jsonl"));
         let user = |text: &str| serde_json::json!({"type": "user", "message": {"content": text}});

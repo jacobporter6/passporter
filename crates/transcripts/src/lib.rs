@@ -67,8 +67,6 @@ mod time;
 pub use adapter::{
     Adapters, AgentAdapter, LiveLookup, LiveWant, Located, PastSession, SessionFile,
 };
-// Kept at the root: bridge test fixtures build Claude project paths with it.
-pub use claude::project_slug;
 pub use diagnostics::{Diagnostics, INVALID_JSON, NO_TYPE, OTHER};
 pub use error::{Error, Result};
 pub use items::{Harvested, LOST_TO_WINDOW, Role, each_item};
