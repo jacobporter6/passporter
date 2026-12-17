@@ -80,32 +80,37 @@ const fn step(changed: bool, arrived: bool, at_end: bool) -> Step {
     }
 }
 
+/// Whether a page follows its end before the user first scrolls: one
+/// opened at its end does, one opened `above` it (at a search hit) does
+/// not, so its first load stays where it opened.
+const fn follows_at_first(above: bool) -> bool {
+    !above
+}
+
 impl FollowBottom {
     /// Starts tracking the page's scroll position for this component's
     /// lifetime.
     #[must_use]
     pub fn new() -> Self {
-        Self::track(None)
+        Self::track(None, false)
     }
 
     /// Like [`Self::new`], noting arrivals out of view in `missed` (and
     /// clearing it when the user reaches the end).
     #[must_use]
     pub fn noting(missed: Missed) -> Self {
-        Self::track(Some(missed))
+        Self::track(Some(missed), false)
     }
 
     /// Like [`Self::new`], but off until the user first reaches the end:
     /// for a page opened at a point above it.
     #[must_use]
     pub fn from_above() -> Self {
-        let follow = Self::track(None);
-        follow.stick.set_value(false);
-        follow
+        Self::track(None, true)
     }
 
-    fn track(missed: Option<Missed>) -> Self {
-        let stick = StoredValue::new(true);
+    fn track(missed: Option<Missed>, above: bool) -> Self {
+        let stick = StoredValue::new(follows_at_first(above));
         let handle = window_event_listener(leptos::ev::scroll, move |_| {
             let bottom = at_bottom();
             stick.set_value(bottom);
@@ -186,7 +191,7 @@ pub fn scroll_to_bottom() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Missed, Step, step};
+    use super::{Missed, Step, follows_at_first, step};
 
     #[test]
     fn changes_scroll_at_the_end_and_note_news_above() {
@@ -197,6 +202,15 @@ mod tests {
         assert_eq!(step(true, false, false), Step::Stay);
         assert_eq!(step(false, false, true), Step::Stay);
         assert_eq!(step(false, true, false), Step::Stay);
+    }
+
+    #[test]
+    fn a_page_opened_above_stays_at_its_first_load() {
+        // A search hit's view: its first page does not jump to the end.
+        assert_eq!(step(true, false, follows_at_first(true)), Step::Stay);
+        assert_eq!(step(true, true, follows_at_first(true)), Step::Note);
+        // A live thread opened at its end follows it.
+        assert_eq!(step(true, false, follows_at_first(false)), Step::Scroll);
     }
 
     #[test]
