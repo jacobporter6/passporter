@@ -7,18 +7,25 @@
 //! little before it ([`first_since`]), then fetches older pages as the
 //! user scrolls up ([`older_page`]) and later ones as they scroll down (or
 //! at once, while the page is too short to scroll);
-//! everything held is shown. "From the start" opens it again at the
-//! first item.
+//! everything held is shown. A page that fails to load says so where it
+//! would have gone, with a Retry for just that page. "From the start"
+//! opens it again at the first item. Resume starts the session again ([`super::resume`], through
+//! the extras module) and opens its agent.
 
+use js_sys::Array;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use protocol::{SessionRef, ThreadCursor, ThreadPage};
 
+use super::resume::Said;
+use super::resume_note;
 use crate::agent::model::ThreadModel;
 use crate::agent::thread::{BodyUi, Layout, ThreadBody};
+use crate::extras::page::Exports;
 use crate::nav::use_nav;
 use crate::routes::AppRoute;
 use crate::session;
+use crate::ui::follow::FollowBottom;
 use crate::ui::{AppState, NotFound, PageHeader, use_app};
 
 /// Items fetched before the cursor a view opens at, for context.
@@ -70,6 +77,35 @@ enum Way {
     Later,
 }
 
+impl Way {
+    /// The end of the page this way's page goes at.
+    const fn edge(self) -> Edge {
+        match self {
+            Self::Older(_) => Edge::Top,
+            Self::Later => Edge::Bottom,
+        }
+    }
+}
+
+/// A page fetch that failed: what to fetch again, and why it failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Failed {
+    /// Where the page starts.
+    since: ThreadCursor,
+    /// Which way it goes.
+    way: Way,
+    /// Why it failed.
+    message: String,
+}
+
+impl Failed {
+    /// What its Retry fetches: the same page, from the same cursor, the
+    /// same way, leaving what is held as it is.
+    const fn retry(&self) -> (ThreadCursor, Way) {
+        (self.since, self.way)
+    }
+}
+
 /// Where the view's fetching is.
 #[derive(Debug, Clone, Copy)]
 struct Paging {
@@ -79,10 +115,11 @@ struct Paging {
     base: RwSignal<ThreadCursor>,
     /// Where the next later page starts, while the bridge has more.
     next: RwSignal<Option<ThreadCursor>>,
-    /// A fetch is out.
+    /// A fetch is out, or its page is still being laid out (and may lead
+    /// to the next).
     loading: RwSignal<bool>,
-    /// Why the last fetch failed.
-    error: RwSignal<Option<String>>,
+    /// The last fetch, if it failed: no other starts until it is retried.
+    failed: RwSignal<Option<Failed>>,
     /// Bumped when the view opens again: an older load's pages are dropped.
     opening: StoredValue<u32>,
 }
@@ -97,7 +134,7 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
         base: RwSignal::new(first_since(cursor)),
         next: RwSignal::new(None),
         loading: RwSignal::new(false),
-        error: RwSignal::new(None),
+        failed: RwSignal::new(None),
         opening: StoredValue::new(0),
     };
     // Back to the search it came from, with its words. Tracked: the
@@ -123,25 +160,35 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
             open(app, &session, model, paging);
         }
     };
-    let retry = {
+    let failed_at = {
         let session = session.clone();
-        move |_| open(app, &session, model, paging)
+        move |edge| failure(app, &session, model, paging, edge)
     };
     let ui = BodyUi::new();
     let layout = Signal::stored(Layout {
         busy: false,
         summarising: false,
     });
+    // A failed fetch is not the loading done: the body waits for its
+    // Retry before it settles or stands in the nearest item.
+    let loading =
+        Signal::derive(move || !done(paging.loading.get(), paging.failed.with(Option::is_some)));
     let model = Signal::from(model);
-    let at_end = Signal::stored(false);
+    // Opened at the hit: the body's newest turn moves along only once the
+    // user reads at the end. Nothing streams in, so nothing is followed.
+    let follow = FollowBottom::from_above();
+    let at_end = Signal::derive(move || follow.at_end());
     // Keyed by where it opens: "From the start" draws it afresh.
     let body = move || {
         let at = start.get();
-        view! { <ThreadBody model=model layout=layout ui=ui at_end=at_end start_at=at whole=true /> }
+        view! {
+            <ThreadBody model=model layout=layout ui=ui at_end=at_end start_at=at whole=true loading=loading />
+        }
     };
+    let said = RwSignal::new(None::<Said>);
     let note = move || {
-        if let Some(message) = paging.error.get() {
-            return Some(format!("Couldn't load the session: {message}"));
+        if paging.failed.with(Option::is_some) {
+            return None;
         }
         if paging.loading.get() {
             Some("Loading…".to_owned())
@@ -154,7 +201,7 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
     view! {
         <section class="page page-history-session">
             <PageHeader title=title subtitle=subtitle back=back>
-                // The session's actions; Resume belongs here too.
+                <ResumeButton session=session said=said />
                 <button
                     type="button"
                     class="button button-secondary button-small"
@@ -165,19 +212,88 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
                 </button>
             </PageHeader>
             <div class="thread history-thread" aria-busy=move || paging.loading.get().to_string()>
+                {move || said.get().map(resume_note)}
                 {move || note().map(|text| view! { <p class="thread-note" role="status">{text}</p> })}
-                <button
-                    type="button"
-                    class="button button-secondary button-small show-earlier"
-                    hidden=move || paging.error.with(Option::is_none)
-                    on:click=retry
-                >
-                    "Retry"
-                </button>
+                {
+                    let failed_at = failed_at.clone();
+                    move || failed_at(Edge::Top)
+                }
                 {body}
+                {move || failed_at(Edge::Bottom)}
             </div>
         </section>
     }
+}
+
+/// Resume, in the header: has the extras module start the session again
+/// and open its agent ([`super::resume::run_named`]), or say why not in
+/// `said`. Busy until the agent is open.
+#[component]
+fn ResumeButton(session: SessionRef, said: RwSignal<Option<Said>>) -> impl IntoView {
+    let exports = Exports::current();
+    let busy = RwSignal::new(false);
+    let on_click = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        said.set(None);
+        let args = Array::of2(
+            &session.kind.as_str().into(),
+            &session.id.to_string().into(),
+        );
+        spawn_local(async move {
+            let shown = match exports.call("extras_resume", &args).await {
+                Ok(answer) => Said::from_js(&answer),
+                Err(_) => Some(Said::plain(
+                    "Resume didn't load. Check the connection and try again.".to_owned(),
+                )),
+            };
+            let _ = busy.try_set(false);
+            let _ = said.try_set(shown);
+        });
+    };
+    view! {
+        <button
+            type="button"
+            class="button button-small"
+            disabled=move || busy.get()
+            on:click=on_click
+        >
+            {move || if busy.get() { "Resuming…" } else { "Resume" }}
+        </button>
+    }
+}
+
+/// The failed fetch's error at `edge`, if it failed there, with a Retry
+/// that fetches just that page again, keeping what is held.
+fn failure(
+    app: AppState,
+    session: &SessionRef,
+    model: RwSignal<ThreadModel>,
+    paging: Paging,
+    edge: Edge,
+) -> Option<impl IntoView + use<>> {
+    let failed = paging
+        .failed
+        .get()
+        .filter(|failed| failed.way.edge() == edge)?;
+    let session = session.clone();
+    let retry = move |_| {
+        if let Some((since, way)) = paging
+            .failed
+            .with_untracked(|f| f.as_ref().map(Failed::retry))
+        {
+            paging.failed.set(None);
+            load(app, session.clone(), model, paging, since, way);
+        }
+    };
+    Some(view! {
+        <div class="inline-error" role="alert">
+            <span>{format!("Couldn't load the session: {}", failed.message)}</span>
+            <button type="button" class="button button-secondary button-small" on:click=retry>"Retry"</button>
+        </div>
+    })
 }
 
 /// An end of the page to fetch the next page at.
@@ -260,13 +376,22 @@ fn open(app: AppState, session: &SessionRef, model: RwSignal<ThreadModel>, pagin
     model.set(ThreadModel::default());
     paging.base.set(base);
     paging.next.set(None);
-    paging.error.set(None);
+    paging.failed.set(None);
     load(app, session.clone(), model, paging, base, Way::Later);
 }
 
 /// Whether a fetch may start: none is out and the last did not fail.
 fn idle(paging: Paging) -> bool {
-    !paging.loading.get_untracked() && paging.error.get_untracked().is_none()
+    done(
+        paging.loading.get_untracked(),
+        paging.failed.with_untracked(Option::is_some),
+    )
+}
+
+/// Whether the fetching is done, given whether a fetch is `loading` and
+/// whether the last `failed`: a failure waits for its Retry, so it is not.
+const fn done(loading: bool, failed: bool) -> bool {
+    !loading && !failed
 }
 
 /// Fetches the page before what is held, unless the start is held.
@@ -284,7 +409,9 @@ fn load_later(app: AppState, session: SessionRef, model: RwSignal<ThreadModel>, 
 }
 
 /// Fetches one page from `since`, `way`. It is dropped once the view
-/// opens again; a page in a new numbering opens it again.
+/// opens again; a page in a new numbering opens it again. `loading` holds
+/// until its page is laid out and the next fetch, if any, is out; a
+/// failure is kept for its Retry.
 fn load(
     app: AppState,
     session: SessionRef,
@@ -307,11 +434,16 @@ fn load(
         if !current() {
             return;
         }
-        let _ = paging.loading.try_set(false);
         let page = match result {
             Ok(page) => page,
             Err(e) => {
-                let _ = paging.error.try_set(Some(e.to_string()));
+                let message = e.to_string();
+                let _ = paging.failed.try_set(Some(Failed {
+                    since,
+                    way,
+                    message,
+                }));
+                let _ = paging.loading.try_set(false);
                 return;
             }
         };
@@ -332,14 +464,14 @@ fn load(
                 // Once the new rows are laid out: a page that does not
                 // fill the window fires no scroll event, so fetch on here.
                 request_animation_frame(move || {
-                    if current() {
+                    if current() && paging.loading.try_set(false).is_none() {
                         page_on(app, &session, model, paging, true);
                     }
                 });
             }
             // The session was read afresh: what was held is gone.
             Some(false) => open(app, &session, model, paging),
-            None => {}
+            None => _ = paging.loading.try_set(false),
         }
     });
 }
@@ -414,6 +546,39 @@ mod tests {
             viewport(100.0, 6000.0).fetch_at(true, true),
             Some(Edge::Top)
         );
+    }
+
+    #[test]
+    fn a_failed_page_is_not_the_loading_done() {
+        assert!(done(false, false), "loaded");
+        assert!(!done(true, false), "a fetch is out");
+        assert!(
+            !done(false, true),
+            "a fetch failed: no other starts, nothing settles"
+        );
+        assert!(!done(true, true));
+    }
+
+    #[test]
+    fn a_retry_fetches_the_failed_page_again() {
+        let older = Failed {
+            since: ThreadCursor(140),
+            way: Way::Older(60),
+            message: "offline".into(),
+        };
+        assert_eq!(older.retry(), (ThreadCursor(140), Way::Older(60)));
+        let later = Failed {
+            since: ThreadCursor(400),
+            way: Way::Later,
+            message: "offline".into(),
+        };
+        assert_eq!(later.retry(), (ThreadCursor(400), Way::Later));
+    }
+
+    #[test]
+    fn a_failed_page_says_so_where_it_would_go() {
+        assert_eq!(Way::Older(60).edge(), Edge::Top);
+        assert_eq!(Way::Later.edge(), Edge::Bottom);
     }
 
     #[test]

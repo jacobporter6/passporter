@@ -21,6 +21,7 @@ use js_sys::{Array, Object, Promise};
 use leptos::html::Div;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use protocol::SessionId;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, future_to_promise};
@@ -28,6 +29,7 @@ use web_sys::HtmlElement;
 
 use super::{Ask, Surface};
 use crate::api::{BearerToken, TokenSource};
+use crate::history::resume::live_agent;
 use crate::lazy::{self, LazyModule, Showings};
 use crate::live::{Live, use_live};
 use crate::nav::{Nav, use_nav};
@@ -313,6 +315,13 @@ fn answer(ctx: &Ctx, ask: Ask, a: JsValue, b: JsValue) -> JsValue {
             }
             JsValue::UNDEFINED
         }
+        Ask::LiveAgent => SessionId::new(text)
+            .ok()
+            .and_then(|session| {
+                live.agents
+                    .with_untracked(|all| live_agent(&session, all.iter().map(|a| &a.id)))
+            })
+            .map_or(JsValue::UNDEFINED, |id| id.to_string().into()),
         Ask::OpenAgent
         | Ask::Forget
         | Ask::ClearSnapshots

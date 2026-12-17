@@ -80,9 +80,11 @@ impl BodyUi {
 /// back to it, its turn opens and its row scrolls into view once. The host
 /// still owns following the end: it should follow only once the user has
 /// reached it ([`FollowBottom::from_above`](crate::ui::follow::FollowBottom::from_above)).
-/// Until the target is revealed the newest turn stays the open one, as
-/// pages load. A target older than the history the bridge keeps gets a
-/// notice instead.
+/// Until the view settles (the target revealed and `loading` done) the
+/// newest turn stays the open one, as pages load. With no item at or
+/// after `start_at` once loading is done (a cursor past the end, a
+/// renumbered thread), the nearest item, the last held, stands in for it.
+/// A target older than the history the bridge keeps gets a notice instead.
 ///
 /// With `whole` (a read-only view that pages by itself), every item held
 /// is shown, so pages the host loads before the target show too.
@@ -99,10 +101,19 @@ pub(crate) fn ThreadBody(
     #[prop(optional)] tldr: Option<TldrSlot>,
     #[prop(optional)] start_at: Option<ThreadCursor>,
     #[prop(optional)] whole: bool,
+    /// The host is not done fetching pages of the thread (with
+    /// `start_at`): a fetch is out, or one failed and waits for a retry.
+    #[prop(optional, into)]
+    loading: Signal<bool>,
 ) -> impl IntoView {
     let full = use_app().full_transcripts;
-    // Whether the view has settled: nothing to reveal, or revealed.
+    // Whether the target was revealed (or there is none to reveal).
     let revealed = RwSignal::new(start_at.is_none());
+    // Whether the view has settled: revealed with the loading done. Once
+    // settled it stays so, as pages load on scrolling.
+    let settled = Memo::new(move |was: Option<&bool>| {
+        settles(was.copied().unwrap_or(false), revealed.get(), loading.get())
+    });
     let shown = RwSignal::new(WINDOW);
     let links: LinkPrompt = RwSignal::new(None);
 
@@ -141,18 +152,15 @@ pub(crate) fn ThreadBody(
             previous.copied().flatten(),
             newest,
             at_end.get(),
-            revealed.get(),
+            settled.get(),
         )
     });
-    // The item shown for `start_at`: the first at or after it.
+    // The item shown for `start_at`: the first at or after it, else the
+    // nearest once loading is done.
     let target = Memo::new(move |_| {
         let at = start_at?;
-        items.with(|items| {
-            items
-                .iter()
-                .find(|item| item.cursor >= at)
-                .map(|item| (item.cursor, item.turn))
-        })
+        let done = !loading.get();
+        items.with(|items| nearest(items, at, done))
     });
     let ctx = RowCtx {
         links,
@@ -164,7 +172,7 @@ pub(crate) fn ThreadBody(
         target: Memo::new(move |_| target.get().map(|(cursor, _)| cursor)),
     };
     if start_at.is_some() {
-        reveal_once(ctx, target, revealed);
+        reveal_once(ctx, target, revealed, loading);
     }
     let gone = move || before_kept(start_at, model.with(ThreadModel::truncated_before));
     let row = move |line: Line| thread_row(line, ctx);
@@ -196,19 +204,48 @@ const fn window_limit(whole: bool, shown: usize) -> usize {
     if whole { usize::MAX } else { shown }
 }
 
+/// The item a view opened at `at` shows for it, as its cursor and turn:
+/// the first at or after `at`, else, once the host's loading is `done`,
+/// the nearest held (the last: no later one came). `None` while one may
+/// still come, or with nothing held.
+fn nearest(
+    items: &[ThreadItem],
+    at: ThreadCursor,
+    done: bool,
+) -> Option<(ThreadCursor, TurnIndex)> {
+    items
+        .iter()
+        .find(|item| item.cursor >= at)
+        .or_else(|| items.last().filter(|_| done))
+        .map(|item| (item.cursor, item.turn))
+}
+
+/// Whether a view has settled, given whether it `was`: once its target is
+/// `revealed` and the host is no longer `loading`, and from then on.
+const fn settles(was: bool, revealed: bool, loading: bool) -> bool {
+    was || (revealed && !loading)
+}
+
 /// Once `target` (the row's cursor and turn) is shown: opens its turn,
-/// scrolls its row into view and sets `revealed`.
+/// scrolls its row into view and sets `revealed`. With nothing held once
+/// `loading` is done, there is nothing to reveal: it sets `revealed` all
+/// the same.
 fn reveal_once(
     ctx: RowCtx,
     target: Memo<Option<(ThreadCursor, TurnIndex)>>,
     revealed: RwSignal<bool>,
+    loading: Signal<bool>,
 ) {
     Effect::new(move |done: Option<bool>| {
         if done == Some(true) {
             return true;
         }
         let Some((_, turn)) = target.get() else {
-            return false;
+            let empty = !loading.get();
+            if empty {
+                revealed.set(true);
+            }
+            return empty;
         };
         if !ctx.folds.with_value(|f| f.opened.contains(&turn)) {
             ctx.toggle(turn);
@@ -402,7 +439,9 @@ fn thread_row(line: Line, ctx: RowCtx) -> AnyView {
 mod tests {
     use protocol::TurnIndex;
 
-    use super::{hold_open_turn, window_limit};
+    use protocol::{ThreadContent, ThreadCursor, ThreadItem};
+
+    use super::{hold_open_turn, nearest, settles, window_limit};
 
     #[test]
     fn a_whole_thread_shows_every_item_held() {
@@ -444,5 +483,66 @@ mod tests {
             t(7),
             "settled and reading above: held"
         );
+    }
+
+    #[test]
+    fn a_view_settles_once_the_loading_is_done() {
+        // The hit's page is in, later pages still load.
+        assert!(!settles(false, true, true), "revealed but loading");
+        assert!(!settles(false, false, false), "not revealed");
+        assert!(settles(false, true, false), "revealed and loaded");
+        assert!(settles(true, true, true), "a page loaded on scroll");
+    }
+
+    #[test]
+    fn a_view_held_while_loading_opens_the_newest_turn() {
+        let t = |n| Some(TurnIndex(n));
+        // Revealed on the first page; the next pages hold turns 4 and 9.
+        let loading = settles(false, true, true);
+        let first = hold_open_turn(None, t(3), false, loading);
+        let second = hold_open_turn(first, t(4), false, loading);
+        let third = hold_open_turn(second, t(9), false, loading);
+        assert_eq!(third, t(9), "not stuck at the early turn");
+        // The loading done: settled on the newest turn, held from then on.
+        let settled = settles(loading, true, false);
+        let fourth = hold_open_turn(third, t(9), false, settled);
+        assert_eq!(hold_open_turn(fourth, t(12), false, settled), t(9));
+    }
+
+    fn item(cursor: u64, turn: u32) -> ThreadItem {
+        ThreadItem {
+            cursor: ThreadCursor(cursor),
+            turn: TurnIndex(turn),
+            rev: 1,
+            at: None,
+            content: ThreadContent::Assistant { text: "x".into() },
+        }
+    }
+
+    #[test]
+    fn a_target_is_the_first_item_at_or_after_the_cursor() {
+        let items = [item(3, 1), item(8, 2), item(12, 3)];
+        let found = Some((ThreadCursor(8), TurnIndex(2)));
+        assert_eq!(nearest(&items, ThreadCursor(5), false), found);
+        assert_eq!(nearest(&items, ThreadCursor(8), true), found);
+    }
+
+    #[test]
+    fn a_cursor_past_the_end_settles_on_the_nearest_item() {
+        // Past the end, or a thread numbered afresh: no item reaches it.
+        let items = [item(3, 1), item(8, 2)];
+        assert_eq!(
+            nearest(&items, ThreadCursor(500), false),
+            None,
+            "a later page may still hold it"
+        );
+        assert_eq!(
+            nearest(&items, ThreadCursor(500), true),
+            Some((ThreadCursor(8), TurnIndex(2))),
+            "loaded: the last item"
+        );
+        assert_eq!(nearest(&[], ThreadCursor(500), true), None, "nothing held");
+        // Revealed (or nothing to reveal) and loaded: settled.
+        assert!(settles(false, true, false));
     }
 }

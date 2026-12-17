@@ -8,17 +8,21 @@
 //!   ([`crate::extras::Ask::Searched`]) so the URL keeps it for Back.
 //! - [`view`](mod@view): one past session, read-only, at
 //!   `/history/:kind/:id#c:cursor`, in the app itself.
+//! - [`resume`]: starting a past session again, from that view or a hit:
+//!   the request, its retries and what each answer means (host-tested).
 //!
 //! Snippets and threads are agent output, untrusted (design §8): a
 //! snippet is split by its marks into plain text spans ([`spans`]), never
 //! read as Markdown or HTML.
 
+pub mod resume;
 pub mod search;
 pub mod view;
 
 use leptos::prelude::*;
 use protocol::Timestamp;
 
+use self::resume::Said;
 use crate::extras::Surface;
 use crate::extras::page::Extra;
 use crate::nav::use_nav;
@@ -61,6 +65,20 @@ pub fn HistoryButton(shown: Signal<bool>) -> impl IntoView {
         >
             <Icon paths=SEARCH_ICON />
         </a>
+    }
+}
+
+/// What a Resume that opened no agent said, with a link to the agent that
+/// has the session when it is already open.
+fn resume_note(said: Said) -> impl IntoView {
+    let link = said
+        .agent
+        .map(|id| view! { " " <a href=AppRoute::Agent(id).href()>"Open it"</a> });
+    view! {
+        <p class="history-note history-failed" role="alert">
+            {said.text}
+            {link}
+        </p>
     }
 }
 
