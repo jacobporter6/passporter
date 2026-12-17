@@ -37,13 +37,15 @@
 //! the same key; the route's own timeout lies beyond that.
 //!
 //! `POST /v1/agents/{id}/end` closes the tab of an agent started here
-//! ([`end`]).
+//! ([`end`]). `POST /v1/history/resume` starts an indexed past session
+//! again in a spawn tab ([`resume`]), the same way.
 
 mod audit;
 pub mod control;
 pub(crate) mod end;
 mod launch;
 pub(crate) mod projects;
+mod resume;
 pub(crate) mod tabs;
 
 use std::sync::Arc;
@@ -65,7 +67,7 @@ pub use self::projects::Init;
 use self::tabs::Tabs;
 use crate::actions::Budget;
 use crate::actions::audit::{AuditLog, Phase};
-use crate::actions::ledger::{Claim, Idempotent, Ledger};
+use crate::actions::ledger::{Claim, Guard, Idempotent, Ledger};
 use crate::actions::retry_after_secs;
 use crate::auth::{RateLimit, RateLimiter};
 use crate::config::{SpawnConfig, SpawnProject};
@@ -194,6 +196,10 @@ pub struct Spawner {
     ledger: Arc<Ledger<SpawnRequest>>,
     /// Ends of agents started here (`POST /v1/agents/{id}/end`).
     end_ledger: Arc<Ledger<Ending>>,
+    /// Resumed past sessions (`POST /v1/history/resume`).
+    resume_ledger: Arc<Ledger<protocol::ResumeRequest>>,
+    /// The sessions a resume is starting now.
+    resuming: Arc<resume::Resuming>,
     limit: RateLimiter<Budget>,
     /// Per-device budget for new projects.
     create_limit: RateLimiter<Budget>,
@@ -223,6 +229,8 @@ impl Spawner {
         Self {
             ledger: Ledger::new(settings.idempotency_capacity),
             end_ledger: Ledger::new(settings.idempotency_capacity),
+            resume_ledger: Ledger::new(settings.idempotency_capacity),
+            resuming: Arc::default(),
             limit: RateLimiter::new(settings.rate),
             create_limit: RateLimiter::new(settings.create_rate),
             settings,
@@ -257,14 +265,16 @@ impl Spawner {
     }
 }
 
-/// The routes for agents in a spawn tab: starting one (`POST /v1/agents`)
-/// and ending one (`POST /v1/agents/{id}/end`), all waiting on herdr: the
+/// The routes for agents in a spawn tab: starting one (`POST /v1/agents`),
+/// ending one (`POST /v1/agents/{id}/end`) and resuming a past session
+/// (`POST /v1/history/resume`), all waiting on herdr: the
 /// server gives them their own timeout ([`SpawnSettings::route_timeout`])
 /// and authentication.
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/agents", axum::routing::post(post))
         .route("/agents/{id}/end", axum::routing::post(end::post))
+        .route("/history/resume", axum::routing::post(resume::post))
 }
 
 /// `GET /v1/projects`: the projects and kinds this device may start, and
@@ -364,50 +374,70 @@ pub(crate) async fn post(
         );
         return respond(&result, true);
     };
-    let guard = match state.spawner.ledger.claim(&request) {
-        Claim::Fresh(guard) => guard,
-        Claim::Replay(result) => return respond(&result, true),
-        Claim::Conflict => {
-            let result = refused(
-                SpawnRefusal::IdempotencyConflict,
-                "This idempotency key was already used for a different request.",
-            );
-            return respond(&result, true);
-        }
-        Claim::InFlight => return still_starting(),
+    let guard = match claim(&state.spawner.ledger, &request) {
+        Ok(guard) => guard,
+        Err(early) => return early.respond(),
     };
     let budget = Budget::of(&principal, client);
     let answer_within = state.spawner.settings.answer_within;
-    let mut work = tokio::spawn(async move {
+    let work = tokio::spawn(async move {
         let outcome = decide_and_spawn(&state, &principal.device, &budget, &config, &request).await;
-        audit_result(&state.spawner, &principal.device, &request, &outcome.result).await;
+        let line = SpawnEntry::new(
+            Phase::Result,
+            &principal.device,
+            &request,
+            Some(&outcome.result),
+        );
+        audit_result(&state.spawner, &line).await;
         guard.finish(&outcome.result, outcome.decided);
         outcome
     });
-    // Always answer before the route's timeout: a spawn still under way
-    // keeps its key in flight, and the client asks again with it until
-    // the stored result replays (a 408 would leave it guessing).
+    answer(answer_within, work).await
+}
+
+/// Claims `request`'s key in `ledger`: the guard for a fresh request, else
+/// the outcome to answer with (a replay, a conflict or "still starting").
+fn claim<R: Idempotent<Outcome = SpawnResult>>(
+    ledger: &Arc<Ledger<R>>,
+    request: &R,
+) -> Result<Guard<R>, Outcome> {
+    match ledger.claim(request) {
+        Claim::Fresh(guard) => Ok(guard),
+        Claim::Replay(result) => Err(Outcome::decided(result)),
+        Claim::Conflict => Err(Outcome::decided(refused(
+            SpawnRefusal::IdempotencyConflict,
+            "This idempotency key was already used for a different request.",
+        ))),
+        Claim::InFlight => Err(still_starting()),
+    }
+}
+
+/// The answer for `work`, a start under way in its own task (so a client
+/// hanging up cannot leave it half-recorded). Always before the route's
+/// timeout: a start still under way keeps its key in flight, and the
+/// client asks again with it until the stored result replays (a 408 would
+/// leave it guessing).
+async fn answer(answer_within: Duration, mut work: tokio::task::JoinHandle<Outcome>) -> Response {
     match tokio::time::timeout(answer_within, &mut work).await {
         Ok(Ok(outcome)) => outcome.respond(),
         Ok(Err(error)) => {
-            tracing::error!(%error, "spawn task failed");
+            tracing::error!(%error, "agent start task failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
         Err(_) => {
-            tracing::info!("spawn still under way; the client will ask again");
-            still_starting()
+            tracing::info!("agent still starting; the client will ask again");
+            still_starting().respond()
         }
     }
 }
 
 /// The answer for a key whose spawn is still under way: transient, so the
 /// client retries the same key and gets the result once it is stored.
-fn still_starting() -> Response {
+fn still_starting() -> Outcome {
     Outcome::rate_limited(
         "This agent is still starting; retry shortly.",
         STILL_STARTING_RETRY,
     )
-    .respond()
 }
 
 /// Checks `request` against the config and policy, spends the device's
@@ -460,26 +490,14 @@ async fn decide_and_spawn(
             wait,
         );
     }
-    if let Err(error) = audit_execute(spawner, device, request).await {
+    let line = SpawnEntry::new(Phase::Execute, device, request, None);
+    if let Err(error) = audit_execute(spawner, &line).await {
         tracing::error!(%error, "cannot write the audit log; refusing to spawn");
         return Outcome::undecided("The audit log is unavailable; nothing was started.");
     }
-    spawn_agent(state, &project, request).await
-}
-
-/// herdr's part: a tab named for the project in its folder, the agent
-/// started there, first prompt, listing ([`launch::launch`]).
-async fn spawn_agent(state: &AppState, project: &SpawnProject, request: &SpawnRequest) -> Outcome {
-    let name = match agent_name(&request.idempotency_key) {
-        Ok(name) => name,
-        Err(error) => {
-            tracing::error!(%error, "cannot name a new agent");
-            return Outcome::decided(SpawnResult::Failed {
-                message: "The bridge could not name the agent; nothing was started.".to_owned(),
-            });
-        }
-    };
-    let plan = LaunchPlan {
+    // herdr's part: a tab named for the project in its folder, the agent
+    // started there, first prompt, listing.
+    start(state, &request.idempotency_key, |name| LaunchPlan {
         name,
         kind: request.kind,
         cwd: project.path.clone(),
@@ -488,8 +506,27 @@ async fn spawn_agent(state: &AppState, project: &SpawnProject, request: &SpawnRe
         // permission mode, and nothing from the client reaches a command.
         args: Vec::new(),
         first_prompt: request.prompt.clone(),
+    })
+    .await
+}
+
+/// Names the agent after `key` ([`agent_name`]) and launches `plan` with
+/// that name ([`launch::launch`]): the outcome for the key.
+async fn start(
+    state: &AppState,
+    key: &protocol::IdempotencyKey,
+    plan: impl FnOnce(AgentName) -> LaunchPlan,
+) -> Outcome {
+    let name = match agent_name(key) {
+        Ok(name) => name,
+        Err(error) => {
+            tracing::error!(%error, "cannot name a new agent");
+            return Outcome::decided(SpawnResult::Failed {
+                message: "The bridge could not name the agent; nothing was started.".to_owned(),
+            });
+        }
     };
-    match launch::launch(state, plan).await {
+    match launch::launch(state, plan(name)).await {
         Ok(launched) => Outcome::decided(SpawnResult::Spawned {
             agent_id: launched.agent_id,
             replayed: launched.replayed,
@@ -540,44 +577,21 @@ fn refused(reason: SpawnRefusal, message: impl Into<String>) -> SpawnResult {
     }
 }
 
-async fn audit_execute(
-    spawner: &Spawner,
-    device: &str,
-    request: &SpawnRequest,
-) -> std::io::Result<()> {
+/// Appends `line` to the audit log and syncs it, off the runtime: for an
+/// `execute` line, which must be written before herdr is asked anything.
+async fn audit_execute(spawner: &Spawner, line: &SpawnEntry<'_>) -> std::io::Result<()> {
+    // Serialized here, as is, so the blocking task owns it.
+    let line = serde_json::value::to_raw_value(line).map_err(std::io::Error::other)?;
     let audit = Arc::clone(&spawner.audit);
-    let device = device.to_owned();
-    let request = request.clone();
-    tokio::task::spawn_blocking(move || {
-        audit.append(&SpawnEntry::new(Phase::Execute, &device, &request, None))
-    })
-    .await
-    .map_err(std::io::Error::other)?
+    tokio::task::spawn_blocking(move || audit.append(&line))
+        .await
+        .map_err(std::io::Error::other)?
 }
 
-/// Best effort: the spawn already happened (or was refused).
-async fn audit_result(
-    spawner: &Spawner,
-    device: &str,
-    request: &SpawnRequest,
-    result: &SpawnResult,
-) {
-    let audit = Arc::clone(&spawner.audit);
-    let device = device.to_owned();
-    let request = request.clone();
-    let result = result.clone();
-    let written = tokio::task::spawn_blocking(move || {
-        audit.append(&SpawnEntry::new(
-            Phase::Result,
-            &device,
-            &request,
-            Some(&result),
-        ))
-    })
-    .await
-    .map_err(std::io::Error::other)
-    .and_then(|written| written);
-    if let Err(error) = written {
+/// Appends a `result` line. Best effort: the agent already started (or
+/// not).
+async fn audit_result(spawner: &Spawner, line: &SpawnEntry<'_>) {
+    if let Err(error) = audit_execute(spawner, line).await {
         tracing::error!(%error, "cannot write a spawn audit result line");
     }
 }
