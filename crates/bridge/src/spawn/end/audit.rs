@@ -14,11 +14,15 @@ use crate::actions::audit::Phase;
 pub(super) struct EndEntry<'a> {
     at: Timestamp,
     phase: Phase,
-    /// Always `"end"` for the phone's End: tells these lines from actions'
-    /// and spawns'.
+    /// `"end"` for the phone's End, `"reap"` for the idle reaper: tells
+    /// these lines from actions' and spawns'.
     kind: &'static str,
-    device: &'a str,
-    idempotency_key: &'a str,
+    /// The device that asked; none for the reaper.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device: Option<&'a str>,
+    /// The request's idempotency key; none for the reaper.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    idempotency_key: Option<&'a str>,
     agent_id: String,
     /// The `seq` the agent was ended at.
     seq: Seq,
@@ -44,7 +48,8 @@ impl<'a> EndEntry<'a> {
             Trigger::Phone {
                 device,
                 idempotency_key,
-            } => ("end", device.as_str(), idempotency_key.as_str()),
+            } => ("end", Some(device.as_str()), Some(idempotency_key.as_str())),
+            Trigger::Reaper => ("reap", None, None),
         };
         Self {
             at: crate::registry::now(),
@@ -114,5 +119,24 @@ mod tests {
             line(Some(&Err(EndError::Unavailable("x"))))["outcome"],
             "unavailable"
         );
+    }
+
+    #[test]
+    fn the_reaper_writes_reap_lines_without_a_device() {
+        let agent: AgentId = "w1:p2".parse().expect("id");
+        let line = serde_json::to_value(EndEntry::new(
+            Phase::Execute,
+            &Trigger::Reaper,
+            &agent,
+            Seq(7),
+            false,
+            None,
+        ))
+        .expect("json");
+        assert_eq!(line["kind"], "reap");
+        assert_eq!(line["agentId"], "w1:p2");
+        assert_eq!(line["seq"], 7);
+        assert!(line.get("device").is_none());
+        assert!(line.get("idempotencyKey").is_none());
     }
 }

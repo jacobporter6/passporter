@@ -14,8 +14,11 @@
 //! that was the workspace's last tab and herdr removed the workspace too,
 //! the next spawn finds it gone and makes it again
 //! ([`Tabs::open`](super::tabs::Tabs::open)).
+//!
+//! The idle reaper ([`reap`]) ends forgotten agents through the same guard.
 
 mod audit;
+pub(crate) mod reap;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -76,6 +79,8 @@ pub(crate) enum Trigger {
         /// The request's idempotency key.
         idempotency_key: IdempotencyKey,
     },
+    /// The idle reaper (`[spawn] reap_after_secs`).
+    Reaper,
 }
 
 /// What [`close_spawned`] is asked to close.
