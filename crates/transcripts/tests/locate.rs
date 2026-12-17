@@ -22,6 +22,7 @@ fn want(session: Option<&str>, not_before: Option<Timestamp>) -> LiveWant {
         cwd: PathBuf::from(CWD),
         session: session.map(|id| SessionId::new(id).expect("id")),
         not_before,
+        resumed: None,
         scan_every: Duration::ZERO,
     }
 }
@@ -167,6 +168,58 @@ fn codex_by_folder_takes_the_session_from_the_file_name() {
             session: Some(SessionId::new(B).expect("id")),
         })
     );
+}
+
+#[test]
+fn codex_finds_a_resumed_session_at_any_age_where_the_folder_would_not() {
+    // `codex resume` appends to the original rollout: months old, so past
+    // a named search's 31 days and started long before the agent, while a
+    // newer session of the same folder is there to be guessed.
+    let tmp = tempfile::tempdir().expect("tmp");
+    let codex = CodexAdapter::new(tmp.path());
+    let resumed = rollout(tmp.path(), "2026/01/05", "2026-01-05T09-00-00", A, CWD);
+    for day in 1..=31 {
+        fs::create_dir_all(tmp.path().join(format!("2026/10/{day:02}"))).expect("mkdir");
+    }
+    let newer = rollout(tmp.path(), "2026/11/08", "2026-11-08T13-00-00", B, CWD);
+    let arrived = Timestamp::from_unix_millis(1_794_140_000_000); // 2026-11-08T12:13Z
+
+    assert_eq!(poll(codex.live(want(Some(A), None)).as_mut()), None);
+    let guessed = poll(codex.live(want(None, Some(arrived))).as_mut()).expect("a guess");
+    assert_eq!(guessed.path, newer);
+
+    let mut resuming = want(None, Some(arrived));
+    resuming.resumed = Some(SessionId::new(A).expect("id"));
+    assert_eq!(
+        poll(codex.live(resuming.clone()).as_mut()),
+        Some(Located {
+            path: resumed,
+            inferred: false,
+            session: Some(SessionId::new(A).expect("id")),
+        })
+    );
+    // A session herdr names still wins.
+    resuming.session = Some(SessionId::new(B).expect("id"));
+    let named = poll(codex.live(resuming).as_mut()).expect("named");
+    assert_eq!((named.path, named.session), (newer, None));
+}
+
+#[test]
+fn claude_matches_a_resumed_session_by_folder() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let claude = ClaudeAdapter::new(tmp.path());
+    let older = claude_write(tmp.path(), A);
+    File::options()
+        .write(true)
+        .open(older)
+        .and_then(|f| f.set_modified(SystemTime::now() - Duration::from_mins(10)))
+        .expect("age");
+    let latest = claude_write(tmp.path(), B);
+    let mut resuming = want(None, None);
+    resuming.resumed = Some(SessionId::new(A).expect("id"));
+    let found = poll(claude.live(resuming).as_mut()).expect("a match");
+    assert_eq!(found.path, latest);
+    assert!(found.inferred);
 }
 
 #[test]

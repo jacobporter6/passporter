@@ -22,8 +22,10 @@ use crate::session::SessionId;
 use crate::throttle::Throttle;
 use crate::time::parse_rfc3339;
 
-/// Most day directories searched, newest first. A session older than this
-/// is not found (one resumed weeks later writes to its original file).
+/// Most day directories searched for a session herdr names, newest first.
+/// A session older than this is not found that way (one resumed weeks
+/// later writes to its original file); one the bridge resumed is searched
+/// for at any age ([`CodexSession::Resumed`]).
 const MAX_DAYS: usize = 31;
 
 /// Most rollout files whose first line is read in one search by cwd. The
@@ -45,6 +47,10 @@ pub(crate) enum CodexSession {
     /// The session with this id (herdr's `agent_session`), wherever it was
     /// started.
     Id(SessionId),
+    /// The session with this id that the agent was started to resume
+    /// (herdr names none): Codex appends to the original rollout, so it is
+    /// searched for in every day directory, however old.
+    Resumed(SessionId),
     /// A session in a working directory, for an agent herdr reports
     /// without a session id: with `not_before`, the **earliest** started
     /// at or after it (the agent's own first session, not one another pane
@@ -102,13 +108,15 @@ impl CodexLocator {
     }
 
     /// The rollout of `session`, if one exists in the last [`MAX_DAYS`] day
-    /// directories. A search by id only lists directories; a search by cwd
+    /// directories (in any, for a resumed one). A search by id only lists
+    /// directories; a search by cwd
     /// also reads the first line of up to [`MAX_PEEKS`] rollouts not read
     /// before, newest first, and finds nothing while more remain to be
     /// read (the next search carries on). Symlinks are never followed.
     pub(crate) fn find(&self, session: &CodexSession) -> Result<Option<PathBuf>> {
         let (cwd, not_before) = match session {
-            CodexSession::Id(id) => return self.search_id(id),
+            CodexSession::Id(id) => return self.search_id(id, MAX_DAYS),
+            CodexSession::Resumed(id) => return self.search_id(id, usize::MAX),
             CodexSession::LatestIn { cwd, not_before } => (cwd, *not_before),
         };
         crate::fs::check_cwd(cwd)?;
@@ -194,9 +202,10 @@ impl CodexLocator {
         rollout_session(rollout).and_then(|id| SessionId::new(id).ok())
     }
 
-    /// The newest rollout named for session `id`.
-    fn search_id(&self, id: &SessionId) -> Result<Option<PathBuf>> {
-        for day in self.days()? {
+    /// The newest rollout named for session `id`, in the newest `max_days`
+    /// day directories.
+    fn search_id(&self, id: &SessionId, max_days: usize) -> Result<Option<PathBuf>> {
+        for day in self.days_upto(max_days)? {
             if let Some(path) = rollouts(&day)?
                 .into_iter()
                 .find(|path| rollout_session(path) == Some(id.as_str()))

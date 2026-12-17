@@ -51,6 +51,11 @@ pub fn thread(scope: Scope) -> Thread {
 ///   a restart in the same pane leaves behind), or for a file created since
 ///   the agent started when the match was not.
 ///
+/// A session the agent was started to resume ([`LiveWant::resumed`]) is
+/// matched by folder too, not looked up by its id: whether `claude
+/// --resume` goes on in the original file or forks a new one depends on
+/// its version, and either is written to after the agent starts.
+///
 /// Only regular files directly inside a real (not symlinked) project
 /// directory are considered, and the cwd must be absolute without `..`.
 #[derive(Debug, Clone)]

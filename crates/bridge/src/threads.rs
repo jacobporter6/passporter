@@ -22,6 +22,13 @@
 //! agent is registered. Thread pages say when their transcript was matched
 //! by folder ([`ThreadPage::inferred`]).
 //!
+//! An agent a resume here started ([`Threads::note_resumed`]) and herdr
+//! reports without a session is looked up by the session it resumed
+//! ([`LiveWant::resumed`]) where its adapter can: a resumed Codex session
+//! goes on in its original rollout, started long before the agent, which
+//! a folder match would never take. Known by the agent's herdr name, and
+//! only to the bridge process that started it.
+//!
 //! # Agent ids of agents matched by folder
 //!
 //! A matched session never becomes part of the [`AgentId`]: the id stays
@@ -280,8 +287,22 @@ pub struct Threads {
     /// registered so the match stays stable when readers come and go.
     lookups: Mutex<HashMap<AgentId, Arc<Mutex<AgentLookup>>>>,
     /// The session of each agent without one in its id whose transcript
-    /// was matched by folder: what its summaries are keyed on.
+    /// was matched by folder (or found as the session it resumed): what
+    /// its summaries are keyed on.
     matched: Mutex<HashMap<AgentId, SessionId>>,
+    /// The session each agent a resume here started resumes, by its herdr
+    /// name ([`Self::note_resumed`]).
+    resumed: Mutex<HashMap<String, Resumed>>,
+}
+
+/// A resume [`Threads`] knows of, kept while the hub lists its agent.
+#[derive(Debug)]
+struct Resumed {
+    session: SessionId,
+    /// The hub has listed the agent: once it no longer does, it is gone.
+    seen: bool,
+    /// Not listed by then, it never started.
+    until: Instant,
 }
 
 #[derive(Debug)]
@@ -312,14 +333,23 @@ struct AgentLookup {
 /// herdr reports **no** session: one with an unusable id gets no thread
 /// rather than a guessed one. `arrived` is when herdr detected the agent,
 /// if known: a folder match never predates it (less [`ARRIVAL_SLACK`]).
+/// `resumed` is the session a resume here started the agent on, if it
+/// was: used only when herdr reports none.
 fn live_want(
     source: &ThreadSource,
     arrived: Option<protocol::Timestamp>,
+    resumed: Option<&SessionId>,
     scan_every: Duration,
 ) -> Option<LiveWant> {
-    let session = match source.id.session() {
-        Some(session) => Some(transcripts::SessionId::new(session.as_str()).ok()?),
-        None => None,
+    let (session, resumed) = match source.id.session() {
+        Some(session) => (
+            Some(transcripts::SessionId::new(session.as_str()).ok()?),
+            None,
+        ),
+        None => (
+            None,
+            resumed.and_then(|id| transcripts::SessionId::new(id.as_str()).ok()),
+        ),
     };
     let not_before = arrived.map(|at| {
         let slack = u64::try_from(ARRIVAL_SLACK.as_millis()).unwrap_or(u64::MAX);
@@ -328,6 +358,7 @@ fn live_want(
     Some(LiveWant {
         cwd: source.cwd.clone(),
         session,
+        resumed,
         not_before,
         scan_every,
     })
@@ -349,6 +380,7 @@ impl Threads {
             quiet: Mutex::new(HashMap::new()),
             lookups: Mutex::new(HashMap::new()),
             matched: Mutex::new(HashMap::new()),
+            resumed: Mutex::new(HashMap::new()),
         }
     }
 
@@ -372,6 +404,31 @@ impl Threads {
 
     fn matched(&self) -> MutexGuard<'_, HashMap<AgentId, SessionId>> {
         self.matched.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn resumed(&self) -> MutexGuard<'_, HashMap<String, Resumed>> {
+        self.resumed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes that the agent with herdr name `name` is being started to
+    /// resume `session`, so its transcript is looked up by that session
+    /// while herdr reports none ([`LiveWant::resumed`]). Call it before
+    /// the agent starts, so its first lookup already knows. Kept while the
+    /// hub lists the agent, and for `grace` before it first does.
+    pub fn note_resumed(&self, name: &str, session: &SessionId, grace: Duration) {
+        let resumed = Resumed {
+            session: session.clone(),
+            seen: false,
+            until: Instant::now() + grace,
+        };
+        self.resumed().insert(name.to_owned(), resumed);
+    }
+
+    /// The session the agent `id` was started to resume, if a resume here
+    /// started it ([`Self::note_resumed`]).
+    fn resumed_of(&self, id: &AgentId) -> Option<SessionId> {
+        let name = self.hub.placement(id.pane())?.name?;
+        self.resumed().get(&name).map(|r| r.session.clone())
     }
 
     /// The session agent `id`'s summaries are keyed on: herdr's, else the
@@ -419,9 +476,11 @@ impl Threads {
             return Some(Arc::clone(lookup));
         }
         let adapter = Arc::clone(self.settings.adapters.get(source.kind)?);
+        let resumed = self.resumed_of(&source.id);
         let want = live_want(
             source,
             self.hub.arrived(&source.id),
+            resumed.as_ref(),
             self.settings.scan_every,
         )?;
         let lookup = Arc::new(Mutex::new(AgentLookup {
@@ -723,9 +782,9 @@ impl Threads {
         })
     }
 
-    /// Drops idle readers (quiet ones too), and the readers, lookups and
-    /// matches of agents no longer registered; returns the rest of the
-    /// polled readers.
+    /// Drops idle readers (quiet ones too), the readers, lookups and
+    /// matches of agents no longer registered, and resumes whose agent is
+    /// gone or never came; returns the rest of the polled readers.
     fn live_entries(&self) -> Vec<Arc<Mutex<Entry>>> {
         let now = Instant::now();
         let ttl = self.settings.idle_ttl;
@@ -740,9 +799,29 @@ impl Threads {
         self.quiet().retain(keep);
         self.lookups().retain(|id, _| registered(id));
         self.matched().retain(|id, _| registered(id));
+        self.forget_resumes(now);
         let mut slots = self.slots();
         slots.retain(keep);
         slots.values().map(|slot| Arc::clone(&slot.entry)).collect()
+    }
+
+    /// Drops the resumes whose agent the hub listed and no longer does, or
+    /// never listed by their deadline; marks the rest it lists as seen.
+    fn forget_resumes(&self, now: Instant) {
+        let names: std::collections::HashSet<String> = self
+            .hub
+            .placed_agents()
+            .into_iter()
+            .filter_map(|(_, placement)| placement.name)
+            .collect();
+        self.resumed().retain(|name, resumed| {
+            if names.contains(name) {
+                resumed.seen = true;
+                true
+            } else {
+                !resumed.seen && now < resumed.until
+            }
+        });
     }
 
     /// Refreshes every held reader each [`ThreadSettings::poll_every`] until
@@ -1010,12 +1089,138 @@ mod tests {
             cwd: PathBuf::from("/repo"),
         };
         let arrived = protocol::Timestamp::from_unix_millis(1_000_000);
-        let want = live_want(&source, Some(arrived), DEFAULT_SCAN_INTERVAL).expect("a want");
+        let want = live_want(&source, Some(arrived), None, DEFAULT_SCAN_INTERVAL).expect("a want");
         assert_eq!(want.session, None);
         assert_eq!(
             want.not_before,
             Some(protocol::Timestamp::from_unix_millis(970_000))
         );
+    }
+
+    #[test]
+    fn a_resumed_session_is_wanted_only_when_herdr_names_none() {
+        let resumed = SessionId::new("01a1bb68-3fa5-78d3-9809-5887b47e4fcc").expect("id");
+        let source = |id: &str| ThreadSource {
+            id: id.parse().expect("agent id"),
+            kind: AgentKind::Codex,
+            cwd: PathBuf::from("/repo"),
+        };
+        let want = live_want(
+            &source("w1:p1"),
+            None,
+            Some(&resumed),
+            DEFAULT_SCAN_INTERVAL,
+        )
+        .expect("a want");
+        assert_eq!(want.session, None);
+        assert_eq!(
+            want.resumed.as_ref().map(transcripts::SessionId::as_str),
+            Some(resumed.as_str())
+        );
+        let named = source("w1:p1~01a1bb6f-45a9-7332-adc0-fd8600af2b96");
+        let want = live_want(&named, None, Some(&resumed), DEFAULT_SCAN_INTERVAL).expect("a want");
+        assert!(want.session.is_some());
+        assert_eq!(want.resumed, None);
+    }
+
+    #[tokio::test]
+    async fn a_resumed_codex_agent_reads_its_own_rollout_until_it_is_gone() {
+        const OLD: &str = "01a1bb68-3fa5-78d3-9809-5887b47e4fcc";
+        const NEW: &str = "01a1bb6f-45a9-7332-adc0-fd8600af2b96";
+        let root = tempfile::tempdir().expect("temp dir");
+        let sessions = root.path().join("sessions");
+        let rollout = |day: &str, time: &str, id: &str| {
+            let dir = sessions.join(day);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let path = dir.join(format!("rollout-{time}-{id}.jsonl"));
+            let meta = serde_json::json!({
+                "timestamp": "2026-01-05T09:00:00Z",
+                "type": "session_meta",
+                "payload": {"id": id, "cwd": "/repo", "timestamp": "2026-01-05T09:00:00Z"},
+            });
+            std::fs::write(&path, format!("{meta}\n")).expect("write");
+            path
+        };
+        // The resumed session, months old, and a newer one in the same
+        // folder that a folder match would take.
+        let own = rollout("2026/01/05", "2026-01-05T09-00-00", OLD);
+        rollout("2026/11/08", "2026-11-08T13-00-00", NEW);
+
+        let hub = Arc::new(Hub::new(16));
+        let pane = herdr::PaneId::new("w1:p1");
+        let placed = |name: &str| crate::registry::Placement {
+            workspace: None,
+            name: Some(name.to_owned()),
+            tab: herdr::TabId::new("w1:t1"),
+            workspace_id: herdr::WorkspaceId::new("w1"),
+        };
+        let adapters = Adapters::default().with(Arc::new(CodexAdapter::new(&sessions)));
+        let mut settings = ThreadSettings::new(adapters);
+        settings.scan_every = Duration::ZERO;
+        let threads = Arc::new(Threads::new(settings, Arc::clone(&hub)));
+        let resumed = SessionId::new(OLD).expect("id");
+        threads.note_resumed("pp-resumed", &resumed, Duration::from_mins(1));
+
+        hub.set_placement(&pane, placed("pp-resumed"));
+        hub.upsert(&pane, codex_agent("w1:p1"));
+        let source = ThreadSource {
+            id: "w1:p1".parse().expect("agent id"),
+            kind: AgentKind::Codex,
+            cwd: PathBuf::from("/repo"),
+        };
+        let lookup = threads.lookup(&source).expect("a lookup");
+        let located = {
+            let mut lookup = lookup.lock().expect("lookup");
+            threads.locate(&source.id, &mut lookup).expect("found")
+        };
+        assert_eq!(located.path, own);
+        assert!(!located.inferred);
+        // Its summaries are keyed on the session it resumed.
+        assert_eq!(threads.session_of(&source.id), Some(resumed));
+
+        // Kept while listed; forgotten once the agent is gone.
+        threads.forget_resumes(Instant::now());
+        assert!(threads.resumed().contains_key("pp-resumed"));
+        hub.remove(&pane);
+        threads.forget_resumes(Instant::now());
+        assert!(threads.resumed().is_empty());
+
+        // A resume whose agent never appears is forgotten at its deadline.
+        threads.note_resumed(
+            "pp-never",
+            &SessionId::new(OLD).expect("id"),
+            Duration::ZERO,
+        );
+        threads.forget_resumes(Instant::now());
+        assert!(threads.resumed().is_empty());
+        // Another agent, not resumed here, is still matched by folder.
+        hub.set_placement(&pane, placed("pp-other"));
+        hub.upsert(&pane, codex_agent("w1:p1"));
+        threads.lookups().clear();
+        let lookup = threads.lookup(&source).expect("a lookup");
+        let mut lookup = lookup.lock().expect("lookup");
+        let guessed = threads.locate(&source.id, &mut lookup).expect("found");
+        assert!(guessed.inferred);
+        assert_ne!(guessed.path, own);
+    }
+
+    fn codex_agent(id: &str) -> protocol::Agent {
+        protocol::Agent {
+            id: id.parse().expect("id"),
+            title: id.to_owned(),
+            repo: "r".to_owned(),
+            worktree: None,
+            status: protocol::AgentStatus::Idle,
+            seq: protocol::Seq(1),
+            status_since: protocol::Timestamp::from_unix_millis(0),
+            unread: false,
+            kind: AgentKind::Codex,
+            headline: None,
+            status_line: None,
+            ask: None,
+            quiet_done: false,
+            can: protocol::AgentCaps::default(),
+        }
     }
 
     #[test]

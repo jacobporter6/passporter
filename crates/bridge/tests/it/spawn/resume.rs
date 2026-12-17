@@ -11,7 +11,9 @@ use std::time::{Duration, Instant, SystemTime};
 use bridge::auth::RateLimit;
 use bridge::server::{AuthFuture, AuthRejection, AuthRequest, Authenticator, Principal};
 use herdr::{AgentName, AgentSession, Call, Herdr, StartAgent};
-use protocol::{HistoryHits, Scope, SpawnKind, SpawnRefusal, SpawnResult};
+use protocol::{
+    HistoryHits, Scope, SpawnKind, SpawnRefusal, SpawnResult, ThreadContent, ThreadPage,
+};
 use serde_json::{Value, json};
 use transcripts::claude::ClaudeAdapter;
 use transcripts::codex::CodexAdapter;
@@ -37,6 +39,18 @@ struct Opts {
     /// Spawns (and resumes) each device may ask for per minute; the
     /// default budget when `None`.
     rate: Option<u32>,
+    /// Results each ledger remembers; the default when `None`.
+    remembered: Option<usize>,
+    /// Whether herdr reports the session a started agent resumes.
+    sessions: Sessions,
+}
+
+/// Whether herdr reports a started agent's session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sessions {
+    Reported,
+    /// Never (hooks off, or not yet).
+    Unreported,
 }
 
 const ON: Opts = Opts {
@@ -44,13 +58,16 @@ const ON: Opts = Opts {
     resume: true,
     outside: false,
     rate: None,
+    remembered: None,
+    sessions: Sessions::Reported,
 };
 
 /// The spawn [`Fixture`] (both kinds allowed), plus a Claude session in
 /// `web`, a Codex one in `api` and a Codex one in `elsewhere` (a real
 /// folder outside the projects), indexed before it returns when history
 /// is on. Started agents carry the session their args resume, as Claude's
-/// and Codex's herdr integrations would report it.
+/// and Codex's herdr integrations would report it, unless
+/// `sessions` says otherwise.
 async fn resumable(opts: Opts) -> Fixture {
     let tmp = tempfile::tempdir().expect("tmp");
     let base = tmp.path().to_owned();
@@ -87,10 +104,17 @@ async fn resumable(opts: Opts) -> Fixture {
     let index = base.join("state/history.sqlite");
     let f = fixture_full(
         tmp,
-        |fake| fake.on_start(resumed_session),
+        |fake| {
+            if opts.sessions == Sessions::Reported {
+                fake.on_start(resumed_session);
+            }
+        },
         move |settings| {
             if let Some(requests) = opts.rate {
                 settings.spawn.rate = RateLimit::per_minute(requests);
+            }
+            if let Some(remembered) = opts.remembered {
+                settings.spawn.idempotency_capacity = remembered;
             }
             if let Some(spawn) = settings.spawn.config.as_mut() {
                 spawn.kinds = vec![SpawnKind::Claude, SpawnKind::Codex];
@@ -381,6 +405,242 @@ async fn two_resumes_of_one_session_start_one_agent() {
     let (status, result) = f.resume(&resume_body(KEY3, "claude", CLAUDE_ID)).await;
     assert_eq!(status, 409, "{result:?}");
     assert_eq!(f.started().len(), 1);
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn a_retry_the_ledger_forgot_gets_its_own_agent_back() {
+    // Remembering one result: the second resume evicts the first, as a
+    // bridge restart would.
+    let f = resumable(Opts {
+        remembered: Some(1),
+        ..ON
+    })
+    .await;
+    let request = resume_body(KEY1, "claude", CLAUDE_ID);
+    let (_, first) = f.resume(&request).await;
+    let SpawnResult::Spawned { agent_id, .. } = first else {
+        panic!("not resumed: {first:?}");
+    };
+    let (status, other) = f.resume(&resume_body(KEY2, "codex", CODEX_ID)).await;
+    assert_eq!(status, 200, "{other:?}");
+    let listed = agent_id.clone();
+    f.bridge
+        .wait_for_agents("the resumed agent", |agents| {
+            agents.iter().any(|a| a.id == listed)
+        })
+        .await;
+
+    let (status, again) = f.resume(&request).await;
+    assert_eq!(status, 200, "{again:?}");
+    assert!(
+        matches!(&again, SpawnResult::Spawned { agent_id: id, replayed: true, prompt_error: None } if *id == agent_id),
+        "{again:?}"
+    );
+    assert_eq!(f.started().len(), 2, "nothing new started");
+    let lines: Vec<Value> = f
+        .audit_lines()
+        .into_iter()
+        .filter(|l| l["idempotencyKey"] == KEY1)
+        .collect();
+    let phases: Vec<&Value> = lines.iter().map(|l| &l["phase"]).collect();
+    assert_eq!(phases, ["execute", "result", "result"], "no second execute");
+
+    // Another key still finds the session live.
+    let (status, live) = f.resume(&resume_body(KEY3, "claude", CLAUDE_ID)).await;
+    assert_eq!(status, 409, "{live:?}");
+    assert_eq!(refusal(&live), Some(SpawnRefusal::SessionLive));
+    assert_eq!(f.started().len(), 2);
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn a_resumed_agent_without_a_session_keeps_it_live_until_it_is_gone() {
+    // herdr never reports the session (hooks off, or not yet).
+    let f = resumable(Opts {
+        sessions: Sessions::Unreported,
+        ..ON
+    })
+    .await;
+    let (status, first) = f.resume(&resume_body(KEY1, "claude", CLAUDE_ID)).await;
+    assert_eq!(status, 200, "{first:?}");
+    let SpawnResult::Spawned { agent_id, .. } = first else {
+        panic!("not resumed: {first:?}");
+    };
+    assert_eq!(agent_id.session(), None, "listed without a session");
+
+    // After that resume answered, under a new key.
+    let (status, again) = f.resume(&resume_body(KEY2, "claude", CLAUDE_ID)).await;
+    assert_eq!(status, 409, "{again:?}");
+    assert_eq!(refusal(&again), Some(SpawnRefusal::SessionLive));
+    assert_eq!(f.started().len(), 1, "one agent on the session");
+
+    // Once its tab is closed, the session may start again.
+    let fake = f.bridge.fake();
+    let pane = herdr::PaneId::new(agent_id.pane().as_str());
+    let tab = Herdr::agent(fake, &herdr::Target::from(&pane))
+        .await
+        .expect("agent")
+        .tab_id;
+    fake.close_tab(&tab).await.expect("close");
+    f.bridge
+        .wait_for_agents("the agent to leave", |agents| {
+            agents.iter().all(|a| a.id != agent_id)
+        })
+        .await;
+    let (status, later) = f.resume(&resume_body(KEY3, "claude", CLAUDE_ID)).await;
+    assert_eq!(status, 200, "{later:?}");
+    assert_eq!(f.started().len(), 2);
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn a_resumed_codex_agent_without_a_session_reads_the_session_it_resumed() {
+    let f = resumable(Opts {
+        sessions: Sessions::Unreported,
+        ..ON
+    })
+    .await;
+    // A later session of the same folder: what a folder match would take
+    // when the agent's start is unknown (and the resumed one started long
+    // before the agent, so a match from its start would take nothing).
+    let api = f.tmp.path().join("repos/api");
+    let later = "019a6338-0bb3-7d52-a4d4-7e2c6f5e8a12";
+    write_old(
+        &f.tmp
+            .path()
+            .join("codex/2026/11/09")
+            .join(format!("rollout-2026-11-09T10-00-00-{later}.jsonl")),
+        &[
+            json!({"timestamp": "2026-11-09T10:00:00.000Z", "type": "session_meta",
+                "payload": {"id": later, "timestamp": "2026-11-09T10:00:00.000Z", "cwd": api}}),
+            json!({"timestamp": "2026-11-09T10:00:05.000Z", "type": "response_item",
+                "payload": {"type": "message", "role": "user",
+                            "content": [{"type": "input_text", "text": "giraffe"}]}}),
+        ],
+    );
+    let (status, result) = f.resume(&resume_body(KEY1, "codex", CODEX_ID)).await;
+    assert_eq!(status, 200, "{result:?}");
+    let SpawnResult::Spawned { agent_id, .. } = result else {
+        panic!("not resumed: {result:?}");
+    };
+    assert_eq!(agent_id.session(), None, "listed without a session");
+
+    let response = f
+        .bridge
+        .get_authed(&format!("/v1/agents/{agent_id}/thread"))
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let page: ThreadPage = serde_json::from_str(&response.body).expect("thread page");
+    let said: Vec<&str> = page
+        .items
+        .iter()
+        .filter_map(|item| match &item.content {
+            ThreadContent::User { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said, ["okapi"], "the resumed session's rollout");
+    assert!(
+        !page.inferred,
+        "found by the session it resumed, not guessed"
+    );
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn a_session_matched_to_a_listed_agent_by_folder_is_live() {
+    let f = resumable(ON).await;
+    // A Claude agent at the desk with hooks off: herdr reports no
+    // session, and the bridge matches its transcript by folder.
+    let fake = f.bridge.fake();
+    let web = f.tmp.path().join("repos/web");
+    let desk = fake
+        .create_workspace("desk", Some(&web))
+        .await
+        .expect("workspace");
+    fake.start_agent(&StartAgent {
+        name: AgentName::new("desk").expect("name"),
+        kind: "claude".to_owned(),
+        pane: desk.root_pane.pane_id.clone(),
+        args: Vec::new(),
+        timeout: None,
+    })
+    .await
+    .expect("start");
+    // Its transcript is the one it writes now.
+    let transcript = f
+        .tmp
+        .path()
+        .join("claude")
+        .join(transcripts::project_slug(&web))
+        .join(format!("{CLAUDE_ID}.jsonl"));
+    fs::File::options()
+        .append(true)
+        .open(&transcript)
+        .and_then(|file| file.set_modified(SystemTime::now()))
+        .expect("touch");
+    let pane = desk.root_pane.pane_id.as_str().to_owned();
+    let listed = f
+        .bridge
+        .wait_for_agents("the desk agent", |agents| {
+            agents.iter().any(|a| a.id.pane().as_str() == pane)
+        })
+        .await;
+    let id = listed
+        .iter()
+        .find(|a| a.id.pane().as_str() == pane)
+        .expect("listed")
+        .id
+        .clone();
+    assert_eq!(id.session(), None, "no session from herdr");
+    let response = f
+        .bridge
+        .get_authed(&format!("/v1/agents/{id}/thread"))
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let thread: ThreadPage = serde_json::from_str(&response.body).expect("page");
+    assert!(thread.inferred, "matched by folder: {thread:?}");
+
+    let (status, result) = f.resume(&resume_body(KEY1, "claude", CLAUDE_ID)).await;
+    assert_eq!(status, 409, "{result:?}");
+    assert_eq!(refusal(&result), Some(SpawnRefusal::SessionLive));
+    assert_eq!(f.started().len(), 1, "only the desk's");
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn a_key_used_for_a_spawn_never_resumes_as_that_agent() {
+    let f = resumable(ON).await;
+    let (status, spawned) = f.post(&body(KEY1, "web", "claude", None)).await;
+    assert_eq!(status, 200, "{spawned:?}");
+    let SpawnResult::Spawned {
+        agent_id: spawned, ..
+    } = spawned
+    else {
+        panic!("not spawned: {spawned:?}");
+    };
+    let (status, resumed) = f.resume(&resume_body(KEY1, "claude", CLAUDE_ID)).await;
+    assert_eq!(status, 200, "{resumed:?}");
+    let SpawnResult::Spawned {
+        agent_id,
+        replayed: false,
+        ..
+    } = resumed
+    else {
+        panic!("not a fresh resume: {resumed:?}");
+    };
+    assert_ne!(agent_id, spawned, "never the spawned agent");
+    assert_eq!(
+        f.started(),
+        [
+            ("claude".to_owned(), Vec::new()),
+            (
+                "claude".to_owned(),
+                vec!["--resume".to_owned(), CLAUDE_ID.to_owned()]
+            ),
+        ]
+    );
     f.bridge.stop().await.expect("clean stop");
 }
 

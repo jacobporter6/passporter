@@ -217,6 +217,53 @@ async fn a_tab_the_user_split_is_never_closed() {
 }
 
 #[tokio::test]
+async fn a_change_while_the_audit_line_is_written_closes_nothing() {
+    let f = fixture().await;
+    let fake = f.bridge.fake();
+    // Right after the guard first reads the tab: the user splits it, or
+    // the agent starts a turn (its seq moves).
+    let split = f.spawned(KEY1).await;
+    let beside = pane_of(&split);
+    fake.after_next(Method::TabGet, move |fake| {
+        fake.split_beside(&beside);
+    });
+    let seq = f.seq(&split).await;
+    let (status, result) = f.end(&split, END1, seq, false).await;
+    assert_eq!(status, 403, "{result:?}");
+    assert_eq!(refusal(&result), Some(EndRefusal::NotSpawned));
+    assert_eq!(f.closed(), []);
+
+    let turned = f.spawned(KEY2).await;
+    let working = pane_of(&turned);
+    fake.after_next(Method::TabGet, move |fake| {
+        fake.set_status(&working, AgentStatus::Working);
+    });
+    let seq = f.seq(&turned).await;
+    let (status, result) = f.end(&turned, END2, seq, false).await;
+    assert_eq!(status, 409, "{result:?}");
+    assert_eq!(refusal(&result), Some(EndRefusal::Stale));
+    assert_eq!(f.closed(), []);
+
+    // Both passed the first check, so both were audited, with the refusal.
+    let lines = f.end_lines();
+    let phases: Vec<_> = lines
+        .iter()
+        .map(|l| (l["phase"].clone(), l["outcome"].clone()))
+        .collect();
+    assert_eq!(
+        phases,
+        [
+            (json!("execute"), json!(null)),
+            (json!("result"), json!("refused: not_spawned")),
+            (json!("execute"), json!(null)),
+            (json!("result"), json!("refused: stale")),
+        ],
+        "{lines:?}"
+    );
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
 async fn a_stale_seq_or_another_session_is_refused() {
     let f = fixture().await;
     let id = f.spawned(KEY1).await;

@@ -32,8 +32,10 @@ pub fn thread() -> Thread {
 ///
 /// A rollout is `<sessions>/YYYY/MM/DD/rollout-<start>-<session>.jsonl`,
 /// whose first line names the session's cwd. A live agent's rollout is
-/// searched for in the last 31 days only; past sessions are listed from
-/// every day.
+/// searched for in the last 31 days only, except the one of a session the
+/// agent was started to resume ([`LiveWant::resumed`]): `codex resume`
+/// appends to the original rollout, so that is searched for at any age.
+/// Past sessions are listed from every day.
 ///
 /// Without a session, a rollout started in the agent's cwd is matched: when
 /// the agent's start is known, the earliest one started at or after it (the
@@ -80,18 +82,21 @@ impl AgentAdapter for CodexAdapter {
     }
 
     fn live(&self, want: LiveWant) -> Box<dyn LiveLookup> {
-        let by_folder = want.session.is_none();
-        let wanted = want.session.map_or_else(
-            || CodexSession::LatestIn {
-                cwd: want.cwd,
-                not_before: want.not_before,
-            },
-            CodexSession::Id,
-        );
+        let (wanted, found) = match (want.session, want.resumed) {
+            (Some(id), _) => (CodexSession::Id(id), Found::Named),
+            (None, Some(id)) => (CodexSession::Resumed(id), Found::Resumed),
+            (None, None) => (
+                CodexSession::LatestIn {
+                    cwd: want.cwd,
+                    not_before: want.not_before,
+                },
+                Found::ByFolder,
+            ),
+        };
         Box::new(Live {
             lookup: CodexLookup::new(wanted).with_interval(want.scan_every),
             locator: Arc::clone(&self.locator),
-            by_folder,
+            found,
         })
     }
 
@@ -108,22 +113,32 @@ impl AgentAdapter for CodexAdapter {
     }
 }
 
-/// A rollout, named by herdr or matched by folder.
+/// A rollout, named by herdr, resumed, or matched by folder.
 #[derive(Debug)]
 struct Live {
     lookup: CodexLookup,
     locator: Arc<CodexLocator>,
-    by_folder: bool,
+    found: Found,
+}
+
+/// How a [`Live`] lookup's rollout is found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    /// By the session herdr names.
+    Named,
+    /// By the session the agent was started to resume (herdr names none).
+    Resumed,
+    /// By folder.
+    ByFolder,
 }
 
 impl LiveLookup for Live {
     fn poll(&mut self, now: Instant, _wall: SystemTime) -> Result<Option<Located>> {
         Ok(self.lookup.poll(&self.locator, now)?.map(|path| Located {
-            session: self
-                .by_folder
+            session: (self.found != Found::Named)
                 .then(|| CodexLocator::session_of(&path))
                 .flatten(),
-            inferred: self.by_folder,
+            inferred: self.found == Found::ByFolder,
             path,
         }))
     }
