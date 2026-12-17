@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use bridge::history::HistorySettings;
 use bridge::server::{AuthFuture, AuthRejection, AuthRequest, Authenticator, Principal};
 use protocol::{HistoryHits, Scope, SpawnKind, ThreadContent, ThreadPage};
 use serde_json::{Value, json};
@@ -96,6 +97,17 @@ impl Trees {
     }
 
     async fn bridge_with(&self, auth: Arc<dyn Authenticator>, history: bool) -> Bridge {
+        self.bridge_tuned(auth, history, |_| {}).await
+    }
+
+    /// A bridge over these trees, history as `history` says, its history
+    /// settings changed by `tune`.
+    async fn bridge_tuned(
+        &self,
+        auth: Arc<dyn Authenticator>,
+        history: bool,
+        tune: impl FnOnce(&mut HistorySettings),
+    ) -> Bridge {
         let (projects, sessions, index) = (self.projects(), self.sessions(), self.index());
         Bridge::start_full(CuttableHerdr::new(), auth, move |settings| {
             settings.threads.adapters = settings
@@ -107,6 +119,7 @@ impl Trees {
             if history {
                 enable_history(settings, &index);
             }
+            tune(&mut settings.history);
         })
         .await
     }
@@ -235,6 +248,44 @@ async fn the_hit_cursor_is_on_the_page_opened_from_it() {
         assert_eq!(status, 200, "{body}");
         let later: ThreadPage = serde_json::from_str(&body).expect("page");
         assert!(later.items.iter().all(|item| item.cursor > hit.cursor));
+    }
+    bridge.stop().await.expect("stops");
+}
+
+#[tokio::test]
+async fn a_sync_out_of_budget_goes_on_at_once_and_is_indexing_until_done() {
+    let trees = Trees::new();
+    let third = trees
+        .projects()
+        .join("-home-me-git-gamma")
+        .join("00000000-0000-4000-8000-00000000000c.jsonl");
+    write_old(
+        &third,
+        &[json!({"type": "user", "cwd": "/home/me/git/gamma",
+            "timestamp": "2026-11-09T09:00:00.000Z",
+            "message": {"role": "user", "content": "the quokka session"}})],
+    );
+    // One file per batch; the next periodic sync is an hour off.
+    let bridge = trees
+        .bridge_tuned(Arc::new(StubAuth), true, |settings| {
+            settings.batch.max_files = 1;
+        })
+        .await;
+
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let (status, body) = get(&bridge, "/v1/history?q=the").await;
+        assert_eq!(status, 200, "{body}");
+        let hits: HistoryHits = serde_json::from_str(&body).expect("hits");
+        if !hits.indexing {
+            assert_eq!(hits.hits.len(), 3, "done only with every file: {hits:?}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "batches out of budget waited for the next sync: {hits:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     bridge.stop().await.expect("stops");
 }

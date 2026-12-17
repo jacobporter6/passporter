@@ -12,7 +12,7 @@ use percent_encoding::percent_decode_str;
 use protocol::{HistoryQuery, SessionRef};
 use serde_json::{Map, Value};
 
-use super::History;
+use super::{History, SearchError};
 use crate::server::{AppState, query, thread_query};
 
 /// The history routes, for the `/v1` router (behind its auth check).
@@ -51,6 +51,8 @@ fn search_query(raw: Option<&str>) -> Result<HistoryQuery, StatusCode> {
 }
 
 /// The past sessions matching the query, best first, one hit each.
+/// Answers 503 for a search that a newer one replaced or that ran out of
+/// time.
 async fn search(State(state): State<AppState>, RawQuery(raw): RawQuery) -> Response {
     let history = match history(&state) {
         Ok(history) => history,
@@ -60,14 +62,15 @@ async fn search(State(state): State<AppState>, RawQuery(raw): RawQuery) -> Respo
         Ok(query) => query,
         Err(status) => return status.into_response(),
     };
-    match tokio::task::spawn_blocking(move || history.search(&query)).await {
-        Ok(Ok(hits)) => Json(hits).into_response(),
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "history search failed");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    match history.search(query).await {
+        Ok(hits) => Json(hits).into_response(),
+        Err(SearchError::Superseded) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(error @ SearchError::TimedOut) => {
+            tracing::info!(%error, "history search stopped");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
-        Err(error) => {
-            tracing::error!(%error, "history search task failed");
+        Err(error @ (SearchError::Index(_) | SearchError::Task(_))) => {
+            tracing::warn!(%error, "history search failed");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }

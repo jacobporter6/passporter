@@ -29,7 +29,8 @@ use crate::thread::Thread;
 /// # Adding an agent kind
 ///
 /// 1. A [`protocol::AgentKind`] variant with its herdr name (plus a
-///    `SpawnKind` if it is spawnable).
+///    `SpawnKind` if it is spawnable: history search and resume cover
+///    spawnable kinds only, so the bridge does not index another kind).
 /// 2. A `transcripts/src/<kind>/` module implementing this trait, with its
 ///    parse state, plus one arm in the crate-internal `Parser` enum (in
 ///    `thread/mod.rs`) and one line in [`Adapters::builtin`].

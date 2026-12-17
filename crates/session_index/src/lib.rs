@@ -24,6 +24,7 @@ mod open;
 mod search;
 mod sync;
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -78,6 +79,13 @@ impl Index {
         search::search(&self.conn, text, kind, limit)
     }
 
+    /// A handle that stops what this index is running from another
+    /// thread (see [`Interrupt`]).
+    #[must_use]
+    pub fn interrupt_handle(&self) -> Interrupt {
+        Interrupt(self.conn.get_interrupt_handle())
+    }
+
     /// Where session `id` of `kind` is, if it has been indexed.
     pub fn lookup(&self, kind: AgentKind, id: &SessionId) -> Result<Option<Indexed>> {
         let Some(kind) = kind.herdr_name() else {
@@ -98,6 +106,24 @@ impl Index {
             )
             .optional()
             .map_err(|source| Error::sqlite("looking up a session in", source))
+    }
+}
+
+/// Stops an [`Index`] call running on another thread, e.g. a search past
+/// its deadline: the call fails with an [`Error::Sqlite`] whose source is
+/// `SQLITE_INTERRUPT`. A call started after it is not affected.
+pub struct Interrupt(rusqlite::InterruptHandle);
+
+impl Interrupt {
+    /// Interrupts the index's running call, if any.
+    pub fn interrupt(&self) {
+        self.0.interrupt();
+    }
+}
+
+impl fmt::Debug for Interrupt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Interrupt").finish_non_exhaustive()
     }
 }
 
