@@ -208,6 +208,7 @@ fn a_reader_finds_and_follows_a_rollout() {
         cwd: "/work/codex-probe".into(),
         session: None,
         not_before: None,
+        resumed: None,
         scan_every: std::time::Duration::ZERO,
     });
     let found = live

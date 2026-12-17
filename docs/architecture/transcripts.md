@@ -84,6 +84,14 @@ the foreground cwd elsewhere.
 - **Codex** writes `~/.codex/sessions/YYYY/MM/DD/rollout-<start>-<session>.jsonl`,
   found by session id, else by cwd. Nothing else under `~/.codex` is read: it
   holds credentials.
+- **An agent a resume started** (`POST /v1/history/resume`) that herdr
+  reports without a session id is looked up by the session it resumed
+  where the adapter can (`LiveWant::resumed`): `codex resume` goes on in
+  the original rollout, started long before the agent, so a folder match
+  would never take it; that rollout is searched for at any age. Claude is
+  still matched by folder, which finds a resumed transcript too since it is
+  written after the agent starts. The bridge knows the session by the
+  agent's herdr name, only while the process that started it runs.
 
 TL;DRs, headlines, status lines and suggestions are made only when herdr
 reports the session id, never from a transcript guessed by folder.

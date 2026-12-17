@@ -34,6 +34,11 @@
 //! the session, it is handed back (replayed) without a new start, budget
 //! or `execute` line; not listed yet, the launch meets herdr's
 //! `agent_name_taken` and replays it the same way.
+//!
+//! Before the agent starts, its name and session are noted with the
+//! threads ([`Threads::note_resumed`]), so a resumed agent herdr reports
+//! without a session still reads its own transcript, not one guessed by
+//! folder.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -388,6 +393,14 @@ async fn decide_and_resume(
         first_prompt: None,
         resumes: Some(request.session.id.clone()),
     };
+    // Before the agent starts, so its first thread lookup already knows
+    // the session when herdr reports none.
+    let settings = &state.spawner.settings;
+    state.threads.note_resumed(
+        name.as_str(),
+        &request.session.id,
+        settings.ready_wait + settings.listed_wait,
+    );
     let claim = match start {
         Start::Fresh(claim) => claim,
         Start::Replay => {

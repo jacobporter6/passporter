@@ -11,7 +11,9 @@ use std::time::{Duration, Instant, SystemTime};
 use bridge::auth::RateLimit;
 use bridge::server::{AuthFuture, AuthRejection, AuthRequest, Authenticator, Principal};
 use herdr::{AgentName, AgentSession, Call, Herdr, StartAgent};
-use protocol::{HistoryHits, Scope, SpawnKind, SpawnRefusal, SpawnResult};
+use protocol::{
+    HistoryHits, Scope, SpawnKind, SpawnRefusal, SpawnResult, ThreadContent, ThreadPage,
+};
 use serde_json::{Value, json};
 use transcripts::claude::ClaudeAdapter;
 use transcripts::codex::CodexAdapter;
@@ -493,6 +495,60 @@ async fn a_resumed_agent_without_a_session_keeps_it_live_until_it_is_gone() {
 }
 
 #[tokio::test]
+async fn a_resumed_codex_agent_without_a_session_reads_the_session_it_resumed() {
+    let f = resumable(Opts {
+        sessions: Sessions::Unreported,
+        ..ON
+    })
+    .await;
+    // A later session of the same folder: what a folder match would take
+    // when the agent's start is unknown (and the resumed one started long
+    // before the agent, so a match from its start would take nothing).
+    let api = f.tmp.path().join("repos/api");
+    let later = "019a6338-0bb3-7d52-a4d4-7e2c6f5e8a12";
+    write_old(
+        &f.tmp
+            .path()
+            .join("codex/2026/11/09")
+            .join(format!("rollout-2026-11-09T10-00-00-{later}.jsonl")),
+        &[
+            json!({"timestamp": "2026-11-09T10:00:00.000Z", "type": "session_meta",
+                "payload": {"id": later, "timestamp": "2026-11-09T10:00:00.000Z", "cwd": api}}),
+            json!({"timestamp": "2026-11-09T10:00:05.000Z", "type": "response_item",
+                "payload": {"type": "message", "role": "user",
+                            "content": [{"type": "input_text", "text": "giraffe"}]}}),
+        ],
+    );
+    let (status, result) = f.resume(&resume_body(KEY1, "codex", CODEX_ID)).await;
+    assert_eq!(status, 200, "{result:?}");
+    let SpawnResult::Spawned { agent_id, .. } = result else {
+        panic!("not resumed: {result:?}");
+    };
+    assert_eq!(agent_id.session(), None, "listed without a session");
+
+    let response = f
+        .bridge
+        .get_authed(&format!("/v1/agents/{agent_id}/thread"))
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let page: ThreadPage = serde_json::from_str(&response.body).expect("thread page");
+    let said: Vec<&str> = page
+        .items
+        .iter()
+        .filter_map(|item| match &item.content {
+            ThreadContent::User { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said, ["okapi"], "the resumed session's rollout");
+    assert!(
+        !page.inferred,
+        "found by the session it resumed, not guessed"
+    );
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
 async fn a_session_matched_to_a_listed_agent_by_folder_is_live() {
     let f = resumable(ON).await;
     // A Claude agent at the desk with hooks off: herdr reports no
@@ -543,7 +599,7 @@ async fn a_session_matched_to_a_listed_agent_by_folder_is_live() {
         .get_authed(&format!("/v1/agents/{id}/thread"))
         .await;
     assert_eq!(response.status, 200, "{}", response.body);
-    let thread: protocol::ThreadPage = serde_json::from_str(&response.body).expect("page");
+    let thread: ThreadPage = serde_json::from_str(&response.body).expect("page");
     assert!(thread.inferred, "matched by folder: {thread:?}");
 
     let (status, result) = f.resume(&resume_body(KEY1, "claude", CLAUDE_ID)).await;

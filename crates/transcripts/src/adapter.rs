@@ -128,6 +128,12 @@ pub struct LiveWant {
     /// The session herdr names, if any. Without one, the transcript is
     /// matched by folder.
     pub session: Option<SessionId>,
+    /// The session the agent was started to resume, when herdr names none
+    /// (a resume the bridge started). An adapter whose CLI continues a
+    /// resumed session in its original transcript, however old, looks
+    /// that up instead of matching by folder (Codex); one whose folder
+    /// match already finds it ignores this (Claude).
+    pub resumed: Option<SessionId>,
     /// When the agent started, if known: a folder match is never a file
     /// last written (Claude) or started (Codex) before then.
     pub not_before: Option<protocol::Timestamp>,
@@ -153,8 +159,8 @@ pub struct Located {
     pub path: PathBuf,
     /// Matched by folder: herdr named no session.
     pub inferred: bool,
-    /// The matched session (from the file name); set only for a folder
-    /// match.
+    /// The session found (from the file name) when herdr named none: the
+    /// one matched by folder, or [`LiveWant::resumed`].
     pub session: Option<SessionId>,
 }
 
