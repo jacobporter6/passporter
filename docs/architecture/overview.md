@@ -58,6 +58,7 @@ flowchart TB
 | `crates/web` | The phone app: Leptos compiled to WASM, offline-first | [Web app](web.md) |
 | `crates/protocol` | Wire types compiled into both, so an API mismatch is a build error | [Protocol](protocol.md) |
 | `crates/transcripts` | Agent session files as threads: one module per agent kind (Claude Code, Codex) behind an adapter | [Transcripts](transcripts.md) |
+| `crates/session_index` | The past-session search index: one SQLite FTS5 file, a deletable cache rebuilt from the transcripts; the bridge's only map from a session id to its file | [Past sessions](../app/history.md), [History index](../operations/history.md) |
 | `crates/herdr` | Typed client for herdr's socket API, plus a fake for tests | [herdr integration](herdr.md) |
 | `crates/summarize` | TL;DRs, headlines, status lines and suggestions through `claude -p` | [TL;DR and summaries](../app/summaries.md) |
 | `crates/xtask` | Repository chores: pruning build output, scrubbing the corpus | [Transcript corpus](../corpus.md) |

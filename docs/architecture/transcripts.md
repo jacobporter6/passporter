@@ -5,6 +5,7 @@ sidebar:
 sources:
   - crates/transcripts/src/lib.rs
   - crates/transcripts/src/adapter.rs
+  - crates/transcripts/src/items.rs
   - crates/transcripts/src/claude/mod.rs
   - crates/transcripts/src/claude/folder.rs
   - crates/transcripts/src/codex/mod.rs
@@ -98,6 +99,25 @@ reports the session id, never from a transcript guessed by folder.
   **epoch** changes and the phone refetches from the start.
 - On the bridge, one reader per open agent (at most 16) is polled every
   second, and changes are pushed to the phone as `thread_items`.
+
+## Past sessions
+
+The same adapters list and describe sessions that are over, for the
+history index (`crates/session_index`) and for resume:
+
+- `session_files` lists every main session file under the adapter's root,
+  however old, by `lstat` only: Claude's subagent files are left out, and
+  for Codex only `~/.codex/sessions` is listed (never `archived_sessions`).
+- `describe` reads the start of one file for its session id, the folder it
+  ran in and when it started. A file whose id is not a UUID is no session.
+- `each_item` streams one file's user and assistant messages, with the
+  cursor each has in a fresh reader, so a search hit opens at its message.
+- `resume_args` is the command line that starts a session again
+  (`--resume <id>`, `resume <id>`), built only from a `ResumableId`, a
+  lowercase hyphenated UUID that cannot read as a flag.
+- `owns` says whether a path is a regular file (not a symlink) whose
+  canonical path lies under the adapter's root. The bridge opens a path the
+  index returns only if its adapter owns it.
 
 ## Untrusted and undocumented
 

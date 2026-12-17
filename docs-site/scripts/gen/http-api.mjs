@@ -63,7 +63,7 @@ export function fnBody(src, name) {
  */
 export function chainRoutes(chain, { prefix = '', authLayer = /^require_auth/ } = {}) {
   const calls = [];
-  const re = /\.(route|layer|nest_service)\(/g;
+  const re = /\.(route|layer|nest_service|merge)\(/g;
   for (let m; (m = re.exec(chain)); ) {
     const args = balanced(chain, m.index + m[0].length - 1);
     calls.push({ kind: m[1], args });
@@ -72,6 +72,15 @@ export function chainRoutes(chain, { prefix = '', authLayer = /^require_auth/ } 
   const routes = [];
   const nests = [];
   for (const [i, c] of calls.entries()) {
+    const later = calls.slice(i + 1);
+    const authed = later.some((l) => l.kind === 'layer' && authLayer.test(l.args.trim()));
+    if (c.kind === 'merge') {
+      // `.merge(crate::m::router())`: a module's own routes, under the layers that follow.
+      const m = /^\s*(crate::[\w:]+)::router\(\)\s*$/.exec(c.args);
+      if (!m) continue;
+      routes.push(...moduleRoutes(m[1], prefix).map((r) => ({ ...r, auth: r.auth || authed })));
+      continue;
+    }
     if (c.kind === 'nest_service') {
       const n = /^\s*"([^"]+)"/.exec(c.args);
       if (n) nests.push(prefix + n[1]);
@@ -80,12 +89,29 @@ export function chainRoutes(chain, { prefix = '', authLayer = /^require_auth/ } 
     if (c.kind !== 'route') continue;
     const p = /^\s*"([^"]+)"\s*,([\s\S]*)$/.exec(c.args);
     if (!p) throw new Error(`cannot read route: ${c.args.slice(0, 80)}`);
-    const auth = calls.slice(i + 1).some((later) => later.kind === 'layer' && authLayer.test(later.args.trim()));
-    const handlers = [...p[2].matchAll(new RegExp(`(?:^|[.\\s])(${METHODS.join('|')})\\(([\\w:]+)`, 'g'))];
+    const auth = authed;
+    const handlers = [...p[2].matchAll(new RegExp(`(?:^|[.\\s]|::)(${METHODS.join('|')})\\(([\\w:]+)`, 'g'))];
     if (!handlers.length) throw new Error(`route ${p[1]} has no method handler`);
     for (const [, method, handler] of handlers) routes.push({ method: method.toUpperCase(), path: prefix + p[1], handler, auth });
   }
   return { routes, nests };
+}
+
+/**
+ * The routes of `fn router()` in a bridge module (`crate::m`), following a
+ * `use self::sub::router;` re-export. Each route remembers its source file,
+ * so its handler resolves from there.
+ */
+export function moduleRoutes(modPath, prefix) {
+  let { file } = handlerFile(SERVER, `${modPath}::router`);
+  let src = readText(file);
+  if (!/\bfn router\b/.test(src)) {
+    const sub = /use self::(\w+)::router;/.exec(src);
+    if (!sub) throw new Error(`${file}: no fn router and no re-export of one`);
+    ({ file } = handlerFile(file, `${sub[1]}::router`));
+    src = readText(file);
+  }
+  return chainRoutes(fnBody(src, 'router'), { prefix }).routes.map((r) => ({ ...r, from: file }));
 }
 
 /** The `///` doc comment directly above the free `async fn name` in Rust source ('' if none), or null if there is no such fn. */
@@ -136,7 +162,9 @@ const tidy = (rest) => rest.replace(/\s*\(see `crate::[^`]*`[^()]*\)/g, '').repl
 export function describe({ method, path }, handlerDocText, moduleDocText) {
   const route = `${method} ${path.replace(/\{(\w+)\}/g, ':$1')}`;
   // `GET /v1/x`, `GET /v1/x[?turn=<n>]`, `GET /v1/x?since=`: the route, then an optional query.
-  const mention = new RegExp('^\\s*(?:-\\s+)?`' + route.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?:\\[?\\?[^`]*)?`\\s*(?:[:.,]\\s*)?');
+  // A parameter may be written `:id` or `{id}`.
+  const escaped = route.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/:(\w+)/g, '(?::$1|\\{$1\\})');
+  const mention = new RegExp('^\\s*(?:-\\s+)?`' + escaped + '(?:\\[?\\?[^`]*)?`\\s*(?:[:.,]\\s*)?');
   const blocks = (doc) => doc.split(/\n\s*\n|\n(?=\s*- )/).map(plain).filter(Boolean);
   for (const block of blocks(handlerDocText)) {
     const rest = tidy(block.replace(mention, ''));
@@ -176,8 +204,10 @@ export function bridgeRoutes() {
   const body = fnBody(readText(SERVER), 'router');
   const routes = [];
   const nests = [];
-  for (const block of body.matchAll(/let \w+ = Router::new\(\)([\s\S]*?);\n/g)) {
-    const r = chainRoutes(block[1], { prefix: '/v1' });
+  for (const block of body.matchAll(/let \w+ = (Router::new\(\)|crate::[\w:]+::router\(\))([\s\S]*?);\n/g)) {
+    // A chain that starts from a module's router reads as one that merges it.
+    const head = block[1].startsWith('crate::') ? `.merge(${block[1]})` : '';
+    const r = chainRoutes(head + block[2], { prefix: '/v1' });
     routes.push(...r.routes);
     nests.push(...r.nests);
   }

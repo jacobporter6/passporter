@@ -74,6 +74,7 @@ test('describe: the handler doc after the route, else the module bullet naming i
   const shared = '//! Runbooks: named operations (`GET /v1/runbooks`, `POST /v1/runbooks/:name/run`). Never shell.';
   assert.equal(describe({ method: 'POST', path: '/v1/runbooks/{name}/run' }, '`POST /v1/runbooks/:name/run`.', moduleDoc(shared)), 'Runbooks: named operations.');
   assert.equal(describe({ method: 'GET', path: '/v1/z' }, '', ''), '');
+  assert.equal(describe({ method: 'GET', path: '/v1/a/{id}' }, '`GET /v1/a/{id}`: one item.', ''), 'One item.');
 });
 
 test('the real router: every route resolves, with the expected access rules', () => {
@@ -84,6 +85,11 @@ test('the real router: every route resolves, with the expected access rules', ()
   assert.equal(find('POST', '/v1/agents')?.auth, true);
   assert.equal(find('PATCH', '/v1/audio/{id}')?.auth, true);
   assert.equal(find('POST', '/v1/attachments')?.auth, true);
+  // Merged module routers: `crate::spawn::router()` and `crate::history::router()`.
+  assert.equal(find('POST', '/v1/agents/{id}/end')?.auth, true);
+  assert.equal(find('POST', '/v1/history/resume')?.auth, true);
+  assert.equal(find('GET', '/v1/history')?.auth, true);
+  assert.equal(find('GET', '/v1/history/{kind}/{id}/thread')?.auth, true);
   assert.equal(find('GET', '/v1/version')?.auth, false);
   assert.equal(find('POST', '/v1/auth/pair')?.auth, false);
   for (const r of routes) assert.ok(r.doc.length > 0, `${r.method} ${r.path} has no doc summary`);

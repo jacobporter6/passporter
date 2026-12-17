@@ -8,6 +8,8 @@ sources:
   - crates/protocol/src/policy.rs
   - crates/protocol/src/event.rs
   - crates/protocol/src/pending.rs
+  - crates/protocol/src/history.rs
+  - crates/protocol/src/end.rs
 ---
 
 # Protocol
@@ -34,15 +36,21 @@ error rather than a runtime surprise. Its only dependency is `serde`.
 
 | Area | Types | Used by |
 | --- | --- | --- |
-| Agents | `Agent`, `AgentId` (`<pane>` or `<pane>~<session>`), `AgentStatus`, `Seq` | `GET /v1/agents`, the stream |
+| Agents | `Agent`, `AgentId` (`<pane>` or `<pane>~<session>`), `AgentStatus`, `Seq`; `Agent.can` (`AgentCaps`: `thread` when the bridge reads its transcript, `end` when the phone may end it), sent only when set | `GET /v1/agents`, the stream |
 | Threads | `ThreadPage`, `ThreadItem` (user and assistant messages, tool calls, diffs), cursors and epochs | `GET /v1/agents/:id/thread` |
 | Dialogs | `PendingInput` (kind, prompt, detail, options with keys and risk, source, confidence) | `GET /v1/agents/:id/pending` |
 | Summaries | `Tldr`, `Headline`, `StatusLine`, suggestions | TL;DR, thread, agent list |
 | Actions | `Action` with kind `prompt`, `choose`, `keys` or `interrupt`; `ActionResult` (`sent`, `failed`, `stale`, `refused`) | `POST /v1/actions` |
 | Keys | `AllowedKey`: digits, arrows, Enter, Esc, Tab, Ctrl+C | keypad, actions, terminals |
 | Features | spawn, runbook, command, attachment and audio requests and results | their endpoints |
+| End | `EndRequest` (`idempotencyKey`, `expectedSeq`, `confirm`), `EndResult` (`ended` or refused: `busy`, `not_spawned`, `stale`, `gone`, `disabled`, …) | `POST /v1/agents/:id/end` |
+| History | `SessionRef` (kind and session id, never a path), `HistoryQuery` (`q` as `SearchText`, `kind`, `limit`), `HistoryHits` (one `HistoryHit` per session: project name, snippet with char-range marks, cursor; `indexing` while the first sync runs), `ResumeRequest` (the session only: no arguments, no folder), answered by `SpawnResult` with the refusals `unknown_session`, `session_live`, `outside_projects` | `/v1/history`, `/v1/history/:kind/:id/thread`, `POST /v1/history/resume` |
 | Stream | `AgentEvent`: `snapshot`, `agent_updated`, `agent_removed`, `thread_items`, `pending_changed`, `tldr_ready`, `headline_ready`, `runbook_updated`, … | `WS /v1/stream` |
 | Auth | pairing, challenge and session messages; `StreamAuth` | `/v1/auth/*`, the stream |
+
+Ending an agent is deliberately not an action kind: it has its own
+request type and endpoint, is never queued by the outbox and never comes
+from the car ([design D9](../design.md#11-decisions)).
 
 ## An action
 
