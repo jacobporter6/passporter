@@ -9,3 +9,8 @@ dist/
 .env*
 .claude/settings.local.json
 .claude/worktrees/
+
+# This machine's deployment: private notes (docs/local/, which the docs
+# privacy check reads) and local tooling (local/). Never committed.
+/docs/local/
+/local/
