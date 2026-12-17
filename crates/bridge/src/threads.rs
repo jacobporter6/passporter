@@ -810,9 +810,9 @@ impl Threads {
     fn forget_resumes(&self, now: Instant) {
         let names: std::collections::HashSet<String> = self
             .hub
-            .placed_agents()
-            .into_iter()
-            .filter_map(|(_, placement)| placement.name)
+            .agents()
+            .iter()
+            .filter_map(|agent| self.hub.placement(agent.id.pane())?.name)
             .collect();
         self.resumed().retain(|name, resumed| {
             if names.contains(name) {
@@ -1151,7 +1151,6 @@ mod tests {
         let placed = |name: &str| crate::registry::Placement {
             workspace: None,
             name: Some(name.to_owned()),
-            tab: herdr::TabId::new("w1:t1"),
             workspace_id: herdr::WorkspaceId::new("w1"),
         };
         let adapters = Adapters::default().with(Arc::new(CodexAdapter::new(&sessions)));

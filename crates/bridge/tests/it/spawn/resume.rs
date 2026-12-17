@@ -573,7 +573,7 @@ async fn a_session_matched_to_a_listed_agent_by_folder_is_live() {
         .tmp
         .path()
         .join("claude")
-        .join(transcripts::project_slug(&web))
+        .join(transcripts::claude::project_slug(&web))
         .join(format!("{CLAUDE_ID}.jsonl"));
     fs::File::options()
         .append(true)

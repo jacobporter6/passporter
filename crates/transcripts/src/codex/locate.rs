@@ -217,15 +217,20 @@ impl CodexLocator {
     }
 
     /// The `YYYY/MM/DD` directories, newest first, at most [`MAX_DAYS`].
-    /// Any directory that cannot be listed fails the search: a session it
-    /// hides could be the one looked for.
     fn days(&self) -> Result<Vec<PathBuf>> {
+        self.days_upto(MAX_DAYS)
+    }
+
+    /// The `YYYY/MM/DD` directories, newest first, at most `max`. Any
+    /// directory that cannot be listed fails the search: a session it
+    /// hides could be the one looked for.
+    fn days_upto(&self, max: usize) -> Result<Vec<PathBuf>> {
         let mut days = Vec::new();
         for year in numbered_dirs(&self.sessions, 4)? {
             for month in numbered_dirs(&year, 2)? {
                 for day in numbered_dirs(&month, 2)? {
                     days.push(day);
-                    if days.len() >= MAX_DAYS {
+                    if days.len() >= max {
                         return Ok(days);
                     }
                 }
