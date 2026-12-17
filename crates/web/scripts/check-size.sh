@@ -21,7 +21,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 crate="$here/.."
 dist="${1:-$crate/dist}"
-wasm_budget="${WASM_BUDGET:-409600}" # 400 KiB
+wasm_budget="${WASM_BUDGET:-413696}" # 404 KiB: serde 1.0.230 and serde_json 1.0.157 add ~1 KB
 js_budget="${JS_BUDGET:-20480}"      # 20 KiB
 notice_budget="${NOTICE_BUDGET:-81920}" # 80 KiB
 voice_budget="${VOICE_BUDGET:-114688}"  # 112 KiB: queue + the app's native recorder layer
