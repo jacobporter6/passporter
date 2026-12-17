@@ -5,15 +5,19 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use protocol::{AgentKind, ThreadContent};
+use protocol::{AgentKind, ThreadContent, ThreadCursor};
 use serde_json::{Value, json};
 use session_index::{Budget, Index, SyncStats};
 use tempfile::TempDir;
 use transcripts::claude::ClaudeAdapter;
 use transcripts::codex::CodexAdapter;
-use transcripts::{Adapters, AgentAdapter, PARSER_VERSION, SessionId};
+use transcripts::{
+    Adapters, AgentAdapter, LiveLookup, LiveWant, PARSER_VERSION, PastSession, SessionFile,
+    SessionId, Thread,
+};
 
 const CLAUDE_ID: &str = "bcb59b47-a307-4f07-9239-9e7513f93895";
 const CLAUDE_OTHER: &str = "0d1c2b3a-4f5e-4a6b-8c7d-9e0f1a2b3c4d";
@@ -706,4 +710,182 @@ fn damaged_pages_are_recreated() {
     assert_eq!(count(&index, "flaky", None), 0, "rebuilt empty");
     assert_eq!(sync(&mut index, &fx.adapters()).indexed, 1);
     assert_eq!(count(&index, "flaky", None), 1);
+}
+
+/// A Claude adapter that describes every file it lists without reading
+/// it, counting the calls: a file it cannot read fails only later, when
+/// its messages are read.
+#[derive(Debug)]
+struct Undescribed {
+    inner: ClaudeAdapter,
+    describes: AtomicUsize,
+}
+
+impl AgentAdapter for Undescribed {
+    fn kind(&self) -> AgentKind {
+        self.inner.kind()
+    }
+
+    fn root(&self) -> &Path {
+        self.inner.root()
+    }
+
+    fn thread(&self) -> Thread {
+        self.inner.thread()
+    }
+
+    fn live(&self, want: LiveWant) -> Box<dyn LiveLookup> {
+        self.inner.live(want)
+    }
+
+    fn session_files(&self) -> transcripts::Result<Vec<SessionFile>> {
+        self.inner.session_files()
+    }
+
+    fn describe(&self, file: &SessionFile) -> transcripts::Result<Option<PastSession>> {
+        self.describes.fetch_add(1, Ordering::Relaxed);
+        let stem = file.path.file_stem().and_then(|s| s.to_str());
+        Ok(stem.map(|stem| PastSession {
+            kind: AgentKind::Claude,
+            id: session(stem),
+            file: file.clone(),
+            cwd: None,
+            started: None,
+        }))
+    }
+
+    fn resume_args(&self, id: &SessionId) -> Vec<String> {
+        self.inner.resume_args(id)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_file_never_indexed_waits_for_a_change() {
+    let fx = Fixture::new();
+    let path = fx.claude_session(CLAUDE_ID, "the flaky test", "a");
+    let adapter = Arc::new(Undescribed {
+        inner: fx.claude(),
+        describes: AtomicUsize::new(0),
+    });
+    let adapters = Adapters::default().with(Arc::clone(&adapter) as Arc<dyn AgentAdapter>);
+    let mut index = fx.open();
+    if !lock_out(&path) {
+        return;
+    }
+    let first = index.sync(&adapters, budget());
+    let second = index.sync(&adapters, budget());
+    restore(&path);
+    let (first, second) = (first.expect("sync"), second.expect("sync"));
+    assert_eq!((first.indexed, first.skipped), (0, 1));
+    assert_eq!((second.indexed, second.skipped), (0, 1));
+    assert_eq!(adapter.describes.load(Ordering::Relaxed), 1, "not reread");
+
+    age(&path, Duration::from_mins(20));
+    assert_eq!(sync(&mut index, &adapters).indexed, 1);
+    assert_eq!(adapter.describes.load(Ordering::Relaxed), 2);
+    assert_eq!(count(&index, "flaky", None), 1);
+}
+
+#[test]
+fn a_sync_waits_out_another_connections_write() {
+    let fx = Fixture::new();
+    fx.claude_session(CLAUDE_ID, "the flaky test", "a");
+    let mut index = fx.open();
+    assert_eq!(sync(&mut index, &fx.adapters()).indexed, 1);
+    fx.claude_session(CLAUDE_OTHER, "the zebra bug", "b");
+
+    // Another bridge on the same file, mid-write.
+    let other = rusqlite::Connection::open(fx.index_path()).expect("open");
+    other
+        .execute_batch("BEGIN IMMEDIATE; UPDATE sessions SET cwd = cwd;")
+        .expect("write");
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        other.execute_batch("COMMIT").expect("commit");
+    });
+    let stats = index.sync(&fx.adapters(), budget());
+    writer.join().expect("writer");
+    let stats = stats.expect("a sync waits rather than fails");
+    assert_eq!((stats.indexed, stats.skipped), (1, 1));
+    assert_eq!(count(&index, "zebra", None), 1);
+}
+
+/// The cursors of the messages in the Claude transcript at `path` that
+/// contain `word`, in order.
+fn cursors(fx: &Fixture, path: PathBuf, word: &str) -> Vec<ThreadCursor> {
+    let mut reader = fx.claude().reader(path);
+    reader.refresh().expect("read");
+    reader
+        .thread()
+        .items()
+        .iter()
+        .filter(|item| match &item.content {
+            ThreadContent::User { text } | ThreadContent::Assistant { text } => text.contains(word),
+            _ => false,
+        })
+        .map(|item| item.cursor)
+        .collect()
+}
+
+/// A Claude transcript in `/w` with a user then an assistant message, both
+/// `text`, written at `user_at` and `assistant_at`.
+fn twin_messages(fx: &Fixture, id: &str, text: &str, user_at: &str, assistant_at: &str) -> PathBuf {
+    let user = json!({"type": "user", "cwd": "/w", "timestamp": user_at,
+        "message": {"role": "user", "content": text}});
+    let assistant = json!({"type": "assistant", "timestamp": assistant_at,
+        "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}});
+    let path = fx.claude_path(id);
+    write_old(&path, &format!("{user}\n{assistant}\n"));
+    path
+}
+
+#[test]
+fn equal_matches_in_a_session_go_to_the_newest() {
+    let fx = Fixture::new();
+    // The earlier message written later: the time decides, not the place.
+    let by_time = twin_messages(
+        &fx,
+        CLAUDE_ID,
+        "the zebra bug",
+        "2026-11-08T13:45:40.000Z",
+        "2026-11-08T13:45:33.000Z",
+    );
+    // Written at the same time: the later message wins.
+    let by_place = twin_messages(
+        &fx,
+        CLAUDE_OTHER,
+        "the quokka bug",
+        "2026-11-08T13:45:33.000Z",
+        "2026-11-08T13:45:33.000Z",
+    );
+    let mut index = fx.open();
+    assert_eq!(sync(&mut index, &fx.adapters()).indexed, 2);
+    for (path, word, want) in [(by_time, "zebra", 0), (by_place, "quokka", 1)] {
+        let cursors = cursors(&fx, path, word);
+        assert_eq!(cursors.len(), 2, "{word}");
+        let hits = index.search(word, None, 10).expect("search");
+        assert_eq!(hits.len(), 1, "{word}");
+        assert_eq!(hits[0].more, 1, "{word}");
+        assert_eq!(hits[0].cursor, cursors[want], "{word}");
+    }
+}
+
+#[test]
+fn equal_matches_across_sessions_go_newest_first() {
+    let fx = Fixture::new();
+    let older = fx.claude_session(CLAUDE_ID, "the flaky test", "a");
+    let newer = fx.claude_session(CLAUDE_OTHER, "the flaky test", "a");
+    age(&older, Duration::from_hours(2));
+    age(&newer, Duration::from_hours(1));
+    let mut index = fx.open();
+    // The newer is indexed first, so the row order alone would put it last.
+    assert_eq!(sync(&mut index, &fx.adapters()).indexed, 2);
+    assert_eq!(
+        ids(&index, "flaky", None),
+        [
+            (AgentKind::Claude, CLAUDE_OTHER.into()),
+            (AgentKind::Claude, CLAUDE_ID.into())
+        ]
+    );
 }

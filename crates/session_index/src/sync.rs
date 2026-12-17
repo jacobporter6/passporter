@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use transcripts::{Adapters, AgentAdapter, Harvested, Role, SessionFile};
 
 use crate::error::{Error, Result};
@@ -236,7 +236,7 @@ fn index_file(conn: &mut Connection, next: &Changed) -> Result<Outcome> {
         Ok(session) => session,
         Err(err) => {
             tracing::warn!(kind = next.kind, %err, "history index: cannot describe a session");
-            return pass_over(conn, next, None);
+            return pass_over(conn, next);
         }
     };
     let tx = transaction(conn)?;
@@ -312,17 +312,19 @@ fn index_file(conn: &mut Connection, next: &Changed) -> Result<Outcome> {
     if let Err(err) = read {
         tracing::warn!(kind = next.kind, %err, "history index: cannot read a session");
         drop(tx);
-        return pass_over(conn, next, Some(session.id.as_str()));
+        // Without the id: an unreadable file stays passed over until it
+        // changes, not only while its session is indexed from a copy.
+        return pass_over(conn, next);
     }
     commit(tx)?;
     Ok(Outcome::Indexed)
 }
 
-/// Remembers `next` as passed over at its current stamp, in a transaction
-/// of its own, leaving any rows indexed from it before.
-fn pass_over(conn: &mut Connection, next: &Changed, id: Option<&str>) -> Result<Outcome> {
+/// Remembers `next` as passed over (unreadable) at its current stamp, in a
+/// transaction of its own, leaving any rows indexed from it before.
+fn pass_over(conn: &mut Connection, next: &Changed) -> Result<Outcome> {
     let tx = transaction(conn)?;
-    pass(&tx, next, id)?;
+    pass(&tx, next, None)?;
     commit(tx)?;
     Ok(Outcome::Passed)
 }
@@ -386,8 +388,12 @@ pub(crate) fn clean(text: &str) -> String {
     out
 }
 
+/// Starts a write transaction. It takes the write lock up front
+/// (`IMMEDIATE`), so waiting for another connection's write goes through
+/// the busy timeout: a deferred one that read first could not upgrade to
+/// a write once that other write committed (`SQLITE_BUSY_SNAPSHOT`).
 fn transaction(conn: &mut Connection) -> Result<Transaction<'_>> {
-    conn.transaction()
+    conn.transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| Error::sqlite("starting a transaction on", e))
 }
 
