@@ -42,7 +42,6 @@ impl<H: Herdr + 'static> PlacementLookup for HerdrLookup<H> {
             Ok(Placement {
                 workspace,
                 name: agent.name.map(|name| name.as_str().to_owned()),
-                tab: agent.tab_id,
                 workspace_id: agent.workspace_id,
             })
         })
@@ -72,7 +71,6 @@ mod tests {
             Placement {
                 workspace: Some("impl-t1".to_owned()),
                 name: Some("impl-t1".to_owned()),
-                tab: agent.tab_id,
                 workspace_id: agent.workspace_id,
             }
         );

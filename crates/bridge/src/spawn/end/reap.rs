@@ -2,7 +2,7 @@
 //! started once they have sat idle or done for that long, so forgotten
 //! ones do not pile up in herdr.
 //!
-//! Every [`ReapSettings::tick`] it looks over the hub's placed agents and
+//! Every [`ReapSettings::tick`] it looks over the hub's agents and
 //! picks those offered to End (`can.end`), idle or done, with no pending
 //! input, in that state for longer than [`ReapSettings::after`]. Each goes
 //! through the same guard as the phone's End ([`close_spawned`]) at the
@@ -73,9 +73,8 @@ pub(crate) fn spawn_reaper(
 async fn reap(after: Duration, spawner: &Spawner, control: &dyn AgentControl, hub: &Hub) {
     let now = crate::registry::now();
     let due: Vec<Close> = hub
-        .placed_agents()
+        .agents()
         .into_iter()
-        .map(|(agent, _)| agent)
         .filter(|agent| is_due(agent, hub.pending(&agent.id).is_some(), now, after))
         .map(|agent| Close {
             agent: agent.id,
