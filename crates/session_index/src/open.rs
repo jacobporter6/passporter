@@ -1,8 +1,11 @@
 //! Opening the index file, and throwing it away when it is not one this
-//! build can use.
+//! build can use. Only a file that carries the index's own mark (its
+//! SQLite `application_id`) is ever deleted: `[history] index` is any
+//! path the operator typed, and a slip must not cost another file.
 
-use std::fs::{self, OpenOptions};
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read as _};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -13,7 +16,21 @@ use crate::error::{Error, Result};
 
 /// The version of the tables below. Bump it with any change to them: an
 /// index of another version is rebuilt.
-const SCHEMA: u32 = 2;
+const SCHEMA: u32 = 3;
+
+/// The `user_version`s that the unmarked builds before [`APPLICATION_ID`]
+/// wrote (schemas 1 and 2): such a file is rebuilt like any other version.
+const UNMARKED_VERSIONS: Range<i32> = 1000..3000;
+
+/// The SQLite `application_id` that marks a file as a Passporter history
+/// index (`PPhi` in ASCII).
+const APPLICATION_ID: i32 = 0x5050_6869;
+
+/// The first bytes of every SQLite database file.
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+/// The size of the SQLite database header.
+const HEADER_LEN: usize = 100;
 
 /// How long a write waits for another connection's (a second bridge's).
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -72,8 +89,10 @@ pub(crate) fn user_version() -> i64 {
 }
 
 /// Opens the index at `path`, recreating it when it is missing, corrupt or
-/// of another version. Any other error (a busy or unreadable file) is
-/// passed on: the file may be fine, and another bridge may be using it.
+/// of another version. A file that is not marked as an index is left
+/// alone ([`Error::NotAnIndex`]). Any other error (a busy or unreadable
+/// file) is passed on: the file may be fine, and another bridge may be
+/// using it.
 pub(crate) fn open(path: &Path) -> Result<Connection> {
     match reuse(path)? {
         Opened::Ready(conn) => return Ok(conn),
@@ -107,9 +126,20 @@ fn is_corrupt(err: &rusqlite::Error) -> bool {
     )
 }
 
-/// The index at `path`, created empty if missing.
+/// The index at `path`, created empty if missing. An existing file is
+/// opened (and its mode tightened) only once its header shows it is ours.
 fn reuse(path: &Path) -> Result<Opened> {
-    create_private(path)?;
+    if !create_private(path)? {
+        match header(path)? {
+            Header::Empty | Header::Ours => restrict(path)?,
+            Header::Legacy => return Ok(Opened::Discard("another version")),
+            Header::Foreign => {
+                return Err(Error::NotAnIndex {
+                    path: path.to_path_buf(),
+                });
+            }
+        }
+    }
     let mut conn = Connection::open(path).map_err(|e| Error::sqlite("opening", e))?;
     conn.busy_timeout(BUSY_TIMEOUT)
         .map_err(|e| Error::sqlite("opening", e))?;
@@ -121,16 +151,69 @@ fn reuse(path: &Path) -> Result<Opened> {
     }
 }
 
+/// What the first bytes of an existing file say about it.
+#[derive(Debug, PartialEq, Eq)]
+enum Header {
+    /// Nothing written yet: a file this module (or another bridge) just
+    /// created.
+    Empty,
+    /// A SQLite file marked with [`APPLICATION_ID`].
+    Ours,
+    /// An unmarked SQLite file an earlier build of this index wrote.
+    Legacy,
+    /// Anything else: not ours to change or delete.
+    Foreign,
+}
+
+/// Reads the header of the file at `path` without SQLite, and without
+/// changing the file.
+fn header(path: &Path) -> Result<Header> {
+    let io_err = |source| Error::Io {
+        action: "reading",
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut bytes = Vec::with_capacity(HEADER_LEN);
+    File::open(path)
+        .and_then(|file| file.take(HEADER_LEN as u64).read_to_end(&mut bytes))
+        .map_err(io_err)?;
+    Ok(classify(&bytes))
+}
+
+/// [`header`]'s verdict on a file's first (at most [`HEADER_LEN`]) bytes.
+fn classify(bytes: &[u8]) -> Header {
+    if bytes.is_empty() {
+        return Header::Empty;
+    }
+    if bytes.len() < HEADER_LEN || !bytes.starts_with(SQLITE_MAGIC) {
+        return Header::Foreign;
+    }
+    let field = |at: usize| {
+        let mut word = [0; 4];
+        word.copy_from_slice(&bytes[at..at + 4]);
+        i32::from_be_bytes(word)
+    };
+    let user_version = field(60);
+    match field(68) {
+        APPLICATION_ID => Header::Ours,
+        0 if UNMARKED_VERSIONS.contains(&user_version) => Header::Legacy,
+        _ => Header::Foreign,
+    }
+}
+
 /// Configures `conn` and creates its tables if the file is new; `Some`
 /// reason when the file is not an index this build can use.
 fn check(conn: &mut Connection) -> Result<Option<&'static str>, (&'static str, rusqlite::Error)> {
     let fail = |action| move |e| (action, e);
     // The first read of the file: fails on one that is not a database.
-    if version(conn)
-        .map_err(fail("reading the version of"))?
-        .is_some_and(|v| v != user_version())
-    {
-        return Ok(Some("another version"));
+    match version(conn).map_err(fail("reading the version of"))? {
+        Some(v) if v != user_version() => return Ok(Some("another version")),
+        Some(_) => {}
+        // Marked before WAL mode is on, so the mark is in the file itself
+        // from the start, not in a WAL a crash could leave unmerged.
+        None => conn
+            .pragma_update(None, "application_id", APPLICATION_ID)
+            .map_err(fail("marking"))?,
     }
     let mode: String = conn
         .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
@@ -177,28 +260,42 @@ fn version(conn: &Connection) -> rusqlite::Result<Option<i64>> {
 }
 
 /// Creates `path` if missing, readable by its owner only (SQLite gives its
-/// WAL and shared-memory files the same mode).
-fn create_private(path: &Path) -> Result<()> {
-    let io_err = |action| {
-        move |source| Error::Io {
-            action,
-            path: path.to_path_buf(),
-            source,
-        }
-    };
+/// WAL and shared-memory files the same mode); `false` when it existed.
+fn create_private(path: &Path) -> Result<bool> {
     let mut options = OpenOptions::new();
-    options.append(true).create(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
-        options.open(path).map_err(io_err("creating"))?;
-        // An older file may predate the mode.
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(io_err("restricting"))?;
+    }
+    match options.open(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(source) => Err(Error::Io {
+            action: "creating",
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Makes the index at `path` readable by its owner only: an older file may
+/// predate the mode.
+fn restrict(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|source| {
+            Error::Io {
+                action: "restricting",
+                path: path.to_path_buf(),
+                source,
+            }
+        })?;
     }
     #[cfg(not(unix))]
-    options.open(path).map_err(io_err("creating"))?;
+    let _ = path;
     Ok(())
 }
 
@@ -239,5 +336,33 @@ mod tests {
             .expect("query");
         assert!(used);
         conn.execute_batch(TABLES).expect("the tables");
+    }
+
+    /// A 100-byte SQLite header with the given `user_version` and
+    /// `application_id`.
+    fn sqlite_header(user_version: i32, application_id: i32) -> Vec<u8> {
+        let mut bytes = vec![0; HEADER_LEN];
+        bytes[..16].copy_from_slice(SQLITE_MAGIC);
+        bytes[60..64].copy_from_slice(&user_version.to_be_bytes());
+        bytes[68..72].copy_from_slice(&application_id.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn only_a_marked_or_earlier_index_header_is_ours() {
+        assert_eq!(classify(b""), Header::Empty);
+        assert_eq!(classify(&sqlite_header(0, APPLICATION_ID)), Header::Ours);
+        assert_eq!(classify(&sqlite_header(3001, APPLICATION_ID)), Header::Ours);
+        assert_eq!(classify(&sqlite_header(2001, 0)), Header::Legacy);
+        assert_eq!(classify(&sqlite_header(1003, 0)), Header::Legacy);
+        // Unmarked, of no schema an earlier build wrote.
+        assert_eq!(classify(&sqlite_header(0, 0)), Header::Foreign);
+        assert_eq!(classify(&sqlite_header(3001, 0)), Header::Foreign);
+        assert_eq!(classify(&sqlite_header(7, 0)), Header::Foreign);
+        // Another application's mark.
+        assert_eq!(classify(&sqlite_header(2001, 0x0f05_5112)), Header::Foreign);
+        // Not SQLite, or too short to tell.
+        assert_eq!(classify(&[b'{'; HEADER_LEN]), Header::Foreign);
+        assert_eq!(classify(&SQLITE_MAGIC[..]), Header::Foreign);
     }
 }
