@@ -28,14 +28,15 @@ use crate::thread::Thread;
 ///
 /// # Adding an agent kind
 ///
-/// 1. A [`protocol::AgentKind`] variant with its herdr name (plus a
-///    `SpawnKind` if it is spawnable: history search and resume cover
-///    spawnable kinds only, so the bridge does not index another kind).
+/// 1. A [`protocol::AgentKind`] variant with its herdr name, and a
+///    `SpawnKind`: history (search, the read-only view and resume) covers
+///    spawnable kinds only, so the bridge does not index a kind without one.
 /// 2. A `transcripts/src/<kind>/` module implementing this trait, with its
 ///    parse state, plus one arm in the crate-internal `Parser` enum (in
 ///    `thread/mod.rs`) and one line in [`Adapters::builtin`].
 /// 3. A `bridge/src/agents/<kind>.rs` profile and its arm in `profile()`.
-/// 4. A config root key, if the kind needs one.
+/// 4. A config root key, if the kind needs one: a `Config` field and its
+///    `(AgentKind, dir)` line in the overrides of `Settings::from_config`.
 pub trait AgentAdapter: Send + Sync + fmt::Debug {
     /// The agent kind whose transcripts this reads.
     fn kind(&self) -> AgentKind;

@@ -127,7 +127,9 @@ per kind that writes transcripts (`claude`, `codex`), each implementing
 its lines parse), and `transcripts::Adapters` is the single list of the kinds
 that have them. The bridge builds it once from the config
 (`claude_projects_dir`, `codex_sessions_dir`) and never matches on the kind
-itself: an agent has a thread exactly when its kind has an adapter. Today that is Claude and Codex (codex-cli 0.166); both get
+itself: an agent has a thread exactly when its kind has an adapter. History
+search, the read-only view and resume name a session's kind as a
+`SpawnKind`, so a kind with an adapter needs one too. Today that is Claude and Codex (codex-cli 0.166); both get
 TL;DRs, headlines, status lines and reply suggestions only when herdr
 reports their session id (never from a file guessed by folder). The adapter
 boundary is a trait object, because the bridge holds one stateful lookup per

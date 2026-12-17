@@ -25,6 +25,18 @@ pub enum Error {
         path: PathBuf,
     },
 
+    /// The file at the index's path is not a history index (no SQLite
+    /// file carrying the index's mark), so it was left as it was.
+    #[error(
+        "{} is not a history index, so it was left alone: point [history] index \
+         elsewhere, or delete the file if it is a damaged index",
+        path.display()
+    )]
+    NotAnIndex {
+        /// The file.
+        path: PathBuf,
+    },
+
     /// Creating or deleting the index file failed.
     #[error("{action} {}: {source}", path.display())]
     Io {

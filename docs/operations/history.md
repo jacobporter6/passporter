@@ -72,6 +72,12 @@ takes a few minutes; search says it is indexing meanwhile). It also rebuilds
 it by itself when the file is corrupt or was written by another version of
 the index or the transcript parser, for instance after an upgrade.
 
+It only ever deletes its own index: a file at the `index` path that is not
+one (say, a typo that points it at another file) is left as it is, and
+the bridge logs why and runs with history off. The same goes for an index
+damaged so badly that its header no longer shows it is one; delete that
+file by hand as above.
+
 To keep no index at all, set `enabled = false` under `[history]`, restart,
 and delete the file as above. If the bridge cannot open the index (a
 read-only or full disk, say), it logs why and runs on with search and

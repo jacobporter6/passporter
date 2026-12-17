@@ -253,7 +253,7 @@ fn another_parser_version_rebuilds() {
     drop(index);
     {
         let conn = rusqlite::Connection::open(fx.index_path()).expect("open");
-        conn.pragma_update(None, "user_version", 2000 + PARSER_VERSION + 1)
+        conn.pragma_update(None, "user_version", 3000 + PARSER_VERSION + 1)
             .expect("version");
     }
     let index = fx.open();
@@ -263,13 +263,98 @@ fn another_parser_version_rebuilds() {
     let version: u32 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("version");
-    assert_eq!(version, 2000 + PARSER_VERSION);
+    assert_eq!(version, 3000 + PARSER_VERSION);
+}
+
+/// The `application_id` in the header of the file at `path`, read
+/// without SQLite.
+fn application_id(path: &Path) -> i32 {
+    let bytes = fs::read(path).expect("read");
+    i32::from_be_bytes(bytes[68..72].try_into().expect("four bytes"))
 }
 
 #[test]
-fn a_corrupt_file_is_recreated() {
+fn the_index_is_marked_in_the_file_itself() {
     let fx = Fixture::new();
-    fs::write(fx.index_path(), vec![0xa5u8; 8192]).expect("write");
+    fx.claude_session(CLAUDE_ID, "flaky", "a");
+    let mut index = fx.open();
+    sync(&mut index, &fx.adapters());
+    // Still open, its tables in the WAL: the mark is in the main file.
+    assert_eq!(application_id(&fx.index_path()), 0x5050_6869);
+    drop(index);
+    assert_eq!(application_id(&fx.index_path()), 0x5050_6869);
+}
+
+#[test]
+fn an_index_from_before_the_mark_is_rebuilt() {
+    let fx = Fixture::new();
+    {
+        let conn = rusqlite::Connection::open(fx.index_path()).expect("open");
+        conn.execute_batch("CREATE TABLE sessions (id TEXT); PRAGMA user_version = 2001;")
+            .expect("old index");
+    }
+    fx.claude_session(CLAUDE_ID, "flaky", "a");
+    let mut index = fx.open();
+    assert_eq!(sync(&mut index, &fx.adapters()).indexed, 1);
+    assert_eq!(count(&index, "flaky", None), 1);
+}
+
+/// Opening the index at a path that holds something else fails, and
+/// leaves the file's content and mode as they were.
+#[cfg(unix)]
+fn left_alone(fx: &Fixture) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = fx.index_path();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
+    let before = fs::read(&path).expect("read");
+    let err = Index::open(&path).expect_err("not an index");
+    assert!(
+        matches!(err, session_index::Error::NotAnIndex { .. }),
+        "{err}"
+    );
+    assert_eq!(fs::read(&path).expect("read"), before);
+    let mode = fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_is_not_an_index_is_left_alone() {
+    let fx = Fixture::new();
+    fs::write(fx.index_path(), "{\"kind\":\"execute\"}\n").expect("write");
+    left_alone(&fx);
+    fs::write(fx.index_path(), "x").expect("write");
+    left_alone(&fx);
+}
+
+#[cfg(unix)]
+#[test]
+fn another_applications_database_is_left_alone() {
+    let fx = Fixture::new();
+    for version in [0, 7, 3000 + PARSER_VERSION] {
+        let _ = fs::remove_file(fx.index_path());
+        {
+            let conn = rusqlite::Connection::open(fx.index_path()).expect("open");
+            conn.execute_batch(&format!(
+                "CREATE TABLE notes (text TEXT); INSERT INTO notes VALUES ('mine');
+                 PRAGMA user_version = {version};"
+            ))
+            .expect("foreign database");
+        }
+        left_alone(&fx);
+    }
+}
+
+#[test]
+fn a_corrupt_index_is_recreated() {
+    let fx = Fixture::new();
+    drop(fx.open());
+    // A sound, marked header over damaged pages.
+    let mut bytes = fs::read(fx.index_path()).expect("read");
+    bytes.resize(8192, 0);
+    bytes[100..].fill(0xa5);
+    fs::write(fx.index_path(), bytes).expect("write");
     fx.claude_session(CLAUDE_ID, "flaky", "a");
     let mut index = fx.open();
     assert_eq!(sync(&mut index, &fx.adapters()).indexed, 1);

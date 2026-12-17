@@ -547,6 +547,27 @@ mod tests {
         );
     }
 
+    /// History (search, view, resume) names a session's kind as a
+    /// `SpawnKind`: an adapter kind without one would be indexed yet never
+    /// found (the `AgentAdapter` checklist says so).
+    #[test]
+    fn every_adapter_kind_is_a_spawn_kind() {
+        let config = Config::parse(
+            "claude_projects_dir = \"/srv/claude/projects\"\n\
+             codex_sessions_dir = \"/srv/codex/sessions\"",
+        )
+        .expect("parses");
+        let settings = Settings::from_config(&config).expect("allowed");
+        for kind in settings.threads.adapters.kinds() {
+            assert!(
+                protocol::SpawnKind::ALL
+                    .into_iter()
+                    .any(|spawn| AgentKind::from(spawn) == kind),
+                "{kind:?} has an adapter but no SpawnKind"
+            );
+        }
+    }
+
     #[test]
     fn plain_http_off_loopback_is_refused() {
         let config = Config::parse("listen = \"192.0.2.10:8443\"").expect("parses");
