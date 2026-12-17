@@ -46,10 +46,13 @@ Everything else (the tailer, the thread store, turns, running tool calls,
 cursors, rendering and diffs) is kind-neutral.
 
 Adding a kind is a short checklist, on `AgentAdapter` in
-`crates/transcripts/src/adapter.rs`: a `protocol::AgentKind` variant, a
-`transcripts/src/<kind>/` module with its `Parser` arm and its
+`crates/transcripts/src/adapter.rs`: a `protocol::AgentKind` variant and a
+`SpawnKind` (history search, the read-only view and resume name a session's
+kind as a `SpawnKind`, so a kind without one would be indexed but never
+found), a `transcripts/src/<kind>/` module with its `Parser` arm and its
 `Adapters::builtin` line, a `bridge/src/agents/<kind>.rs` profile, and a
-config root key if the kind needs one.
+config root key if the kind needs one (a `Config` field plus its line in
+the overrides of `Settings::from_config`).
 
 ```mermaid
 flowchart TB
