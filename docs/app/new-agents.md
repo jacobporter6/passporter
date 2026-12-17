@@ -25,8 +25,14 @@ bridge config has a `[spawn]` table.
    allows it, **New project…** takes a name (lowercase letters, digits and
    `-`) and makes an empty git repository by that name in the projects
    folder, then picks it.
-3. Optionally type or dictate a first prompt.
+3. Optionally give the session a **Name** (up to 40 characters, one line,
+   say "fix login bug") and type or dictate a first prompt.
 4. **Start.** Once the agent appears in the live list, the app opens it.
+
+The name labels the agent's tab in herdr, and the phone lists the agent
+under its tab's label. Without a name the tab is labelled with the project.
+Renaming the tab in herdr renames the agent on the phone too, at its next
+status change or within half a minute.
 
 If the agent asks something before it is ready (Claude's folder-trust
 dialog, say), the first prompt is not sent and the phone says so. Trust the
@@ -65,10 +71,10 @@ sequenceDiagram
   participant P as Phone
   participant B as Bridge
   participant H as herdr
-  P->>B: POST /v1/agents {project name, kind, prompt?, request id}
+  P->>B: POST /v1/agents {project name, kind, name?, prompt?, request id}
   Note over B: project allowlisted?<br/>kind allowed? rate limit
   Note over B: audit log: spawn
-  B->>H: new unfocused tab in the spawn workspace,<br/>shell in the project folder
+  B->>H: new unfocused tab in the spawn workspace,<br/>labelled with the name (else the project),<br/>shell in the project folder
   B->>H: agent start pp-ID --kind KIND --pane PANE
   H-->>B: agent ready
   B->>H: first prompt (if any, and nothing is asked first)
@@ -76,7 +82,9 @@ sequenceDiagram
 ```
 
 - The phone sends only a project **name** and a kind the bridge offered;
-  never a path or a flag. Nothing it sends reaches a command line. A new
+  never a path or a flag. Nothing it sends reaches a command line; the
+  session name only ever becomes a tab label, and has no control or hidden
+  characters. A new
   project, likewise, is only a name: the bridge picks the folder.
 - Claude starts in its normal permission mode, never with permission
   checks bypassed.

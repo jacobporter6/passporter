@@ -1,5 +1,6 @@
 //! The "New agent" sheet, drawn by the extras module
-//! ([`crate::extras::mount`]): the pickers, the prompt and Start. The
+//! ([`crate::extras::mount`]): the pickers, the session's name, the
+//! prompt and Start. The
 //! page opens the new agent and owns the prompt's dictation, mounted into
 //! two slots here (`super::mount_dictation`); its feed is dictated text
 //! for the prompt.
@@ -186,7 +187,7 @@ fn Sheet(form: RwSignal<Form>) -> impl IntoView {
     }
 }
 
-/// The pickers and the prompt.
+/// The pickers, the name and the prompt.
 #[component]
 fn SpawnForm(options: SpawnOptions, form: RwSignal<Form>, phase: RwSignal<Phase>) -> impl IntoView {
     let busy = move || phase.get() != Phase::Idle;
@@ -236,6 +237,21 @@ fn SpawnForm(options: SpawnOptions, form: RwSignal<Form>, phase: RwSignal<Phase>
         }}
         {new_project}
         {kinds}
+        <div class="sheet-group">
+            <label class="field-label" for="new-agent-name">"Name"</label>
+            <input
+                id="new-agent-name"
+                class="field"
+                type="text"
+                autocomplete="off"
+                maxlength=protocol::MAX_SESSION_NAME_CHARS.to_string()
+                placeholder="Optional, e.g. fix login bug"
+                aria-describedby="new-agent-error"
+                disabled=busy
+                prop:value=move || form.with(|f| f.name.clone())
+                on:input=move |ev| form.update(|f| f.name = event_target_value(&ev))
+            />
+        </div>
         <div class="sheet-group">
             <label class="field-label" for="new-agent-prompt">"First prompt (optional)"</label>
             <div class="slot" node_ref=strip></div>

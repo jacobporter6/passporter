@@ -44,6 +44,13 @@
 //! A tab that cannot be read counts as shared. End re-checks the tab itself,
 //! so the flag only keeps the phone and the reaper from offering an End that
 //! would be refused.
+//!
+//! The same `tab.get` gives the title of an agent the bridge started: its
+//! tab's label (the session name given on the phone, else the project),
+//! not its `pp-<key>` herdr name. Read on every read of the agent, a tab
+//! renamed in herdr shows on the phone at the agent's next status change or
+//! resync, and after a bridge restart. A tab that cannot be read, or whose
+//! label is blank, leaves the usual title ([`mapping::to_protocol`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -199,6 +206,16 @@ impl Drop for Watcher {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+/// What the tab of an agent the bridge started says about it; the default
+/// (nothing) for any other agent, or a tab herdr could not read.
+#[derive(Debug, Default)]
+struct SpawnTab {
+    /// Alone in its tab: End may be offered.
+    can_end: bool,
+    /// The tab's label as herdr reports it (untrusted): the agent's title.
+    label: Option<String>,
 }
 
 /// What an event asks of the session beyond its own handling.
@@ -434,8 +451,8 @@ impl<H: Herdr + 'static> Driver<H> {
         self.spawned.clear();
         let mut next = BTreeMap::new();
         for agent in &agents {
-            let can_end = self.can_end(agent).await;
-            if let Some(mapped) = self.map(agent, now, can_end) {
+            let tab = self.spawn_tab(agent).await;
+            if let Some(mapped) = self.map(agent, now, &tab) {
                 next.insert(agent.pane_id.clone(), mapped);
             }
         }
@@ -470,8 +487,8 @@ impl<H: Herdr + 'static> Driver<H> {
         if !self.labels.contains_key(workspace) && self.unlabeled.insert(workspace.clone()) {
             self.refresh_labels().await;
         }
-        let can_end = self.can_end(agent).await;
-        if let Some(mapped) = self.map(agent, now(), can_end) {
+        let tab = self.spawn_tab(agent).await;
+        if let Some(mapped) = self.map(agent, now(), &tab) {
             self.hub
                 .set_placement(&agent.pane_id, self.placement(agent));
             self.hub.upsert(&agent.pane_id, mapped);
@@ -501,32 +518,37 @@ impl<H: Herdr + 'static> Driver<H> {
         }
     }
 
-    /// Whether `agent` may be offered to End: the bridge started it
-    /// ([`is_spawned`]) and `tab.get` says its tab holds one pane. Notes
-    /// (or forgets) it as spawned, so a layout change re-reads it.
-    async fn can_end(&mut self, agent: &herdr::Agent) -> bool {
+    /// What `agent`'s tab says, if the bridge started it ([`is_spawned`]):
+    /// whether `tab.get` finds it alone there (so it may be offered to
+    /// End) and the tab's label (its title). Notes (or forgets) it as
+    /// spawned, so a layout change re-reads it.
+    async fn spawn_tab(&mut self, agent: &herdr::Agent) -> SpawnTab {
         let spawned = is_spawned(
             &self.placement(agent),
             self.settings.spawn_workspace.as_deref(),
         );
         if !spawned {
             self.spawned.remove(&agent.pane_id);
-            return false;
+            return SpawnTab::default();
         }
         self.spawned
             .insert(agent.pane_id.clone(), agent.workspace_id.clone());
         match self.herdr.tab(&agent.tab_id).await {
-            Ok(tab) => tab.pane_count == 1,
+            Ok(tab) => SpawnTab {
+                can_end: tab.pane_count == 1,
+                label: Some(tab.label),
+            },
             Err(error) => {
                 tracing::debug!(pane = %agent.pane_id, %error, "cannot read a spawned agent's tab");
-                false
+                SpawnTab::default()
             }
         }
     }
 
     /// `agent` for clients, flagged `quietDone` if it is known to be one
-    /// of the orchestrator's, and `can.end` as decided by [`Self::can_end`].
-    fn map(&self, agent: &herdr::Agent, now: Timestamp, can_end: bool) -> Option<protocol::Agent> {
+    /// of the orchestrator's, with `can.end` and the title from its `tab`
+    /// as [`Self::spawn_tab`] read it.
+    fn map(&self, agent: &herdr::Agent, now: Timestamp, tab: &SpawnTab) -> Option<protocol::Agent> {
         let location = self.repos.get(cwd(agent));
         let mut mapped =
             mapping::to_protocol(agent, &location, now, &self.settings.transcript_kinds)
@@ -534,7 +556,10 @@ impl<H: Herdr + 'static> Driver<H> {
                 .ok()?;
         let placement = self.placement(agent);
         mapped.quiet_done = self.settings.quiet_done.is_quiet(&placement);
-        mapped.can.end = can_end;
+        mapped.can.end = tab.can_end;
+        if let Some(title) = tab.label.as_deref().and_then(mapping::tab_title) {
+            mapped.title = title;
+        }
         Some(mapped)
     }
 
@@ -704,6 +729,65 @@ mod tests {
         until_end(&hub, &spawned, false).await;
         herdr.close_pane(&split.pane_id).await.expect("close");
         until_end(&hub, &spawned, true).await;
+        trigger.trigger();
+        task.await.expect("stopped");
+    }
+
+    /// Waits until `hub` lists `pane` titled `title`.
+    async fn until_titled(hub: &Hub, pane: &PaneId, title: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let listed = hub
+                    .agents()
+                    .into_iter()
+                    .find(|agent| agent.id.pane().as_str() == pane.as_str());
+                if listed.is_some_and(|agent| agent.title == title) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{pane} never titled {title:?}"));
+    }
+
+    #[tokio::test]
+    async fn spawned_agents_are_titled_after_their_tab() {
+        const SPAWNED: &str = "pp-09978ef8946fd9a85118b84bee7b4";
+        let herdr = Arc::new(FakeHerdr::new());
+        let spawned = start_in(&herdr, "passporter", SPAWNED).await;
+        let elsewhere = SPAWNED.replace('4', "5");
+        let lookalike = start_in(&herdr, "gadget", &elsewhere).await;
+        let hub = Arc::new(Hub::new(16));
+        let settings = RegistrySettings {
+            spawn_workspace: Some("passporter".to_owned()),
+            resync_every: Duration::from_secs(3600),
+            ..RegistrySettings::default()
+        };
+        let (trigger, shutdown) = crate::shutdown::channel();
+        let task = spawn(Arc::clone(&herdr), Arc::clone(&hub), settings, shutdown);
+
+        // `start_in` labels every tab `t`; only the bridge's agent takes it.
+        until_titled(&hub, &spawned, "t").await;
+        until_titled(&hub, &lookalike, &elsewhere).await;
+
+        // Renamed in herdr (the bridge follows no rename event): shown from
+        // the agent's next read.
+        let tab = herdr
+            .agent(&Target::Pane(spawned.clone()))
+            .await
+            .expect("agent")
+            .tab_id;
+        herdr
+            .rename_tab(&tab, "Fix login\u{1b}[2J bug")
+            .await
+            .expect("renamed");
+        herdr.set_status(&spawned, herdr::AgentStatus::Working);
+        until_titled(&hub, &spawned, "Fix login[2J bug").await;
+        // A blank label falls back to the usual title.
+        herdr.rename_tab(&tab, " ").await.expect("renamed");
+        herdr.set_status(&spawned, herdr::AgentStatus::Idle);
+        until_titled(&hub, &spawned, SPAWNED).await;
         trigger.trigger();
         task.await.expect("stopped");
     }

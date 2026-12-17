@@ -6,7 +6,8 @@ use core::fmt;
 
 use protocol::{
     AgentId, CreateProjectResult, IdempotencyKey, ProjectName, ProjectTemplate, PromptText,
-    SpawnKind, SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult, Timestamp, ValidationError,
+    SessionName, SpawnKind, SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult, Timestamp,
+    ValidationError,
 };
 
 use crate::api::ApiError;
@@ -18,6 +19,9 @@ pub struct Form {
     pub project: Option<ProjectName>,
     /// The agent kind.
     pub kind: Option<SpawnKind>,
+    /// The session's name, as typed; blank means none (the bridge then
+    /// labels its tab with the project's name).
+    pub name: String,
     /// The first prompt, as typed or dictated; blank means none.
     pub prompt: String,
     /// What a project made with "New project…" starts with. Not part of
@@ -37,6 +41,15 @@ impl Form {
             },
             kind: options.kinds.first().copied(),
             ..Self::default()
+        }
+    }
+
+    /// The session's name, `None` when blank.
+    fn name(&self) -> Result<Option<SessionName>, FormError> {
+        match SessionName::new(&self.name) {
+            Ok(name) => Ok(Some(name)),
+            Err(ValidationError::Empty { .. }) => Ok(None),
+            Err(_) => Err(FormError::Name),
         }
     }
 
@@ -60,6 +73,9 @@ pub enum FormError {
     NoProject,
     /// No kind picked (the bridge allows none).
     NoKind,
+    /// The session name failed validation (too long, or a control or
+    /// hidden character).
+    Name,
     /// The prompt failed validation.
     Prompt(String),
     /// The prompt is over 16 KiB (`protocol::text::MAX_PROMPT_BYTES`, UTF-8 bytes, so fewer
@@ -74,6 +90,7 @@ impl fmt::Display for FormError {
         match self {
             Self::NoProject => f.write_str("Pick a project."),
             Self::NoKind => f.write_str("The bridge allows no agent kinds."),
+            Self::Name => f.write_str("Names are one line of at most 40 characters."),
             Self::Prompt(why) => write!(f, "Can't send this prompt: {why}"),
             Self::TooLong => f.write_str(
                 "The prompt is over 16 KiB (accents and emoji take more room); shorten it.",
@@ -103,10 +120,12 @@ impl Attempt {
     ) -> Result<SpawnRequest, FormError> {
         let project = form.project.clone().ok_or(FormError::NoProject)?;
         let kind = form.kind.ok_or(FormError::NoKind)?;
+        let name = form.name()?;
         let prompt = form.prompt()?;
         if let Some(last) = &self.last
             && last.project == project
             && last.kind == kind
+            && last.name == name
             && last.prompt == prompt
         {
             return Ok(last.clone());
@@ -116,6 +135,7 @@ impl Attempt {
             idempotency_key,
             project,
             kind,
+            name,
             prompt,
             created_at: now,
         };
@@ -136,6 +156,11 @@ impl Attempt {
         self.last.as_ref().map(|last| Form {
             project: Some(last.project.clone()),
             kind: Some(last.kind),
+            name: last
+                .name
+                .as_ref()
+                .map(|n| n.as_str().to_owned())
+                .unwrap_or_default(),
             prompt: last
                 .prompt
                 .as_ref()
@@ -430,9 +455,54 @@ mod tests {
         Form {
             project: Some(name(project)),
             kind: Some(SpawnKind::Claude),
+            name: String::new(),
             prompt: prompt.to_owned(),
             template: ProjectTemplate::Empty,
         }
+    }
+
+    fn named(name: &str) -> Form {
+        Form {
+            name: name.to_owned(),
+            ..form("web", "go")
+        }
+    }
+
+    #[test]
+    fn a_session_name_is_trimmed_optional_and_part_of_the_request() {
+        let mut attempt = Attempt::default();
+        let blank = attempt.request(&named("  "), || Some(key(1)), T0).unwrap();
+        assert_eq!(blank.name, None);
+        attempt.settle();
+        let typed = attempt
+            .request(&named(" Fix login bug "), || Some(key(2)), T0)
+            .unwrap();
+        assert_eq!(
+            typed.name.as_ref().map(SessionName::as_str),
+            Some("Fix login bug")
+        );
+        // Undecided: a reopened sheet shows it, and resends it as it was.
+        let shown = attempt.pending_form().expect("undecided");
+        assert_eq!(shown.name, "Fix login bug");
+        let again = attempt
+            .request(&shown, || panic!("no new key"), T1)
+            .unwrap();
+        assert_eq!(again, typed);
+        // A renamed session is a new request.
+        let renamed = attempt
+            .request(&named("Fix logout bug"), || Some(key(3)), T1)
+            .unwrap();
+        assert_ne!(renamed.idempotency_key, typed.idempotency_key);
+        let long = "n".repeat(protocol::MAX_SESSION_NAME_CHARS + 1);
+        let err = attempt
+            .request(&named(&long), || Some(key(4)), T1)
+            .unwrap_err();
+        assert_eq!(err, FormError::Name);
+        assert!(err.to_string().contains("40"), "{err}");
+        assert_eq!(
+            attempt.request(&named("bad\u{202E}name"), || Some(key(5)), T1),
+            Err(FormError::Name)
+        );
     }
 
     const T0: Timestamp = Timestamp::from_unix_millis(1_000);

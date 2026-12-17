@@ -14,6 +14,7 @@
 //!   "idempotencyKey": "9ca09978-ef89-46fd-9a85-118b84bee7b4",
 //!   "project": "passporter",
 //!   "kind": "claude",
+//!   "name": "Flaky stream test",
 //!   "prompt": "Fix the flaky stream test",
 //!   "createdAt": 1762500000000
 //! }
@@ -32,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::ValidationError;
 use crate::ids::{AgentId, IdempotencyKey};
 use crate::macros::validated_string;
-use crate::text::PromptText;
+use crate::text::{PromptText, is_blank_char, is_disallowed};
 use crate::time::Timestamp;
 
 /// Longest [`ProjectName`], in bytes. Short enough that the bridge can
@@ -69,6 +70,74 @@ validated_string!(
     ProjectName,
     check_project_name
 );
+
+/// Longest [`SessionName`], in characters.
+pub const MAX_SESSION_NAME_CHARS: usize = 40;
+
+/// What the user calls a new agent's session, e.g. `Fix login bug`: the
+/// label of its herdr tab, and so its title on the phone. Trimmed; then
+/// 1 to [`MAX_SESSION_NAME_CHARS`] characters on one line, with no
+/// control or hidden characters (the [`PromptText`] rules, see
+/// [`crate::text`]). Untrusted text: herdr and the phone only display it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SessionName(String);
+
+impl SessionName {
+    /// Trims `value` and validates what is left; the rules are in the
+    /// type's docs.
+    ///
+    /// # Errors
+    /// [`ValidationError::Empty`] for blank text,
+    /// [`ValidationError::TooLong`] (in characters) over the limit and
+    /// [`ValidationError::ControlCharacter`] for a control or hidden
+    /// character.
+    pub fn new(value: &str) -> Result<Self, ValidationError> {
+        const FIELD: &str = "name";
+        let value = value.trim();
+        if value.chars().all(is_blank_char) {
+            return Err(ValidationError::Empty { field: FIELD });
+        }
+        let chars = value.chars().count();
+        if chars > MAX_SESSION_NAME_CHARS {
+            return Err(ValidationError::TooLong {
+                field: FIELD,
+                max: MAX_SESSION_NAME_CHARS,
+                actual: chars,
+            });
+        }
+        if value.chars().any(|c| is_disallowed(c, false)) {
+            return Err(ValidationError::ControlCharacter { field: FIELD });
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    /// The validated, trimmed name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for SessionName {
+    type Error = ValidationError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(&value)
+    }
+}
+
+impl From<SessionName> for String {
+    fn from(value: SessionName) -> Self {
+        value.0
+    }
+}
+
+impl core::fmt::Display for SessionName {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 /// Which agent to start (herdr `agent start --kind`). A closed set: the
 /// bridge refuses anything else, and may allow fewer (`[spawn] kinds`).
@@ -163,6 +232,10 @@ pub struct SpawnRequest {
     pub project: ProjectName,
     /// The agent to start.
     pub kind: SpawnKind,
+    /// What to call the session: its tab's label, and its title on the
+    /// phone. Without one, the tab is labelled with the project's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<SessionName>,
     /// The first prompt, sent once the agent is ready for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<PromptText>,
@@ -560,6 +633,42 @@ mod tests {
         assert!(serde_json::from_str::<SpawnRequest>(&path).is_err());
         // A blank prompt is no prompt, not an empty one.
         assert!(request(r#","prompt":"  ""#).is_err());
+    }
+
+    #[test]
+    fn session_names_are_trimmed_short_single_lines() {
+        let parsed = request(r#","name":"  Fix login bug ""#).unwrap();
+        assert_eq!(
+            parsed.name.as_ref().map(SessionName::as_str),
+            Some("Fix login bug")
+        );
+        assert!(request("").unwrap().name.is_none(), "optional");
+        let wire = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(wire["name"], "Fix login bug");
+        let unnamed = serde_json::to_value(request("").unwrap()).unwrap();
+        assert!(unnamed.get("name").is_none(), "left off the wire");
+        let longest = "é".repeat(MAX_SESSION_NAME_CHARS);
+        assert!(SessionName::new(&longest).is_ok(), "counted in characters");
+        assert!(SessionName::new("Löse 🐛 #12").is_ok());
+        for bad in [
+            "",
+            "   ",
+            "\u{200B}",
+            "two\nlines",
+            "tab\there",
+            "\u{1b}[31mred",
+            "rtl\u{202E}gnp.exe",
+            "bell\u{7}",
+        ] {
+            assert!(SessionName::new(bad).is_err(), "{bad:?}");
+        }
+        assert!(matches!(
+            SessionName::new(&"n".repeat(MAX_SESSION_NAME_CHARS + 1)),
+            Err(ValidationError::TooLong { actual: 41, .. })
+        ));
+        assert!(request(r#","name":"  ""#).is_err());
+        assert!(request(r#","name":"a\u001b[2J""#).is_err());
+        assert!(request(r#","name":42"#).is_err());
     }
 
     #[test]

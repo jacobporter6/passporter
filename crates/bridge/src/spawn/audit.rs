@@ -2,7 +2,8 @@
 //! in the action audit log (design §8): an
 //! `execute` line written and synced **before** herdr is asked for
 //! anything, and a `result` line once the request is decided. The first
-//! prompt is truncated like an action's; project paths and herdr arguments
+//! prompt is truncated like an action's, and the session name (short, like
+//! the prompt user text) is logged as given; project paths and herdr arguments
 //! come from the config and are not repeated. A resume's line names the
 //! session it starts again.
 
@@ -27,6 +28,9 @@ pub(crate) struct SpawnEntry<'a> {
     project: &'a str,
     agent_kind: &'static str,
     created_at: Timestamp,
+    /// The session's name (its tab's label), if one was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
     /// Excerpt of the first prompt.
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt: Option<String>,
@@ -58,6 +62,7 @@ impl<'a> SpawnEntry<'a> {
             project: request.project.as_str(),
             agent_kind: request.kind.as_str(),
             created_at: request.created_at,
+            name: request.name.as_ref().map(protocol::SessionName::as_str),
             prompt: request.prompt.as_ref().map(|p| excerpt(p.as_str())),
             resume: None,
             agent_id: spawned(result),
@@ -84,6 +89,7 @@ impl<'a> SpawnEntry<'a> {
             project,
             agent_kind: request.session.kind.as_str(),
             created_at: request.created_at,
+            name: None,
             prompt: None,
             resume: Some(request.session.id.as_str()),
             agent_id: spawned(result),
@@ -177,6 +183,7 @@ mod tests {
             "idempotencyKey": "00000000-0000-4000-8000-000000000001",
             "project": "web",
             "kind": "codex",
+            "name": "Login bug",
             "prompt": "y".repeat(300),
             "createdAt": 5,
         }))
@@ -193,6 +200,7 @@ mod tests {
         assert_eq!(line["project"], "web");
         assert_eq!(line["agentKind"], "codex");
         assert_eq!(line["createdAt"], 5);
+        assert_eq!(line["name"], "Login bug");
         let prompt = line["prompt"].as_str().expect("prompt");
         assert!(prompt.chars().count() < 300 && prompt.ends_with('…'));
         assert!(line.get("outcome").is_none());
@@ -251,6 +259,7 @@ mod tests {
         assert_eq!(line["project"], "web");
         assert_eq!(line["agentKind"], "claude");
         assert!(line.get("prompt").is_none());
+        assert!(line.get("name").is_none());
     }
 
     #[test]

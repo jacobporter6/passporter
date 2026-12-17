@@ -342,6 +342,44 @@ async fn spawns_in_an_allowlisted_project_with_fixed_arguments() {
 }
 
 #[tokio::test]
+async fn a_session_name_labels_the_tab_and_titles_the_agent() {
+    let f = fixture().await;
+    let mut named: Value = serde_json::from_str(&body(KEY1, "web", "claude", None)).expect("json");
+    named["name"] = json!("  Fix login bug ");
+    let (_, result) = f.post(&named.to_string()).await;
+    let SpawnResult::Spawned { agent_id, .. } = result else {
+        panic!("not spawned: {result:?}");
+    };
+    let (_, result) = f.post(&body(KEY2, "api", "claude", None)).await;
+    let SpawnResult::Spawned {
+        agent_id: unnamed, ..
+    } = result
+    else {
+        panic!("not spawned: {result:?}");
+    };
+    let fake = f.bridge.fake();
+    let label = |id: &protocol::AgentId| {
+        let pane = PaneId::new(id.pane().as_str());
+        async move {
+            let agent = fake.agent(&Target::from(pane)).await.expect("agent");
+            fake.tab(&agent.tab_id).await.expect("tab").label
+        }
+    };
+    assert_eq!(label(&agent_id).await, "Fix login bug", "trimmed");
+    assert_eq!(label(&unnamed).await, "api", "the project without a name");
+    // The phone lists each by its tab, not its `pp-<key>` herdr name.
+    let listed = f.bridge.agents().await;
+    let title =
+        |id: &protocol::AgentId| listed.iter().find(|a| a.id == *id).map(|a| a.title.clone());
+    assert_eq!(title(&agent_id).as_deref(), Some("Fix login bug"));
+    assert_eq!(title(&unnamed).as_deref(), Some("api"));
+    let lines = f.audit_lines();
+    assert_eq!(lines[0]["name"], "Fix login bug");
+    assert!(lines[2].get("name").is_none(), "{lines:?}");
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
 async fn refuses_unknown_projects_kinds_and_client_flags() {
     let f = fixture().await;
     let (status, result) = f.post(&body(KEY1, "nope", "claude", None)).await;
@@ -367,6 +405,17 @@ async fn refuses_unknown_projects_kinds_and_client_flags() {
         json!({
             "idempotencyKey": KEY3, "project": "web", "kind": "claude", "createdAt": 0,
             "path": "/home",
+        })
+        .to_string(),
+        // A session name that would drive herdr's screen, or is too long.
+        json!({
+            "idempotencyKey": KEY3, "project": "web", "kind": "claude", "createdAt": 0,
+            "name": "x\u{1b}[2J",
+        })
+        .to_string(),
+        json!({
+            "idempotencyKey": KEY3, "project": "web", "kind": "claude", "createdAt": 0,
+            "name": "n".repeat(41),
         })
         .to_string(),
     ] {
