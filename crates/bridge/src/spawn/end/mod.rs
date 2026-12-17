@@ -122,10 +122,17 @@ pub(crate) enum EndError {
 /// 4. its `seq` is the expected one (`stale`);
 /// 5. working or blocked only when confirmed (`busy`);
 /// 6. audit `execute` line;
-/// 7. `tab.close`;
-/// 8. a close that may have happened counts if `agent.get` no longer
+/// 7. steps 1 to 5 again, now also requiring the same tab, since herdr
+///    may have moved on while the line was synced (a refusal here gets
+///    its `result` line);
+/// 8. `tab.close`;
+/// 9. a close that may have happened counts if `agent.get` no longer
 ///    finds the agent;
-/// 9. audit `result` line.
+/// 10. audit `result` line.
+///
+/// herdr has no conditional close, so what changes between the last read
+/// in step 7 and `tab.close` is still not seen; step 7 keeps that window
+/// to two herdr calls.
 ///
 /// Never writes to the [`Hub`]; it only reads the agent's placement there.
 pub(crate) async fn close_spawned(
@@ -134,7 +141,37 @@ pub(crate) async fn close_spawned(
     hub: &Hub,
     close: &Close,
 ) -> Result<Ended, EndError> {
+    let seen = check(spawner, control, hub, close, None).await?;
+    if let Err(error) = append(spawner, close, Phase::Execute, None).await {
+        tracing::error!(%error, "cannot write the audit log; refusing to end an agent");
+        return Err(EndError::Unavailable(
+            "The audit log is unavailable; nothing was closed.",
+        ));
+    }
+    let result = match check(spawner, control, hub, close, Some(&seen.tab_id)).await {
+        Ok(agent) => close_tab(spawner, control, &agent.tab_id, &close.agent).await,
+        Err(refused) => Err(refused),
+    };
+    if let Err(error) = append(spawner, close, Phase::Result, Some(&result)).await {
+        tracing::error!(%error, "cannot write an end audit result line");
+    }
+    result
+}
+
+/// Steps 1 to 5 of [`close_spawned`]: the agent as herdr has it now, if
+/// it may be ended as `close` asks. With `tab`, its tab must still be that
+/// one (`stale`).
+async fn check(
+    spawner: &Spawner,
+    control: &dyn AgentControl,
+    hub: &Hub,
+    close: &Close,
+    tab: Option<&herdr::TabId>,
+) -> Result<herdr::Agent, EndError> {
     let agent = current(control, &close.agent).await?;
+    if tab.is_some_and(|tab| *tab != agent.tab_id) {
+        return Err(EndError::Refused(EndRefusal::Stale));
+    }
     let spawn_workspace = spawner
         .settings
         .config
@@ -169,17 +206,7 @@ pub(crate) async fn close_spawned(
     {
         return Err(EndError::Refused(EndRefusal::Busy));
     }
-    if let Err(error) = append(spawner, close, Phase::Execute, None).await {
-        tracing::error!(%error, "cannot write the audit log; refusing to end an agent");
-        return Err(EndError::Unavailable(
-            "The audit log is unavailable; nothing was closed.",
-        ));
-    }
-    let result = close_tab(spawner, control, &agent.tab_id, &close.agent).await;
-    if let Err(error) = append(spawner, close, Phase::Result, Some(&result)).await {
-        tracing::error!(%error, "cannot write an end audit result line");
-    }
-    result
+    Ok(agent)
 }
 
 /// What the client is told when herdr fails before anything was closed.
@@ -212,7 +239,7 @@ fn fresh_placement(known: Placement, agent: &herdr::Agent) -> Placement {
     }
 }
 
-/// Steps 7 and 8: `tab.close`; a failure that may have closed it anyway
+/// Steps 8 and 9: `tab.close`; a failure that may have closed it anyway
 /// (or a tab already gone) is an end if herdr no longer has the agent.
 async fn close_tab(
     spawner: &Spawner,

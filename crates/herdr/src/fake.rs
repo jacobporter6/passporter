@@ -165,6 +165,9 @@ struct State {
     closed: Vec<Closed>,
     /// Gives each started agent its session, from [`FakeHerdr::on_start`].
     on_start: Option<StartHook>,
+    /// Run once after the next successful call of their method, from
+    /// [`FakeHerdr::after_next`].
+    after_next: Vec<(Method, AfterHook)>,
     faults: VecDeque<(Method, Fault)>,
     /// `agent.start` attempts each new pane refuses as `agent_pane_busy`.
     shell_startup: u32,
@@ -176,6 +179,15 @@ struct State {
 
 /// The session a started agent carries, derived from how it was started.
 type SessionFn = dyn Fn(&StartAgent) -> Option<AgentSession> + Send + Sync;
+
+/// A [`FakeHerdr::after_next`] hook.
+struct AfterHook(Box<dyn FnOnce(&FakeHerdr) + Send>);
+
+impl std::fmt::Debug for AfterHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AfterHook")
+    }
+}
 
 /// A [`FakeHerdr::on_start`] hook; shared so it runs outside the state lock.
 #[derive(Clone)]
@@ -455,6 +467,39 @@ impl FakeHerdr {
         self.state().on_start = Some(StartHook(Arc::new(session)));
     }
 
+    /// Runs `hook` once, right after the next call of `method` has taken
+    /// effect and before it answers: herdr changing under a caller between
+    /// two of its calls (e.g. the user splitting a tab the caller just
+    /// looked at). Hooks for one method run in the order given, one per
+    /// call.
+    pub fn after_next(&self, method: Method, hook: impl FnOnce(&Self) + Send + 'static) {
+        self.state()
+            .after_next
+            .push((method, AfterHook(Box::new(hook))));
+    }
+
+    /// A new shell pane in `beside`'s tab, as if the user split it in
+    /// herdr, emitting `pane_created`. Unlike [`Herdr::split_pane`] it is
+    /// not a call, so it can run inside an [`after_next`](Self::after_next)
+    /// hook.
+    ///
+    /// # Panics
+    /// If `beside` doesn't exist (a test bug).
+    pub fn split_beside(&self, beside: &PaneId) -> PaneId {
+        let (pane, created) = {
+            let mut state = self.state();
+            let (ws, tab) = {
+                let p = state.pane_mut(beside);
+                (p.workspace_id.clone(), p.tab_id.clone())
+            };
+            let new = state.new_pane(&ws, &tab, None);
+            let created = state.pane(&new);
+            (new, created)
+        };
+        self.emit([Event::PaneCreated { pane: created }]);
+        pane
+    }
+
     /// Injects `fault` into the next call of `method`.
     pub fn fail_next(&self, method: Method, fault: Fault) {
         self.state().faults.push_back((method, fault));
@@ -499,6 +544,14 @@ impl FakeHerdr {
     /// A pending after-effect fault fails the call once its effect has happened.
     /// Calls that fail validation never reach this, so they don't consume it.
     fn after(&self, method: Method) -> Result<()> {
+        let hook = {
+            let mut state = self.state();
+            let i = state.after_next.iter().position(|(m, _)| *m == method);
+            i.map(|i| state.after_next.remove(i).1)
+        };
+        if let Some(AfterHook(hook)) = hook {
+            hook(self);
+        }
         match self.take_fault(method, |f| !matches!(f, Fault::Reject(_) | Fault::Delay(_))) {
             Some(Fault::AfterEffect(code)) => {
                 Err(server_err(method, code, "injected by FakeHerdr"))
@@ -1888,6 +1941,32 @@ mod tests {
             "only closes that happened, in order"
         );
         assert!(herdr.calls().is_empty(), "closes are not calls");
+    }
+
+    #[tokio::test]
+    async fn after_next_hooks_run_once_after_their_call() {
+        let herdr = FakeHerdr::new();
+        let pane = herdr.add_agent("a", "claude", AgentStatus::Idle);
+        let tab = herdr.pane(&pane).await.expect("pane").tab_id;
+        let beside = pane.clone();
+        herdr.after_next(Method::TabGet, move |fake| {
+            fake.split_beside(&beside);
+        });
+        let mut events = herdr
+            .subscribe(&[Subscription::PaneCreated])
+            .await
+            .expect("subscribe");
+
+        let seen = herdr.tab(&tab).await.expect("tab");
+        assert_eq!(seen.pane_count, 1, "the answer is made before the hook");
+        assert_eq!(herdr.tab(&tab).await.expect("tab").pane_count, 2);
+        assert_eq!(herdr.tab(&tab).await.expect("tab").pane_count, 2, "once");
+        let created = events.next().await.expect("event").expect("ok");
+        assert!(matches!(created, Event::PaneCreated { .. }), "{created:?}");
+        assert!(
+            herdr.calls().is_empty(),
+            "a split by the user is not a call"
+        );
     }
 
     #[tokio::test]
