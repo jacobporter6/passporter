@@ -8,8 +8,10 @@
 //! user scrolls up ([`older_page`]) and later ones as they scroll down (or
 //! at once, while the page is too short to scroll);
 //! everything held is shown. A page that fails to load says so where it
-//! would have gone, with a Retry for just that page. "From the start"
-//! opens it again at the first item. Resume starts the session again ([`super::resume`], through
+//! would have gone, with a Retry for just that page. A page in a new
+//! numbering (the bridge read the session afresh) has what is held read
+//! again in it ([`reload`]), so the user keeps their place. "From the
+//! start" opens it again at the first item. Resume starts the session again ([`super::resume`], through
 //! the extras module) and opens its agent.
 
 use js_sys::Array;
@@ -32,6 +34,9 @@ use crate::ui::{AppState, NotFound, PageHeader, use_app};
 const CONTEXT: u64 = 40;
 /// Items per page request.
 const PAGE_LIMIT: u32 = 200;
+/// Most pages a [`reload`] fetches to read again what was held; past that
+/// it opens the view again instead.
+const MAX_RELOAD_PAGES: usize = 50;
 /// How near either end of the page (in CSS pixels) scrolling fetches the
 /// next page that way.
 const NEAR_EDGE: f64 = 400.0;
@@ -128,6 +133,7 @@ struct Paging {
 fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoView {
     let app = use_app();
     let model = RwSignal::new(ThreadModel::default());
+    let hit = cursor;
     let cursor = cursor.unwrap_or_default();
     let paging = Paging {
         start: RwSignal::new(cursor),
@@ -181,8 +187,9 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
     // Keyed by where it opens: "From the start" draws it afresh.
     let body = move || {
         let at = start.get();
+        let hit = hit_at(hit, at);
         view! {
-            <ThreadBody model=model layout=layout ui=ui at_end=at_end start_at=at whole=true loading=loading />
+            <ThreadBody model=model layout=layout ui=ui at_end=at_end start_at=at hit=hit loading=loading />
         }
     };
     let said = RwSignal::new(None::<Said>);
@@ -368,6 +375,13 @@ fn page_on(
     }
 }
 
+/// The search hit a view opened at `hit` (the route's cursor) and now at
+/// `start` is open at: none once "From the start" has moved it, or when
+/// it was opened without one.
+fn hit_at(hit: Option<ThreadCursor>, start: ThreadCursor) -> Option<ThreadCursor> {
+    hit.filter(|hit| *hit == start)
+}
+
 /// Opens the view at its start: drops what is held, then fetches the
 /// page from just before it.
 fn open(app: AppState, session: &SessionRef, model: RwSignal<ThreadModel>, paging: Paging) {
@@ -409,7 +423,8 @@ fn load_later(app: AppState, session: SessionRef, model: RwSignal<ThreadModel>, 
 }
 
 /// Fetches one page from `since`, `way`. It is dropped once the view
-/// opens again; a page in a new numbering opens it again. `loading` holds
+/// opens again; a page in a new numbering has what is held read again in
+/// it ([`reload`]). `loading` holds
 /// until its page is laid out and the next fetch, if any, is out; a
 /// failure is kept for its Retry.
 fn load(
@@ -469,11 +484,90 @@ fn load(
                     }
                 });
             }
-            // The session was read afresh: what was held is gone.
-            Some(false) => open(app, &session, model, paging),
+            // The session was read afresh: what is held is read again.
+            Some(false) => reload(app, session, model, paging, (since, way)),
             None => _ = paging.loading.try_set(false),
         }
     });
+}
+
+/// Reads again what is held, in the bridge's new numbering: the pages from
+/// `base` up to where the held items end, into a fresh model that then
+/// replaces the held one at once, so the rows the user is reading stay
+/// where they are (a session that did not change keeps its cursors). Then
+/// fetches on at the end the window is near, as the fetch that met the
+/// new numbering (`asked`, kept for its Retry if this fails) meant to. It
+/// opens the view again when the numbering changes once more on the way,
+/// or there is too much to read.
+fn reload(
+    app: AppState,
+    session: SessionRef,
+    model: RwSignal<ThreadModel>,
+    paging: Paging,
+    asked: (ThreadCursor, Way),
+) {
+    paging.opening.update_value(|n| *n = n.wrapping_add(1));
+    let opening = paging.opening.get_value();
+    let current = move || paging.opening.try_get_value() == Some(opening);
+    let base = paging.base.get_untracked();
+    let held_end = paging.next.get_untracked();
+    paging.loading.set(true);
+    spawn_local(async move {
+        let mut fresh = ThreadModel::default();
+        let mut since = base;
+        for _ in 0..MAX_RELOAD_PAGES {
+            let result = session::api(app)
+                .history_thread(session.clone(), Some(since), Some(PAGE_LIMIT))
+                .await;
+            if !current() {
+                return;
+            }
+            let page = match result {
+                Ok(page) => page,
+                Err(e) => {
+                    let (since, way) = asked;
+                    let message = e.to_string();
+                    let _ = paging.failed.try_set(Some(Failed {
+                        since,
+                        way,
+                        message,
+                    }));
+                    let _ = paging.loading.try_set(false);
+                    return;
+                }
+            };
+            let (more, resume) = (page.has_more, page.resume_cursor);
+            if !merge(&mut fresh, page, since) {
+                break;
+            }
+            let Some(next) = reload_next(resume, more, held_end) else {
+                let _ = paging.next.try_set(more.then_some(resume));
+                if model.try_set(fresh).is_some() {
+                    return;
+                }
+                request_animation_frame(move || {
+                    if current() && paging.loading.try_set(false).is_none() {
+                        page_on(app, &session, model, paging, false);
+                    }
+                });
+                return;
+            };
+            since = next;
+        }
+        open(app, &session, model, paging);
+    });
+}
+
+/// Where a [`reload`] goes on after a page that ends at `resume` (`more`
+/// while the bridge has more) to read again what was held up to
+/// `held_end` (where the next later page would have started; `None`: the
+/// end was held): the next page's `since`, or `None` once it is all read.
+fn reload_next(
+    resume: ThreadCursor,
+    more: bool,
+    held_end: Option<ThreadCursor>,
+) -> Option<ThreadCursor> {
+    (more && held_end.is_none_or(|end| resume < end)).then_some(resume)
 }
 
 /// Merges `page` into `model` as a page from `since`. False, and nothing
@@ -638,7 +732,73 @@ mod tests {
     }
 
     #[test]
-    fn a_page_in_a_new_numbering_opens_the_view_again() {
+    fn a_hit_is_only_where_the_view_opened_at_one() {
+        let at = ThreadCursor;
+        assert_eq!(hit_at(Some(at(120)), at(120)), Some(at(120)));
+        assert_eq!(hit_at(Some(at(120)), at(0)), None, "from the start");
+        assert_eq!(hit_at(None, at(0)), None, "opened without one");
+    }
+
+    #[test]
+    fn a_reload_reads_again_up_to_where_the_held_items_end() {
+        let at = ThreadCursor;
+        assert_eq!(reload_next(at(400), true, Some(at(600))), Some(at(400)));
+        assert_eq!(reload_next(at(600), true, Some(at(600))), None, "all read");
+        assert_eq!(reload_next(at(700), true, Some(at(600))), None);
+        assert_eq!(
+            reload_next(at(400), true, None),
+            Some(at(400)),
+            "the end was held: on to it"
+        );
+        assert_eq!(reload_next(at(400), false, None), None, "the end");
+        assert_eq!(
+            reload_next(at(400), false, Some(at(600))),
+            None,
+            "shorter now"
+        );
+    }
+
+    #[test]
+    fn a_reload_keeps_what_is_held_in_the_new_numbering() {
+        // Held: an older page joined to a later one, in numbering "a".
+        let mut held = ThreadModel::default();
+        assert!(merge(
+            &mut held,
+            page("a", vec![item(201, 3)], (3, "later")),
+            ThreadCursor(200)
+        ));
+        assert!(merge(
+            &mut held,
+            page("a", vec![item(1, 1)], (1, "first")),
+            ThreadCursor(200)
+        ));
+        // A page in "b" is not merged into what is held...
+        assert!(!merge(
+            &mut held,
+            page("b", vec![item(400, 4)], (4, "next")),
+            ThreadCursor(201)
+        ));
+        // ...so what was held is read again in "b", from the base.
+        let mut fresh = ThreadModel::default();
+        let mut both = page("b", vec![item(1, 1), item(201, 3)], (1, "first"));
+        both.headlines.push(TurnHeadline {
+            turn: TurnIndex(3),
+            text: "later".to_owned(),
+            provisional: false,
+        });
+        assert!(merge(&mut fresh, both, ThreadCursor(0)));
+        let cursors = |m: &ThreadModel| m.items().map(|i| i.cursor.0).collect::<Vec<_>>();
+        assert_eq!(cursors(&fresh), cursors(&held), "the same rows");
+        assert_eq!(fresh.epoch(), Some(&ThreadEpoch("b".to_owned())));
+        assert!(merge(
+            &mut fresh,
+            page("b", vec![item(400, 4)], (4, "next")),
+            ThreadCursor(201)
+        ));
+    }
+
+    #[test]
+    fn a_page_in_a_new_numbering_is_not_merged() {
         let mut model = ThreadModel::default();
         assert!(merge(
             &mut model,

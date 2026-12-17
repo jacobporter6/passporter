@@ -36,7 +36,6 @@ use leptos::task::spawn_local;
 use protocol::{Agent, AgentId, AgentStatus, Seq, ThreadCursor};
 
 pub(crate) use body::{BodyUi, Layout, ThreadBody, TldrSlot};
-pub use rows::{diff_line_class, tool_summary};
 
 use super::model::{Sync, ThreadModel};
 use super::tldr_view::TldrCard;
