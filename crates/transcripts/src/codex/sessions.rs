@@ -4,9 +4,12 @@
 //! every `YYYY/MM/DD` directory is listed. A rollout describes itself in its
 //! first line, a `session_meta` record (see `locate.rs`).
 //!
-//! - Subagent rollouts are not told apart: no subagent marker in
-//!   `session_meta` has been seen in real rollouts yet (the transcript
-//!   corpus holds none), so every rollout counts as a main session.
+//! - A subagent's rollout is listed (its name is like any other), and told
+//!   apart by [`describe`]: its `session_meta` names a subagent as its
+//!   `source` (`{"subagent": …}`, as Codex serializes
+//!   `SessionSource::SubAgent`), where a main session names a front end
+//!   (`"cli"`, `"vscode"`, `"exec"`, …). A rollout without a `source`
+//!   (older releases) counts as a main session.
 //! - `~/.codex/archived_sessions` (sessions the user archived) is out of
 //!   scope: only the sessions directory is read.
 
@@ -14,11 +17,11 @@ use std::path::{Path, PathBuf};
 
 use protocol::AgentKind;
 
-use super::locate::{CodexLocator, Peek, read_meta, rollout_session};
+use super::locate::{CodexLocator, Peek, read_meta};
 use crate::adapter::{PastSession, SessionFile};
 use crate::error::Result;
 use crate::fs::check_cwd;
-use crate::session::{ResumableId, SessionId};
+use crate::session::ResumableId;
 
 /// Every regular `rollout-*.jsonl` file in every day directory whose name
 /// carries a UUID ([`session_of`]), newest first.
@@ -33,13 +36,16 @@ pub(super) fn session_files(locator: &CodexLocator) -> Result<Vec<SessionFile>> 
 
 /// The session `file` holds: its id from the file name, its cwd and start
 /// from its `session_meta` record. `None` when the name carries no session,
-/// the first line is not (yet) a `session_meta`, or the id it records
-/// differs from the name's.
+/// the first line is not (yet) a `session_meta`, the id it records differs
+/// from the name's, or it is a subagent's.
 pub(super) fn describe(file: &SessionFile) -> Option<PastSession> {
     let id = session_of(&file.path)?;
     let Peek::Meta(meta) = read_meta(&file.path) else {
         return None;
     };
+    if meta.subagent {
+        return None;
+    }
     if meta
         .id
         .as_deref()
@@ -58,12 +64,12 @@ pub(super) fn describe(file: &SessionFile) -> Option<PastSession> {
     })
 }
 
-/// The session a rollout's file name carries, if it is a UUID. The id
-/// ends up on a command line
-/// ([`resume_args`](crate::AgentAdapter::resume_args)), so nothing else
-/// counts.
+/// The session a rollout's file name carries
+/// ([`CodexLocator::session_of`]), if it is a UUID. The id ends up on a
+/// command line ([`resume_args`](crate::AgentAdapter::resume_args)), so
+/// nothing else counts.
 fn session_of(path: &Path) -> Option<ResumableId> {
-    ResumableId::new(SessionId::new(rollout_session(path)?).ok()?).ok()
+    ResumableId::new(CodexLocator::session_of(path)?).ok()
 }
 
 #[cfg(test)]
@@ -193,6 +199,65 @@ mod tests {
             files
                 .iter()
                 .all(|f| f.path.starts_with(root.join("2020/01/01")))
+        );
+    }
+
+    #[test]
+    fn an_unreadable_year_or_month_is_skipped() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        rollout(root, "2019/12/01", ID, &meta(ID, "/w"));
+        rollout(root, "2020/01/01", ID, &meta(ID, "/w"));
+        rollout(root, "2020/02/01", ID, &meta(ID, "/w"));
+        rollout(root, "2021/01/01", ID, &meta(ID, "/w"));
+        let locked = [root.join("2020/02"), root.join("2021")];
+        for dir in &locked {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).expect("chmod");
+        }
+        // Root reads them anyway: nothing to test then.
+        let readable = fs::read_dir(&locked[0]).is_ok();
+        let files = CodexAdapter::new(root).session_files();
+        for dir in &locked {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        if readable {
+            return;
+        }
+        let mut days: Vec<String> = files
+            .expect("list")
+            .iter()
+            .map(|f| {
+                let day = f.path.parent().expect("day");
+                day.strip_prefix(root)
+                    .expect("under root")
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        days.sort();
+        assert_eq!(days, ["2019/12/01", "2020/01/01"]);
+    }
+
+    #[test]
+    fn a_subagent_rollout_is_no_session() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let adapter = CodexAdapter::new(dir.path());
+        let first = format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{ID}\",\"cwd\":\"/w\",\
+             \"source\":{{\"subagent\":\"review\"}}}}}}"
+        );
+        let path = rollout(dir.path(), "2020/01/02", ID, &first);
+        let file = SessionFile::stat(path).expect("file");
+        assert_eq!(adapter.describe(&file).expect("read"), None);
+
+        let cli = first.replace("{\"subagent\":\"review\"}", "\"cli\"");
+        let path = rollout(dir.path(), "2020/01/02", ID, &cli);
+        let file = SessionFile::stat(path).expect("file");
+        assert!(
+            adapter.describe(&file).expect("read").is_some(),
+            "a CLI session"
         );
     }
 

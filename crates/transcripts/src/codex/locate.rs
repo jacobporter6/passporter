@@ -7,8 +7,8 @@
 //! read here (it holds credentials).
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read};
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -16,7 +16,8 @@ use std::time::{Duration, Instant, SystemTime};
 use protocol::Timestamp;
 use serde::Deserialize;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
+use crate::fs::{list_dir, open_regular};
 use crate::session::SessionId;
 use crate::throttle::Throttle;
 use crate::time::parse_rfc3339;
@@ -207,36 +208,38 @@ impl CodexLocator {
     }
 
     /// The `YYYY/MM/DD` directories, newest first, at most [`MAX_DAYS`].
+    /// Any directory that cannot be listed fails the search: a session it
+    /// hides could be the one looked for.
     fn days(&self) -> Result<Vec<PathBuf>> {
-        self.days_upto(MAX_DAYS)
-    }
-
-    /// The rollouts in every `YYYY/MM/DD` directory, however old, newest
-    /// first. A day directory that cannot be listed is skipped.
-    pub(super) fn all_rollouts(&self) -> Result<Vec<PathBuf>> {
-        let mut found = Vec::new();
-        for day in self.days_upto(usize::MAX)? {
-            if let Ok(day) = rollouts(&day) {
-                found.extend(day);
-            }
-        }
-        Ok(found)
-    }
-
-    /// The `YYYY/MM/DD` directories, newest first, at most `max`.
-    fn days_upto(&self, max: usize) -> Result<Vec<PathBuf>> {
         let mut days = Vec::new();
         for year in numbered_dirs(&self.sessions, 4)? {
             for month in numbered_dirs(&year, 2)? {
                 for day in numbered_dirs(&month, 2)? {
                     days.push(day);
-                    if days.len() >= max {
+                    if days.len() >= MAX_DAYS {
                         return Ok(days);
                     }
                 }
             }
         }
         Ok(days)
+    }
+
+    /// The rollouts in every `YYYY/MM/DD` directory, however old, newest
+    /// first. Only a sessions directory that cannot be listed fails: a
+    /// year, month or day directory that cannot be listed costs only its
+    /// own rollouts.
+    pub(super) fn all_rollouts(&self) -> Result<Vec<PathBuf>> {
+        let below = |dir: &Path, width| numbered_dirs(dir, width).unwrap_or_default();
+        let mut found = Vec::new();
+        for year in numbered_dirs(&self.sessions, 4)? {
+            for month in below(&year, 2) {
+                for day in below(&month, 2) {
+                    found.extend(rollouts(&day).unwrap_or_default());
+                }
+            }
+        }
+        Ok(found)
     }
 }
 
@@ -274,22 +277,15 @@ fn rollouts(dir: &Path) -> Result<Vec<PathBuf>> {
 /// The entries of `dir` as (UTF-8 name, type without following symlinks,
 /// path); a missing `dir` is empty, entries with other names are skipped.
 fn entries(dir: &Path) -> Result<impl Iterator<Item = (String, fs::FileType, PathBuf)>> {
-    let listing = match fs::read_dir(dir) {
-        Ok(listing) => Some(listing),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(Error::io("listing", dir, err)),
-    };
-    Ok(listing.into_iter().flatten().filter_map(|entry| {
-        let entry = entry.ok()?;
-        let name = entry.file_name().into_string().ok()?;
-        let kind = entry.file_type().ok()?;
-        Some((name, kind, entry.path()))
+    Ok(list_dir(dir)?.into_iter().filter_map(|(path, kind)| {
+        let name = path.file_name()?.to_str()?.to_owned();
+        Some((name, kind, path))
     }))
 }
 
 /// The session id in a rollout file name: the UUID after the timestamp
 /// (`rollout-2026-11-08T13-45-33-<uuid>.jsonl`).
-pub(super) fn rollout_session(path: &Path) -> Option<&str> {
+fn rollout_session(path: &Path) -> Option<&str> {
     let stem = path.file_name()?.to_str()?.strip_suffix(".jsonl")?;
     // A UUID is 36 characters (the last five `-`-separated groups), after
     // a `-`.
@@ -320,6 +316,10 @@ pub(super) struct Meta {
     pub(super) started: Option<Timestamp>,
     /// The session id it records (`payload.id`), if any.
     pub(super) id: Option<String>,
+    /// Whether it is a subagent's rollout: `payload.source` names a
+    /// subagent (`{"subagent": …}`) rather than a front end (`"cli"`,
+    /// `"vscode"`, `"exec"`, …).
+    pub(super) subagent: bool,
 }
 
 /// What a rollout's first line turned out to be.
@@ -351,8 +351,13 @@ pub(super) fn read_meta(path: &Path) -> Peek {
         timestamp: Option<String>,
         #[serde(default)]
         id: Option<String>,
+        /// What started the session: a string for a front end, an object
+        /// for a subagent; any shape parses.
+        #[serde(default)]
+        source: Option<serde_json::Value>,
     }
-    let Ok(file) = File::open(path) else {
+    // Never follows a symlink nor waits on a FIFO put in a rollout's place.
+    let Ok((file, _)) = open_regular(path) else {
         return Peek::Unfinished;
     };
     let mut first = Vec::new();
@@ -378,10 +383,17 @@ pub(super) fn read_meta(path: &Path) -> Peek {
         .as_deref()
         .or(line.timestamp.as_deref())
         .and_then(parse_rfc3339);
+    let subagent = line
+        .payload
+        .source
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|source| source.contains_key("subagent"));
     Peek::Meta(Meta {
         cwd: line.payload.cwd,
         started,
         id: line.payload.id,
+        subagent,
     })
 }
 
@@ -484,7 +496,10 @@ fn timestamp(at: SystemTime) -> Timestamp {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+
     use super::*;
+    use crate::error::Error;
 
     const A: &str = "01a1bb68-3fa5-78d3-9809-5887b47e4fcc";
     const B: &str = "01a1bb6f-45a9-7332-adc0-fd8600af2b96";
@@ -700,6 +715,49 @@ mod tests {
         // Unchanged since: skipped without a read, so the budget reaches
         // the older match.
         assert_eq!(locator.find(&latest).expect("second"), Some(target));
+    }
+
+    #[test]
+    fn a_fifo_or_symlink_rollout_is_never_read() {
+        use crate::fs::tests::{mkfifo, promptly};
+
+        let root = tempfile::tempdir().expect("temp dir");
+        let real = rollout(root.path(), "elsewhere", "2026-11-08T13-00-00", A, "/w");
+        let link = root.path().join("link.jsonl");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert!(matches!(read_meta(&link), Peek::Unfinished));
+        let fifo = root.path().join("fifo.jsonl");
+        mkfifo(&fifo);
+        assert!(matches!(
+            promptly(move || read_meta(&fifo)),
+            Peek::Unfinished
+        ));
+        assert!(matches!(read_meta(&real), Peek::Meta(_)));
+    }
+
+    #[test]
+    fn subagent_rollouts_are_told_apart_by_their_source() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let path = root.path().join("r.jsonl");
+        let subagent = |source: serde_json::Value| {
+            let meta = serde_json::json!({
+                "type": "session_meta",
+                "payload": {"id": A, "cwd": "/w", "source": source},
+            });
+            fs::write(&path, format!("{meta}\n")).expect("write");
+            match read_meta(&path) {
+                Peek::Meta(meta) => meta.subagent,
+                _ => panic!("not a session_meta"),
+            }
+        };
+        assert!(subagent(serde_json::json!({"subagent": "review"})));
+        assert!(subagent(
+            serde_json::json!({"subagent": {"thread_spawn": {"depth": 1}}})
+        ));
+        assert!(!subagent(serde_json::json!("cli")));
+        assert!(!subagent(serde_json::json!("vscode")));
+        assert!(!subagent(serde_json::json!({"other": 1})));
+        assert!(!subagent(serde_json::Value::Null));
     }
 
     #[test]

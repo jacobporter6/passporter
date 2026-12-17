@@ -1,8 +1,8 @@
 //! Incremental, line-oriented reading of an append-only file.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
@@ -66,17 +66,7 @@ struct OpenFile {
 
 impl OpenFile {
     fn open(path: &Path) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .map_err(|e| Error::io("opening", path, e))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| Error::io("inspecting", path, e))?;
-        if !meta.is_file() {
-            return Err(Error::NotRegular { path: path.into() });
-        }
+        let (file, meta) = crate::fs::open_regular(path)?;
         Ok(Self {
             file,
             identity: (meta.dev(), meta.ino()),

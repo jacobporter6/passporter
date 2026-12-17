@@ -4,11 +4,11 @@
 //! `<config>/projects/<cwd-slug>/<session>.jsonl`.
 
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
+use crate::fs::list_dir;
 use crate::session::SessionId;
 use crate::throttle::Throttle;
 
@@ -91,28 +91,29 @@ impl Locator {
             .filter(|path| is_file(path)))
     }
 
-    /// Scans the project directories for `<session>.jsonl`, preferring
-    /// names that share the slug's first 200 characters (hashed long slugs,
-    /// renamed checkouts). Session ids are UUIDs, so a hit is unambiguous.
+    /// Scans the real (not symlinked) project directories for
+    /// `<session>.jsonl`, preferring names that share the slug's first 200
+    /// characters (hashed long slugs, renamed checkouts). Session ids are UUIDs, so a hit is unambiguous.
     ///
     /// A scan lists every project directory; a caller waiting for a file to
     /// appear polls through a [`Lookup`], which throttles scans.
     fn scan(&self, cwd: &Path, session: &SessionId) -> Result<Option<PathBuf>> {
         let slug = project_slug(cwd);
         let prefix = slug.get(..MAX_VERBATIM_SLUG).unwrap_or(&slug);
-        let entries = match fs::read_dir(&self.projects) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(Error::io("listing", &self.projects, err)),
-        };
         let mut fallback = None;
-        for entry in entries {
-            let entry = entry.map_err(|e| Error::io("listing", &self.projects, e))?;
-            let candidate = entry.path().join(file_name(session));
+        for (dir, kind) in list_dir(&self.projects)? {
+            // A symlinked project directory is not followed.
+            if !kind.is_dir() {
+                continue;
+            }
+            let candidate = dir.join(file_name(session));
             if !is_file(&candidate) {
                 continue;
             }
-            if entry.file_name().to_string_lossy().starts_with(prefix) {
+            if dir
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(prefix))
+            {
                 return Ok(Some(candidate));
             }
             fallback.get_or_insert(candidate);
@@ -251,6 +252,18 @@ mod tests {
         assert_eq!(
             locator.find(Path::new("/w"), &id).expect("scan"),
             Some(projects.join("-elsewhere/1111-2222.jsonl"))
+        );
+
+        // A symlinked project directory is not scanned.
+        let target = root.path().join("target");
+        fs::create_dir_all(&target).expect("mkdir");
+        fs::write(target.join("3333.jsonl"), "").expect("write");
+        std::os::unix::fs::symlink(&target, projects.join("-linked")).expect("symlink");
+        assert_eq!(
+            locator
+                .find(Path::new("/w"), &session("3333"))
+                .expect("scan"),
+            None
         );
 
         fs::write(projects.join("-w/1111-2222.jsonl"), "").expect("write");
