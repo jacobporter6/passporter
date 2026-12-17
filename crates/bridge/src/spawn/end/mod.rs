@@ -198,7 +198,7 @@ async fn current(control: &dyn AgentControl, id: &AgentId) -> Result<herdr::Agen
     }
 }
 
-/// The agent's placement as herdr has it now: its live name, tab and
+/// The agent's placement as herdr has it now: its live name and
 /// workspace, with the workspace label the hub knows only while the
 /// workspace is the same one (unknown otherwise, which fails closed).
 fn fresh_placement(known: Placement, agent: &herdr::Agent) -> Placement {
@@ -207,7 +207,6 @@ fn fresh_placement(known: Placement, agent: &herdr::Agent) -> Placement {
             .workspace
             .filter(|_| known.workspace_id == agent.workspace_id),
         name: agent.name.as_ref().map(|name| name.as_str().to_owned()),
-        tab: agent.tab_id.clone(),
         workspace_id: agent.workspace_id.clone(),
     }
 }
@@ -454,13 +453,11 @@ mod tests {
         let known = Placement {
             workspace: Some("passporter".to_owned()),
             name: Some("pp-old".to_owned()),
-            tab: herdr::TabId::new("w1:t1"),
             workspace_id: agent.workspace_id.clone(),
         };
         let fresh = fresh_placement(known.clone(), &agent);
         assert_eq!(fresh.workspace.as_deref(), Some("passporter"));
         assert_eq!(fresh.name.as_deref(), Some("pp-new"), "the live name");
-        assert_eq!(fresh.tab, agent.tab_id);
         let moved = herdr::Agent {
             workspace_id: herdr::WorkspaceId::new("w9"),
             ..agent

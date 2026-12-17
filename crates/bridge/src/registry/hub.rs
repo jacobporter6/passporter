@@ -16,10 +16,10 @@
 //! `pending_changed` events that follow.
 //!
 //! The hub also remembers where herdr placed each agent's pane: its
-//! workspace label, herdr agent name and tab ([`Hub::placement`],
-//! [`Hub::placed_agents`]). That is bridge-internal (the push dispatcher
-//! uses it to quiet "done" pings for swarm agents, End and the reaper to
-//! tell the bridge's own agents and their tabs) and never sent to clients.
+//! workspace (label and id) and herdr agent name ([`Hub::placement`]).
+//! That is bridge-internal (the push dispatcher uses it to quiet "done"
+//! pings for swarm agents, End to tell the bridge's own agents by name and
+//! workspace) and never sent to clients.
 //!
 //! It also notes when herdr detected each pane's agent
 //! ([`Hub::note_arrival`], [`Hub::arrived`]): the time of the detection
@@ -66,8 +66,6 @@ pub struct Placement {
     pub workspace: Option<String>,
     /// The agent's herdr name, if it was given one (`agent start`).
     pub name: Option<String>,
-    /// The herdr tab the agent's pane is in.
-    pub tab: herdr::TabId,
     /// The herdr workspace the agent's pane is in.
     pub workspace_id: herdr::WorkspaceId,
 }
@@ -204,18 +202,6 @@ impl Hub {
             .contains_key(&pane)
             .then(|| state.placements.get(&pane).cloned())
             .flatten()
-    }
-
-    /// Every agent with a recorded placement, ordered by pane, read under
-    /// one lock so each pair is consistent.
-    #[must_use]
-    pub fn placed_agents(&self) -> Vec<(Agent, Placement)> {
-        let state = self.lock();
-        state
-            .agents
-            .iter()
-            .filter_map(|(pane, agent)| Some((agent.clone(), state.placements.get(pane)?.clone())))
-            .collect()
     }
 
     /// Records where herdr placed `pane`. Set it before upserting the pane's
@@ -517,7 +503,6 @@ mod tests {
         let swarm = |name: Option<&str>| Placement {
             workspace: Some("agent-swarm".to_owned()),
             name: name.map(str::to_owned),
-            tab: herdr::TabId::new("w1:t1"),
             workspace_id: herdr::WorkspaceId::new("w1"),
         };
         let id: AgentId = "w1:p1".parse().expect("id");
@@ -535,36 +520,6 @@ mod tests {
         hub.remove(&pane("w1:p1"));
         hub.upsert(&pane("w1:p1"), agent("w1:p1", AgentStatus::Idle, 1, 10));
         assert_eq!(hub.placement(id.pane()), None, "forgotten with the agent");
-    }
-
-    #[test]
-    fn placed_agents_pair_each_agent_with_its_placement() {
-        let hub = Hub::new(16);
-        let at = |tab: &str| Placement {
-            workspace: Some("passporter".to_owned()),
-            name: None,
-            tab: herdr::TabId::new(tab),
-            workspace_id: herdr::WorkspaceId::new("w1"),
-        };
-        hub.set_placement(&pane("w1:p1"), at("w1:t1"));
-        hub.set_placement(&pane("w1:p2"), at("w1:t2"));
-        hub.set_placement(&pane("w1:p9"), at("w1:t9"));
-        hub.upsert(&pane("w1:p1"), agent("w1:p1", AgentStatus::Idle, 1, 10));
-        hub.upsert(&pane("w1:p2"), agent("w1:p2", AgentStatus::Done, 1, 10));
-        hub.upsert(&pane("w1:p3"), agent("w1:p3", AgentStatus::Idle, 1, 10));
-        let placed: Vec<(String, String)> = hub
-            .placed_agents()
-            .into_iter()
-            .map(|(agent, placement)| (agent.id.to_string(), placement.tab.to_string()))
-            .collect();
-        assert_eq!(
-            placed,
-            [
-                ("w1:p1".to_owned(), "w1:t1".to_owned()),
-                ("w1:p2".to_owned(), "w1:t2".to_owned()),
-            ],
-            "no agent without a placement, no placement without an agent"
-        );
     }
 
     #[test]

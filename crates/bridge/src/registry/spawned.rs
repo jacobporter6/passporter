@@ -47,7 +47,6 @@ mod tests {
         Placement {
             workspace: workspace.map(str::to_owned),
             name: name.map(str::to_owned),
-            tab: herdr::TabId::new("w1:t1"),
             workspace_id: herdr::WorkspaceId::new("w1"),
         }
     }

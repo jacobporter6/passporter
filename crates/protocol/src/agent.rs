@@ -67,8 +67,11 @@ pub struct AgentCaps {
     /// TL;DR.
     #[serde(default)]
     pub thread: bool,
-    /// The phone started this agent and its tab holds only it, so it may
-    /// be ended (`POST /v1/agents/:id/end`). Sent only when true.
+    /// The bridge started this agent (from the phone) and, as of the
+    /// bridge's last look, its tab holds only it, so it may be ended
+    /// (`POST /v1/agents/:id/end`). A hint: End re-checks both and refuses
+    /// with `not_spawned` if the tab changed since (a split, say). Sent only
+    /// when true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub end: bool,
 }
