@@ -336,39 +336,25 @@ pub(super) fn with_summaries(
     out
 }
 
-/// Where the shown window starts in `items` to show the last `limit`, and
-/// the first item at or after `target` (a cursor the view opens at)
-/// however far back: moved back so it never cuts a run of tool calls (a
-/// group is known by its first call).
-pub(super) fn window_start(
-    items: &[&ThreadItem],
-    limit: usize,
-    target: Option<ThreadCursor>,
-) -> usize {
+/// Where the shown window starts in `items` to show the last `limit`:
+/// moved back so it never cuts a run of tool calls (a group is known by
+/// its first call).
+pub(super) fn window_start(items: &[&ThreadItem], limit: usize) -> usize {
     let is_tool = |at: usize| matches!(items[at].content, ThreadContent::Tool { .. });
     let mut start = items.len().saturating_sub(limit);
-    if let Some(target) = target {
-        start = start.min(anchor(items, target));
-    }
     while start > 0 && is_tool(start) && is_tool(start - 1) {
         start -= 1;
     }
     start
 }
 
-/// The index of the first of `items` at or after `target` (`items.len()`
-/// when none is): the item a view opened at `target` shows.
-pub(super) fn anchor(items: &[&ThreadItem], target: ThreadCursor) -> usize {
-    items.partition_point(|item| item.cursor < target)
-}
-
-/// Whether a view opened at `target` points before the history the bridge
-/// still keeps (`truncated_before`), so what it points at is gone.
+/// Whether a view opened at a search `hit` points before the history the
+/// bridge still keeps (`truncated_before`), so what it points at is gone.
 pub(super) fn before_kept(
-    target: Option<ThreadCursor>,
+    hit: Option<ThreadCursor>,
     truncated_before: Option<ThreadCursor>,
 ) -> bool {
-    matches!((target, truncated_before), (Some(target), Some(kept)) if target < kept)
+    matches!((hit, truncated_before), (Some(hit), Some(kept)) if hit < kept)
 }
 
 /// `items` as rows: consecutive tool calls grouped.
@@ -419,8 +405,8 @@ mod tests {
     use protocol::{ThreadContent, ThreadCursor, ThreadItem, ToolStatus, TurnIndex};
 
     use super::{
-        Headline, Line, Note, Plan, Role, Row, anchor, before_kept, group, headed, lay_out,
-        window_start, with_summaries,
+        Headline, Line, Note, Plan, Role, Row, before_kept, group, headed, lay_out, window_start,
+        with_summaries,
     };
 
     fn item(cursor: u64, turn: u32, content: ThreadContent) -> ThreadItem {
@@ -862,35 +848,12 @@ mod tests {
         ];
         let refs: Vec<&ThreadItem> = items.iter().collect();
         // The last 3 would start mid-run at cursor 3: back to its start.
-        assert_eq!(window_start(&refs, 3, None), 1);
-        assert_eq!(window_start(&refs, 2, None), 1);
-        assert_eq!(window_start(&refs, 1, None), 4);
-        assert_eq!(window_start(&refs, 4, None), 1);
-        assert_eq!(window_start(&refs, 99, None), 0);
-        assert_eq!(window_start(&[], 3, None), 0);
-    }
-
-    #[test]
-    fn the_window_reaches_back_to_a_target() {
-        let items = [
-            said(1, "a"),
-            tool(2, "Bash"),
-            tool(3, "Bash"),
-            said(5, "b"),
-            said(6, "c"),
-            said(7, "d"),
-        ];
-        let refs: Vec<&ThreadItem> = items.iter().collect();
-        let at = |n| Some(ThreadCursor(n));
-        assert_eq!(window_start(&refs, 2, None), 4);
-        assert_eq!(window_start(&refs, 2, at(1)), 0, "before the window");
-        assert_eq!(window_start(&refs, 2, at(6)), 4, "inside it");
-        assert_eq!(window_start(&refs, 2, at(99)), 4, "past the end");
-        // Not held (dropped, or an unknown kind): the next item, whose run
-        // of tool calls is not cut.
-        assert_eq!(window_start(&refs, 2, at(4)), 3);
-        assert_eq!(window_start(&refs, 1, at(3)), 1);
-        assert_eq!(anchor(&refs, ThreadCursor(4)), 3);
+        assert_eq!(window_start(&refs, 3), 1);
+        assert_eq!(window_start(&refs, 2), 1);
+        assert_eq!(window_start(&refs, 1), 4);
+        assert_eq!(window_start(&refs, 4), 1);
+        assert_eq!(window_start(&refs, 99), 0);
+        assert_eq!(window_start(&[], 3), 0);
     }
 
     #[test]
@@ -900,7 +863,10 @@ mod tests {
         assert!(!before_kept(at(10), at(10)), "the first kept item");
         assert!(!before_kept(at(12), at(10)));
         assert!(!before_kept(at(3), None), "nothing dropped");
-        assert!(!before_kept(None, at(10)), "the live view");
+        assert!(
+            !before_kept(None, at(10)),
+            "no hit: the live view, or no match"
+        );
     }
 
     #[test]

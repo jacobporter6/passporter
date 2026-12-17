@@ -76,18 +76,18 @@ impl BodyUi {
 /// the user reads above (`at_end`, read when the newest turn changes, says
 /// they do not). `tldr` renders the TL;DR cards.
 ///
-/// Opened at `start_at` (a cursor, say a search hit), the window reaches
-/// back to it, its turn opens and its row scrolls into view once. The host
+/// Opened at `start_at` (a cursor, say a search hit), every item held is
+/// shown, so pages the host loads before it show too (a host that opens at
+/// a cursor pages by itself), its turn opens and its row scrolls into view
+/// once. The host
 /// still owns following the end: it should follow only once the user has
 /// reached it ([`FollowBottom::from_above`](crate::ui::follow::FollowBottom::from_above)).
 /// Until the view settles (the target revealed and `loading` done) the
 /// newest turn stays the open one, as pages load. With no item at or
 /// after `start_at` once loading is done (a cursor past the end, a
 /// renumbered thread), the nearest item, the last held, stands in for it.
-/// A target older than the history the bridge keeps gets a notice instead.
-///
-/// With `whole` (a read-only view that pages by itself), every item held
-/// is shown, so pages the host loads before the target show too.
+/// A search `hit` older than the history the bridge keeps gets a notice
+/// instead.
 #[component]
 #[expect(
     unreachable_pub,
@@ -100,7 +100,9 @@ pub(crate) fn ThreadBody(
     at_end: Signal<bool>,
     #[prop(optional)] tldr: Option<TldrSlot>,
     #[prop(optional)] start_at: Option<ThreadCursor>,
-    #[prop(optional)] whole: bool,
+    /// The search hit the view is open at, if it is open at one.
+    #[prop(optional_no_strip)]
+    hit: Option<ThreadCursor>,
     /// The host is not done fetching pages of the thread (with
     /// `start_at`): a fetch is out, or one failed and waits for a retry.
     #[prop(optional, into)]
@@ -119,12 +121,12 @@ pub(crate) fn ThreadBody(
 
     let total = Memo::new(move |_| model.with(ThreadModel::len));
     let items = Memo::new(move |_| {
-        let limit = window_limit(whole, shown.get());
+        let limit = window_limit(start_at.is_some(), shown.get());
         model.with(|model| {
             // Before any row reads a choice made for another numbering.
             ui.folds.update_value(|f| f.follow_epoch(model.epoch()));
             let all: Vec<&ThreadItem> = model.items().collect();
-            all[window_start(&all, limit, start_at)..]
+            all[window_start(&all, limit)..]
                 .iter()
                 .map(|item| (*item).clone())
                 .collect::<Vec<_>>()
@@ -174,7 +176,7 @@ pub(crate) fn ThreadBody(
     if start_at.is_some() {
         reveal_once(ctx, target, revealed, loading);
     }
-    let gone = move || before_kept(start_at, model.with(ThreadModel::truncated_before));
+    let gone = move || before_kept(hit, model.with(ThreadModel::truncated_before));
     let row = move |line: Line| thread_row(line, ctx);
 
     let earlier_hidden = move || items.with(Vec::len) < total.get();
@@ -199,7 +201,8 @@ pub(crate) fn ThreadBody(
 }
 
 /// How many of the newest items the window shows: all of them for a
-/// `whole` thread, else the `shown` the user has reached.
+/// `whole` thread (one opened at a cursor), else the `shown` the user has
+/// reached.
 const fn window_limit(whole: bool, shown: usize) -> usize {
     if whole { usize::MAX } else { shown }
 }
