@@ -49,7 +49,9 @@ Adding a kind is a short checklist, on `AgentAdapter` in
 `crates/transcripts/src/adapter.rs`: a `protocol::AgentKind` variant, a
 `transcripts/src/<kind>/` module with its `Parser` arm and its
 `Adapters::builtin` line, a `bridge/src/agents/<kind>.rs` profile, and a
-config root key if the kind needs one.
+config root key if the kind needs one. History search and resume cover
+spawnable kinds only (a `protocol::SpawnKind`): the bridge does not index
+transcripts of any other kind.
 
 ```mermaid
 flowchart TB
