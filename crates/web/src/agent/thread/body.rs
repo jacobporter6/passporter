@@ -101,7 +101,8 @@ pub(crate) fn ThreadBody(
     #[prop(optional)] tldr: Option<TldrSlot>,
     #[prop(optional)] start_at: Option<ThreadCursor>,
     #[prop(optional)] whole: bool,
-    /// The host is fetching pages of the thread (with `start_at`).
+    /// The host is not done fetching pages of the thread (with
+    /// `start_at`): a fetch is out, or one failed and waits for a retry.
     #[prop(optional, into)]
     loading: Signal<bool>,
 ) -> impl IntoView {

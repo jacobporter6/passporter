@@ -98,6 +98,14 @@ struct Failed {
     message: String,
 }
 
+impl Failed {
+    /// What its Retry fetches: the same page, from the same cursor, the
+    /// same way, leaving what is held as it is.
+    const fn retry(&self) -> (ThreadCursor, Way) {
+        (self.since, self.way)
+    }
+}
+
 /// Where the view's fetching is.
 #[derive(Debug, Clone, Copy)]
 struct Paging {
@@ -161,7 +169,10 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
         busy: false,
         summarising: false,
     });
-    let loading = Signal::from(paging.loading);
+    // A failed fetch is not the loading done: the body waits for its
+    // Retry before it settles or stands in the nearest item.
+    let loading =
+        Signal::derive(move || !done(paging.loading.get(), paging.failed.with(Option::is_some)));
     let model = Signal::from(model);
     // Opened at the hit: the body's newest turn moves along only once the
     // user reads at the end. Nothing streams in, so nothing is followed.
@@ -269,7 +280,10 @@ fn failure(
         .filter(|failed| failed.way.edge() == edge)?;
     let session = session.clone();
     let retry = move |_| {
-        if let Some(Failed { since, way, .. }) = paging.failed.get_untracked() {
+        if let Some((since, way)) = paging
+            .failed
+            .with_untracked(|f| f.as_ref().map(Failed::retry))
+        {
             paging.failed.set(None);
             load(app, session.clone(), model, paging, since, way);
         }
@@ -368,7 +382,16 @@ fn open(app: AppState, session: &SessionRef, model: RwSignal<ThreadModel>, pagin
 
 /// Whether a fetch may start: none is out and the last did not fail.
 fn idle(paging: Paging) -> bool {
-    !paging.loading.get_untracked() && paging.failed.with_untracked(Option::is_none)
+    done(
+        paging.loading.get_untracked(),
+        paging.failed.with_untracked(Option::is_some),
+    )
+}
+
+/// Whether the fetching is done, given whether a fetch is `loading` and
+/// whether the last `failed`: a failure waits for its Retry, so it is not.
+const fn done(loading: bool, failed: bool) -> bool {
+    !loading && !failed
 }
 
 /// Fetches the page before what is held, unless the start is held.
@@ -523,6 +546,33 @@ mod tests {
             viewport(100.0, 6000.0).fetch_at(true, true),
             Some(Edge::Top)
         );
+    }
+
+    #[test]
+    fn a_failed_page_is_not_the_loading_done() {
+        assert!(done(false, false), "loaded");
+        assert!(!done(true, false), "a fetch is out");
+        assert!(
+            !done(false, true),
+            "a fetch failed: no other starts, nothing settles"
+        );
+        assert!(!done(true, true));
+    }
+
+    #[test]
+    fn a_retry_fetches_the_failed_page_again() {
+        let older = Failed {
+            since: ThreadCursor(140),
+            way: Way::Older(60),
+            message: "offline".into(),
+        };
+        assert_eq!(older.retry(), (ThreadCursor(140), Way::Older(60)));
+        let later = Failed {
+            since: ThreadCursor(400),
+            way: Way::Later,
+            message: "offline".into(),
+        };
+        assert_eq!(later.retry(), (ThreadCursor(400), Way::Later));
     }
 
     #[test]
