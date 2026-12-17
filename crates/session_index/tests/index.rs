@@ -139,6 +139,7 @@ fn budget() -> Budget {
     Budget {
         max_files: 100,
         max_bytes: u64::MAX,
+        max_file_bytes: u64::MAX,
         deadline: Instant::now() + Duration::from_secs(60),
     }
 }
@@ -616,6 +617,42 @@ fn max_bytes_bounds_a_sync_after_its_first_file() {
     assert_eq!((first.indexed, first.more), (1, true), "larger, yet read");
     let second = index.sync(&adapters, tiny).expect("sync");
     assert_eq!((second.indexed, second.more), (1, false));
+}
+
+#[test]
+fn only_the_head_of_a_file_past_the_cap_is_read() {
+    let fx = Fixture::new();
+    let adapters = fx.adapters();
+    let path = fx.claude_path(CLAUDE_ID);
+    let head = claude_lines("the flaky test", "fixed the race");
+    let tail = claude_lines("the slow build", "cached the deps");
+    write_old(&path, &format!("{head}{tail}"));
+    let mut index = fx.open();
+    let capped = Budget {
+        max_file_bytes: u64::try_from(head.len()).expect("small"),
+        ..budget()
+    };
+    let first = index.sync(&adapters, capped).expect("sync");
+    assert_eq!((first.indexed, first.more), (1, false));
+    assert_eq!(count(&index, "flaky", None), 1, "the head is indexed");
+    assert_eq!(count(&index, "slow build", None), 0, "past the cap");
+    let again = index.sync(&adapters, capped).expect("sync");
+    assert_eq!(
+        (again.indexed, again.skipped),
+        (0, 1),
+        "not reread unchanged"
+    );
+    // What is read counts against the batch, not the file's length.
+    let other = fx.claude_session(CLAUDE_OTHER, "two", "b");
+    let other_len = fs::metadata(&other).expect("stat").len();
+    assert!(other_len < capped.max_file_bytes);
+    let exact = Budget {
+        max_bytes: capped.max_file_bytes + other_len,
+        ..capped
+    };
+    age(&path, Duration::from_secs(120));
+    let both = index.sync(&adapters, exact).expect("sync");
+    assert_eq!((both.indexed, both.more), (2, false));
 }
 
 #[cfg(unix)]
