@@ -1,9 +1,10 @@
 //! `GET /v1/projects`, `POST /v1/agents` and `POST /v1/projects`: new
 //! agents from the phone's project allowlist (configured, and found under
 //! the projects root), and new projects, against `FakeHerdr`; ending them
-//! in [`end`].
+//! in [`end`], resuming past sessions in [`resume`].
 
 mod end;
+mod resume;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -52,6 +53,16 @@ async fn fixture_in(
     prepare: impl FnOnce(&herdr::FakeHerdr),
     adjust: impl FnOnce(&mut SpawnSettings),
 ) -> Fixture {
+    fixture_full(tmp, prepare, move |settings| adjust(&mut settings.spawn)).await
+}
+
+/// [`fixture_in`], adjusting all the bridge's settings after the spawn
+/// ones are set.
+async fn fixture_full(
+    tmp: tempfile::TempDir,
+    prepare: impl FnOnce(&herdr::FakeHerdr),
+    adjust: impl FnOnce(&mut bridge::Settings),
+) -> Fixture {
     let web = tmp.path().join("repos/web");
     std::fs::create_dir_all(&web).expect("project dir");
     let api = tmp.path().join("repos/api");
@@ -86,7 +97,7 @@ async fn fixture_in(
     let bridge = Bridge::start_with(herdr, move |settings| {
         settings.actions.audit_log = audit_path;
         settings.spawn.config = Some(config);
-        adjust(&mut settings.spawn);
+        adjust(settings);
     })
     .await;
     Fixture { bridge, audit, tmp }

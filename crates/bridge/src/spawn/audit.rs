@@ -3,10 +3,12 @@
 //! `execute` line written and synced **before** herdr is asked for
 //! anything, and a `result` line once the request is decided. The first
 //! prompt is truncated like an action's; project paths and herdr arguments
-//! come from the config and are not repeated.
+//! come from the config and are not repeated. A resume's line names the
+//! session it starts again.
 
 use protocol::{
-    CreateProjectResult, ProjectName, ProjectTemplate, SpawnRequest, SpawnResult, Timestamp,
+    CreateProjectResult, ProjectName, ProjectTemplate, ResumeRequest, SpawnRequest, SpawnResult,
+    Timestamp,
 };
 use serde::Serialize;
 
@@ -28,6 +30,9 @@ pub(crate) struct SpawnEntry<'a> {
     /// Excerpt of the first prompt.
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt: Option<String>,
+    /// The past session started again, for a resume.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resume: Option<&'a str>,
     /// The new agent, for `result` lines of a spawn that started one.
     #[serde(skip_serializing_if = "Option::is_none")]
     agent_id: Option<String>,
@@ -54,12 +59,44 @@ impl<'a> SpawnEntry<'a> {
             agent_kind: request.kind.as_str(),
             created_at: request.created_at,
             prompt: request.prompt.as_ref().map(|p| excerpt(p.as_str())),
-            agent_id: match result {
-                Some(SpawnResult::Spawned { agent_id, .. }) => Some(agent_id.to_string()),
-                _ => None,
-            },
+            resume: None,
+            agent_id: spawned(result),
             outcome: result.map(outcome),
         }
+    }
+
+    /// A line for resuming `request`'s session in `project` (its display
+    /// name, never a path) by `device`; `result` only for
+    /// [`Phase::Result`].
+    pub(crate) fn resumed(
+        phase: Phase,
+        device: &'a str,
+        request: &'a ResumeRequest,
+        project: &'a str,
+        result: Option<&SpawnResult>,
+    ) -> Self {
+        Self {
+            at: crate::registry::now(),
+            phase,
+            device,
+            kind: "spawn",
+            idempotency_key: request.idempotency_key.as_str(),
+            project,
+            agent_kind: request.session.kind.as_str(),
+            created_at: request.created_at,
+            prompt: None,
+            resume: Some(request.session.id.as_str()),
+            agent_id: spawned(result),
+            outcome: result.map(outcome),
+        }
+    }
+}
+
+/// The agent a result started, if any.
+fn spawned(result: Option<&SpawnResult>) -> Option<String> {
+    match result {
+        Some(SpawnResult::Spawned { agent_id, .. }) => Some(agent_id.to_string()),
+        _ => None,
     }
 }
 
@@ -187,6 +224,33 @@ mod tests {
         ))
         .expect("json");
         assert_eq!(line["outcome"], "refused: unknown_project");
+        assert!(
+            line.get("resume").is_none(),
+            "a plain spawn resumes nothing"
+        );
+    }
+
+    #[test]
+    fn resume_lines_name_the_session_and_the_project() {
+        let request: ResumeRequest = serde_json::from_value(serde_json::json!({
+            "idempotencyKey": "00000000-0000-4000-8000-000000000001",
+            "session": {"kind": "claude", "id": "bcb59b47-a307-4f07-9239-9e7513f93895"},
+            "createdAt": 5,
+        }))
+        .expect("valid request");
+        let line = serde_json::to_value(SpawnEntry::resumed(
+            Phase::Execute,
+            "dev",
+            &request,
+            "web",
+            None,
+        ))
+        .expect("json");
+        assert_eq!(line["kind"], "spawn");
+        assert_eq!(line["resume"], "bcb59b47-a307-4f07-9239-9e7513f93895");
+        assert_eq!(line["project"], "web");
+        assert_eq!(line["agentKind"], "claude");
+        assert!(line.get("prompt").is_none());
     }
 
     #[test]

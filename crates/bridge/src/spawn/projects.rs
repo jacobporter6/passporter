@@ -90,6 +90,24 @@ pub(crate) fn resolve(config: &SpawnConfig, name: &ProjectName) -> Option<SpawnP
     })
 }
 
+/// The project the folder `cwd` lies in (or is): a configured project,
+/// else a repository directly under the root. Both sides are compared
+/// canonical, so `cwd` should be canonical; it is not resolved again.
+/// `None` when it lies in none. Blocking.
+pub(crate) fn containing(config: &SpawnConfig, cwd: &Path) -> Option<SpawnProject> {
+    let configured = config
+        .projects
+        .iter()
+        .find(|p| std::fs::canonicalize(&p.path).is_ok_and(|path| cwd.starts_with(path)));
+    if let Some(project) = configured {
+        return Some(project.clone());
+    }
+    let root = std::fs::canonicalize(config.projects_root.as_ref()?).ok()?;
+    let first = cwd.strip_prefix(&root).ok()?.components().next()?;
+    let name = ProjectName::new(first.as_os_str().to_str()?).ok()?;
+    resolve(config, &name)
+}
+
 /// The repositories directly under `root` with when each was last worked
 /// on, newest first (then by name), at most [`MAX_FOUND`]. An unreadable
 /// root lists none (and says so in the log).
@@ -573,6 +591,29 @@ mod tests {
         fs::create_dir_all(web.join(".git/logs")).expect("logs");
         fs::write(web.join(".git/logs/HEAD"), "commit\n").expect("log");
         assert_eq!(listed(&config)[0], "web");
+    }
+
+    #[test]
+    fn a_folder_lies_in_a_configured_project_or_a_repository_under_the_root() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("git");
+        let garden = repo(&root, "garden");
+        fs::create_dir_all(garden.join("src")).expect("src");
+        fs::create_dir_all(root.join("plain/sub")).expect("plain folder");
+        let outside = repo(tmp.path(), "outside");
+        fs::create_dir_all(outside.join("deep")).expect("deep");
+        let stray = repo(tmp.path(), "stray");
+        let config = config(&root, &[("web", outside.clone())]);
+        let real = |p: &Path| fs::canonicalize(p).expect("canonical");
+        let found = |p: &Path| containing(&config, &real(p)).map(|p| p.name.to_string());
+
+        assert_eq!(found(&outside).as_deref(), Some("web"));
+        assert_eq!(found(&outside.join("deep")).as_deref(), Some("web"));
+        assert_eq!(found(&garden).as_deref(), Some("garden"));
+        assert_eq!(found(&garden.join("src")).as_deref(), Some("garden"));
+        assert_eq!(found(&root.join("plain/sub")), None, "not a repository");
+        assert_eq!(found(&root), None, "the root itself is no project");
+        assert_eq!(found(&stray), None, "outside every project");
     }
 
     #[test]

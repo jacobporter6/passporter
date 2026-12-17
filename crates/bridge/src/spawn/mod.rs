@@ -37,13 +37,15 @@
 //! the same key; the route's own timeout lies beyond that.
 //!
 //! `POST /v1/agents/{id}/end` closes the tab of an agent started here
-//! ([`end`]).
+//! ([`end`]). `POST /v1/history/resume` starts an indexed past session
+//! again in a spawn tab ([`resume`]), the same way.
 
 mod audit;
 pub mod control;
 pub(crate) mod end;
 mod launch;
 pub(crate) mod projects;
+mod resume;
 pub(crate) mod tabs;
 
 use std::sync::Arc;
@@ -194,6 +196,8 @@ pub struct Spawner {
     ledger: Arc<Ledger<SpawnRequest>>,
     /// Ends of agents started here (`POST /v1/agents/{id}/end`).
     end_ledger: Arc<Ledger<Ending>>,
+    /// Resumed past sessions (`POST /v1/history/resume`).
+    resume_ledger: Arc<Ledger<protocol::ResumeRequest>>,
     limit: RateLimiter<Budget>,
     /// Per-device budget for new projects.
     create_limit: RateLimiter<Budget>,
@@ -223,6 +227,7 @@ impl Spawner {
         Self {
             ledger: Ledger::new(settings.idempotency_capacity),
             end_ledger: Ledger::new(settings.idempotency_capacity),
+            resume_ledger: Ledger::new(settings.idempotency_capacity),
             limit: RateLimiter::new(settings.rate),
             create_limit: RateLimiter::new(settings.create_rate),
             settings,
@@ -257,14 +262,16 @@ impl Spawner {
     }
 }
 
-/// The routes for agents in a spawn tab: starting one (`POST /v1/agents`)
-/// and ending one (`POST /v1/agents/{id}/end`), all waiting on herdr: the
+/// The routes for agents in a spawn tab: starting one (`POST /v1/agents`),
+/// ending one (`POST /v1/agents/{id}/end`) and resuming a past session
+/// (`POST /v1/history/resume`), all waiting on herdr: the
 /// server gives them their own timeout ([`SpawnSettings::route_timeout`])
 /// and authentication.
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/agents", axum::routing::post(post))
         .route("/agents/{id}/end", axum::routing::post(end::post))
+        .route("/history/resume", axum::routing::post(resume::post))
 }
 
 /// `GET /v1/projects`: the projects and kinds this device may start, and

@@ -139,6 +139,11 @@ impl History {
         self.index.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The `[history]` table it runs with.
+    pub(crate) fn config(&self) -> &HistoryConfig {
+        &self.settings.config
+    }
+
     /// The adapter of `kind`'s transcripts, if it has one.
     pub(crate) fn adapter(&self, kind: SpawnKind) -> Option<&Arc<dyn AgentAdapter>> {
         self.adapters.get(AgentKind::from(kind))
