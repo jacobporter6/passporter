@@ -408,7 +408,7 @@ fn shown(content: ThreadContent) -> ThreadContent {
 /// - everything else, shell commands included, shows its input's first
 ///   line, with `…` when it goes on.
 #[must_use]
-pub fn tool_summary(name: &str, input: &str) -> String {
+fn tool_summary(name: &str, input: &str) -> String {
     let file_tool = matches!(
         name,
         "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit"
@@ -454,7 +454,7 @@ fn short_path(path: &str) -> String {
 
 /// The CSS class for one unified-diff line.
 #[must_use]
-pub fn diff_line_class(line: &str) -> &'static str {
+fn diff_line_class(line: &str) -> &'static str {
     if line.starts_with("+++") || line.starts_with("---") {
         "diff-file"
     } else if line.starts_with('+') {
