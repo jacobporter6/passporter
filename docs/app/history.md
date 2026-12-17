@@ -51,8 +51,11 @@ agent started on that session (`claude --resume <id>`, `codex resume
 - It needs `[spawn]` on the bridge, and that kind among its `kinds`.
 - The session's folder must be one of the bridge's projects (unless the
   bridge allows otherwise); a session from elsewhere is refused.
-- A session an agent is running already is not started twice: the phone
-  says so and links to that agent.
+- A session an agent in herdr is running already is not started twice:
+  the phone says so and links to that agent. The bridge knows an agent's
+  session when herdr reports it, when the bridge matched the agent's
+  transcript by its folder, or when a resume started it; a `--resume` run
+  outside herdr is not seen.
 - The phone sends only which session; the bridge decides the folder and
   the command. Resumes count toward the same 6-per-10-minutes limit as new
   agents, and each is in the audit log with its session id.

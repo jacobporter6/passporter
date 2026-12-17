@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use herdr::{AgentName, ErrorCode, PaneId, StartAgent};
-use protocol::{AgentId, AgentKind, PromptText, SpawnKind};
+use protocol::{AgentId, AgentKind, PromptText, SessionId, SpawnKind};
 
 use crate::server::AppState;
 
@@ -31,6 +31,9 @@ pub(crate) struct LaunchPlan {
     pub(crate) args: Vec<String>,
     /// Sent once the agent has settled, if any.
     pub(crate) first_prompt: Option<PromptText>,
+    /// For a resume, the session `args` start again: an agent found under
+    /// the name that herdr reports on another session is not this plan's.
+    pub(crate) resumes: Option<SessionId>,
 }
 
 /// An agent that is running, by the id the phone opens.
@@ -219,9 +222,12 @@ async fn first_prompt(
 /// The answer for a plan whose agent an earlier try already started (its
 /// name is taken in herdr, and the ledger forgot the result): that agent,
 /// replayed, if it fits the plan; else a conflict.
-async fn replay_started(state: &AppState, plan: &LaunchPlan) -> Result<Launched, LaunchError> {
+pub(super) async fn replay_started(
+    state: &AppState,
+    plan: &LaunchPlan,
+) -> Result<Launched, LaunchError> {
     match state.spawner.control.agent_named(&plan.name).await {
-        Ok(agent) if !started_for(&agent, plan.kind, &plan.cwd) => Err(LaunchError::Conflict),
+        Ok(agent) if !started_for(&agent, plan) => Err(LaunchError::Conflict),
         Ok(agent) => {
             // Whether that try's first prompt went out died with the
             // ledger: never claim it did, never resend it.
@@ -240,10 +246,23 @@ async fn replay_started(state: &AppState, plan: &LaunchPlan) -> Result<Launched,
 }
 
 /// Whether `agent`, found under the name an earlier try gave, fits this
-/// launch: the same kind and a pane in (or under) `cwd`. Whatever herdr
-/// does not report yet is taken to fit. (The first prompt cannot be
-/// compared: herdr does not keep it.)
-fn started_for(agent: &herdr::Agent, kind: SpawnKind, cwd: &Path) -> bool {
+/// launch: the same kind, a pane in (or under) its folder and, for a
+/// resume, the session it resumes. Whatever herdr does not report yet is
+/// taken to fit. (The first prompt cannot be compared: herdr does not keep
+/// it.)
+fn started_for(agent: &herdr::Agent, plan: &LaunchPlan) -> bool {
+    let session_fits = plan.resumes.as_ref().is_none_or(|resumes| {
+        crate::registry::agent_id(agent)
+            .ok()
+            .and_then(|id| id.session().cloned())
+            .is_none_or(|session| session == *resumes)
+    });
+    session_fits && fits(agent, plan.kind, &plan.cwd)
+}
+
+/// Whether `agent` is of `kind` with a pane in (or under) `cwd`, as far as
+/// herdr reports either.
+fn fits(agent: &herdr::Agent, kind: SpawnKind, cwd: &Path) -> bool {
     let kind_fits = agent
         .kind
         .as_deref()
@@ -293,13 +312,13 @@ mod tests {
     #[test]
     fn an_agent_of_the_same_kind_in_the_folder_fits() {
         let project = Path::new("/home/me/git/gadget");
-        assert!(started_for(
+        assert!(fits(
             &agent("claude", "/home/me/git/gadget"),
             SpawnKind::Claude,
             project
         ));
         assert!(
-            started_for(
+            fits(
                 &agent("claude", "/home/me/git/gadget/src"),
                 SpawnKind::Claude,
                 project
@@ -310,7 +329,7 @@ mod tests {
 
     #[test]
     fn an_agent_of_another_kind_does_not_fit() {
-        assert!(!started_for(
+        assert!(!fits(
             &agent("codex", "/home/me/git/gadget"),
             SpawnKind::Claude,
             Path::new("/home/me/git/gadget")
@@ -320,13 +339,13 @@ mod tests {
     #[test]
     fn kinds_compare_as_agent_kinds() {
         let project = Path::new("/home/me/git/gadget");
-        assert!(started_for(
+        assert!(fits(
             &agent("codex", "/home/me/git/gadget"),
             SpawnKind::Codex,
             project
         ));
         assert!(
-            !started_for(
+            !fits(
                 &agent("aider", "/home/me/git/gadget"),
                 SpawnKind::Claude,
                 project
@@ -336,21 +355,52 @@ mod tests {
         let mut unreported = agent("claude", "/home/me/git/gadget");
         unreported.kind = None;
         assert!(
-            started_for(&unreported, SpawnKind::Claude, project),
+            fits(&unreported, SpawnKind::Claude, project),
             "a kind herdr does not report yet"
         );
     }
 
     #[test]
+    fn a_resume_fits_only_its_own_session() {
+        let plan = |resumes: Option<&str>| LaunchPlan {
+            name: AgentName::new("pp-89978ef8946fd9a85118b84bee7b4").expect("name"),
+            kind: SpawnKind::Claude,
+            cwd: PathBuf::from("/home/me/git/gadget"),
+            tab_label: "gadget".to_owned(),
+            args: Vec::new(),
+            first_prompt: None,
+            resumes: resumes.map(|id| SessionId::new(id).expect("id")),
+        };
+        let on = |session: Option<&str>| {
+            let mut agent = agent("claude", "/home/me/git/gadget");
+            agent.agent_session = session.map(|value| herdr::AgentSession {
+                source: "herdr:claude".to_owned(),
+                agent: "claude".to_owned(),
+                kind: "id".to_owned(),
+                value: value.to_owned(),
+            });
+            agent
+        };
+        let (s, other) = (
+            "bcb59b47-a307-4f07-9239-9e7513f93895",
+            "a-different-session",
+        );
+        assert!(started_for(&on(Some(s)), &plan(Some(s))));
+        assert!(started_for(&on(None), &plan(Some(s))), "not reported yet");
+        assert!(!started_for(&on(Some(other)), &plan(Some(s))));
+        assert!(started_for(&on(Some(other)), &plan(None)), "a spawn");
+    }
+
+    #[test]
     fn an_agent_in_another_folder_does_not_fit() {
         let project = Path::new("/home/me/git/gadget");
-        assert!(!started_for(
+        assert!(!fits(
             &agent("claude", "/home/me/git/widget"),
             SpawnKind::Claude,
             project
         ));
         assert!(
-            !started_for(
+            !fits(
                 &agent("claude", "/home/me/git/gadget-old"),
                 SpawnKind::Claude,
                 project

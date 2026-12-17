@@ -506,6 +506,7 @@ async fn decide_and_spawn(
         // permission mode, and nothing from the client reaches a command.
         args: Vec::new(),
         first_prompt: request.prompt.clone(),
+        resumes: None,
     })
     .await
 }
@@ -519,14 +520,22 @@ async fn start(
 ) -> Outcome {
     let name = match agent_name(key) {
         Ok(name) => name,
-        Err(error) => {
-            tracing::error!(%error, "cannot name a new agent");
-            return Outcome::decided(SpawnResult::Failed {
-                message: "The bridge could not name the agent; nothing was started.".to_owned(),
-            });
-        }
+        Err(error) => return unnamed(&error),
     };
-    match launch::launch(state, plan(name)).await {
+    launched(launch::launch(state, plan(name)).await)
+}
+
+/// The outcome for a key whose agent could not be named.
+fn unnamed(error: &herdr::InvalidAgentName) -> Outcome {
+    tracing::error!(%error, "cannot name a new agent");
+    Outcome::decided(SpawnResult::Failed {
+        message: "The bridge could not name the agent; nothing was started.".to_owned(),
+    })
+}
+
+/// The outcome for a key from how its launch went.
+fn launched(launched: Result<launch::Launched, LaunchError>) -> Outcome {
+    match launched {
         Ok(launched) => Outcome::decided(SpawnResult::Spawned {
             agent_id: launched.agent_id,
             replayed: launched.replayed,
@@ -547,10 +556,38 @@ async fn start(
 pub(crate) fn agent_name(
     key: &protocol::IdempotencyKey,
 ) -> Result<AgentName, herdr::InvalidAgentName> {
+    name_for(key, 0)
+}
+
+/// A resume's agent name: as [`agent_name`], with the first of the 29 hex
+/// digits flipped ([`RESUME_TAG`]). Resumes have their own names, so a key
+/// used for a spawn and for a resume never finds the other route's agent;
+/// the name keeps the shape every phone-started agent has.
+pub(crate) fn resume_name(
+    key: &protocol::IdempotencyKey,
+) -> Result<AgentName, herdr::InvalidAgentName> {
+    name_for(key, RESUME_TAG)
+}
+
+/// Combined (exclusive or) into the first hex digit of a resume's agent
+/// name.
+const RESUME_TAG: u32 = 0x8;
+
+/// `pp-` and the key's last [`NAME_KEY_CHARS`] hex digits, the first one
+/// combined with `tag` by exclusive or.
+fn name_for(
+    key: &protocol::IdempotencyKey,
+    tag: u32,
+) -> Result<AgentName, herdr::InvalidAgentName> {
     let hex: Vec<char> = key.as_str().chars().filter(|c| *c != '-').collect();
-    let tail: String = hex[hex.len().saturating_sub(NAME_KEY_CHARS)..]
+    let mut tail = hex[hex.len().saturating_sub(NAME_KEY_CHARS)..]
         .iter()
-        .collect();
+        .copied();
+    let first = tail
+        .next()
+        .and_then(|c| c.to_digit(16))
+        .and_then(|d| char::from_digit(d ^ tag, 16));
+    let tail: String = first.into_iter().chain(tail).collect();
     AgentName::new(format!("{NAME_PREFIX}-{tail}"))
 }
 
@@ -655,6 +692,21 @@ mod tests {
         assert_eq!(agent_name(&key), Ok(name), "the same for a retry");
         let other = IdempotencyKey::new("9ca09978-ef89-46fd-9a85-118b84bee7b5").expect("key");
         assert_ne!(agent_name(&other), agent_name(&key));
+    }
+
+    #[test]
+    fn resumes_have_their_own_names_of_the_same_shape() {
+        let key = IdempotencyKey::new("9ca09978-ef89-46fd-9a85-118b84bee7b4").expect("key");
+        let name = resume_name(&key).expect("valid");
+        assert_eq!(name.as_str(), "pp-89978ef8946fd9a85118b84bee7b4");
+        assert_ne!(Ok(name.clone()), agent_name(&key), "never the spawn's");
+        assert_eq!(resume_name(&key), Ok(name.clone()), "the same for a retry");
+        assert!(may_name(name.as_str()));
+        let high = IdempotencyKey::new("9caf9978-ef89-46fd-9a85-118b84bee7b4").expect("key");
+        assert_eq!(
+            resume_name(&high).expect("valid").as_str(),
+            "pp-79978ef8946fd9a85118b84bee7b4"
+        );
     }
 
     #[test]

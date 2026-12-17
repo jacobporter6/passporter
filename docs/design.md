@@ -486,8 +486,9 @@ Risks:     anything it flagged or skipped (failing tests, TODOs, assumptions)
 - **Resume.** From the view or a hit: the phone names the session (kind and
   id) and nothing else; the bridge opens a spawn tab in the session's own
   folder and starts the agent with the arguments the kind's adapter builds
-  (`--resume <id>`, `resume <id>`). Refused when an agent already has the
-  session, when the folder is not a `[spawn]` project (unless the operator
+  (`--resume <id>`, `resume <id>`). Refused when an agent in herdr already runs the
+  session (as the bridge knows: herdr reports it, a folder match, or a
+  resume it started), when the folder is not a `[spawn]` project (unless the operator
   opts in), or when `[spawn]` or `[history] resume` is off. It shares the
   spawn rate limit, idempotency and audit.
 - **End.** An agent the bridge started (`pp-…` in the spawn workspace,
