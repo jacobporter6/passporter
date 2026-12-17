@@ -318,6 +318,7 @@ tail -f ~/.local/state/passporter/audit.jsonl     # every action a phone sent
 | `…/state/passporter/push-subscriptions.json` | `0600` | push subscriptions per device |
 | `…/state/passporter/audio/` | `0700` | dictation clips (see Transcription) |
 | `…/state/passporter/attachments/` | `0700` | photos (re-encoded without metadata) and files sent with prompts, `0600` each (see Attachments) |
+| `…/state/passporter/history.sqlite` | `0600` | the past-session search index, a deletable cache holding sessions' message text (`[history]`; [History index](operations/history.md)) |
 
 
 ### Pairing and devices
@@ -493,6 +494,7 @@ projects = [                         # and these folders, by name
 # create_projects = false            # default; true lets the phone make a new repo in projects_root
 # workspace = "passporter"           # default; the herdr workspace (by label) they start in
 # kinds = ["claude", "codex"]        # default; the agent kinds the phone may pick
+# reap_after_secs = 86400           # end its agents after a day idle, 300–2592000 (default never)
 ```
 
 Then `systemctl --user restart passporter-bridge`. Project names are short
@@ -539,7 +541,13 @@ first use), with its shell in the project folder. Once that shell is at its
 prompt, the bridge runs the equivalent of
 `herdr agent start pp-<id> --kind <kind> --pane <pane>` with **no other
 arguments**: nothing the phone sends reaches a command line, and Claude
-starts in its normal permission mode (never bypass-permissions). A first
+starts in its normal permission mode (never bypass-permissions). The one
+exception is a resume of a past session ([Past sessions](app/history.md)):
+its agent gets the arguments its adapter builds from a session id the
+bridge's own index knows (`--resume <id>` for Claude, `resume <id>` for
+Codex), never anything the phone sends, and it starts in the session's own
+folder, which must lie in a project unless `[history]
+resume_outside_projects = true`. A first
 prompt, typed or dictated, is sent once the agent is ready; if the agent
 asks something first (Claude's folder-trust dialog, say), the prompt is not
 sent and the phone says so. Trust the project folders in Claude once, on the
@@ -554,6 +562,14 @@ request, even if the sheet is closed, and tapping Start again repeats it
 with the same request id, so it never starts a second agent. Every spawn is
 in the audit log (`"kind": "spawn"`) before herdr is asked for anything.
 To stop offering it, remove the `[spawn]` table.
+
+The phone can also **End** an agent it started, closing its tab, and with
+`reap_after_secs` the bridge ends them by itself once they have sat idle or
+done that long. Both close only the bridge's own agents (named `pp-…`, in
+`workspace`, alone in their tab), and both are audited (`"kind": "end"`,
+`"kind": "reap"`) before the tab closes. Past-session search and resume
+have their own table, `[history]`:
+[History index and idle agents](operations/history.md).
 
 ### Runbooks from the phone (`[[runbooks]]`)
 
