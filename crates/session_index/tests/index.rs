@@ -15,8 +15,8 @@ use tempfile::TempDir;
 use transcripts::claude::ClaudeAdapter;
 use transcripts::codex::CodexAdapter;
 use transcripts::{
-    Adapters, AgentAdapter, LiveLookup, LiveWant, PARSER_VERSION, PastSession, SessionFile,
-    SessionId, Thread,
+    Adapters, AgentAdapter, LiveLookup, LiveWant, PARSER_VERSION, PastSession, ResumableId,
+    SessionFile, SessionId, Thread,
 };
 
 const CLAUDE_ID: &str = "bcb59b47-a307-4f07-9239-9e7513f93895";
@@ -745,16 +745,17 @@ impl AgentAdapter for Undescribed {
     fn describe(&self, file: &SessionFile) -> transcripts::Result<Option<PastSession>> {
         self.describes.fetch_add(1, Ordering::Relaxed);
         let stem = file.path.file_stem().and_then(|s| s.to_str());
-        Ok(stem.map(|stem| PastSession {
+        let id = stem.and_then(|stem| ResumableId::new(session(stem)).ok());
+        Ok(id.map(|id| PastSession {
             kind: AgentKind::Claude,
-            id: session(stem),
+            id,
             file: file.clone(),
             cwd: None,
             started: None,
         }))
     }
 
-    fn resume_args(&self, id: &SessionId) -> Vec<String> {
+    fn resume_args(&self, id: &ResumableId) -> Vec<String> {
         self.inner.resume_args(id)
     }
 }
