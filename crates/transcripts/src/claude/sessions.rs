@@ -6,7 +6,6 @@
 //! (skipped). Slugs longer than Claude Code keeps verbatim are hashed, so
 //! a session's cwd is read from its records, never from the directory name.
 
-use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
@@ -15,34 +14,38 @@ use serde::Deserialize;
 
 use crate::adapter::{PastSession, SessionFile};
 use crate::error::{Error, Result};
-use crate::fs::check_cwd;
+use crate::fs::{check_cwd, list_dir, open_regular};
 use crate::session::{ResumableId, SessionId};
 use crate::time::parse_rfc3339;
 
 /// Most lines read looking for a session's cwd.
 const MAX_LINES: usize = 200;
 
-/// Most bytes read looking for a session's cwd.
-const MAX_BYTES: u64 = 1024 * 1024;
+/// Longest line parsed looking for a session's cwd. A longer one (a
+/// prompt with a pasted image) is skipped without being buffered, and the
+/// search goes on with the next line.
+const MAX_LINE_BYTES: u64 = 1024 * 1024;
+
+/// Most bytes read looking for a session's cwd, skipped lines included.
+const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The main-session transcripts under `projects`: regular `*.jsonl` files
-/// directly inside real (not symlinked) project directories, named by a
-/// UUID (what Claude Code names a session; subagents' `agent-…` and
-/// anything else are not resumable). A project
-/// directory that cannot be listed is skipped.
+/// directly inside real (not symlinked) project directories, named as a
+/// main session ([`main_session_of`]). A project directory that cannot be
+/// listed is skipped.
 pub(super) fn session_files(projects: &Path) -> Result<Vec<SessionFile>> {
     let mut found = Vec::new();
-    for (dir, kind) in listing(projects)? {
+    for (dir, kind) in list_dir(projects)? {
         if !kind.is_dir() {
             continue;
         }
         // An unreadable project costs only its own sessions.
-        let Ok(entries) = listing(&dir) else {
+        let Ok(entries) = list_dir(&dir) else {
             continue;
         };
         for (path, kind) in entries {
             if kind.is_file()
-                && session_of(&path).is_some()
+                && main_session_of(&path).is_some()
                 && let Some(file) = SessionFile::stat(path)
             {
                 found.push(file);
@@ -55,19 +58,20 @@ pub(super) fn session_files(projects: &Path) -> Result<Vec<SessionFile>> {
 /// The session `file` holds: its id (the file name), the cwd of its first
 /// record that names one and the timestamp of its first record that has
 /// one, from at most [`MAX_LINES`] lines and [`MAX_BYTES`]. `None` when the
-/// file is not named as a main session, or is gone (Claude Code prunes old
-/// transcripts).
+/// file is not named as a main session, or no longer names a regular file
+/// (Claude Code prunes old transcripts; a symlink or FIFO put in its place
+/// is never followed or waited on).
 pub(super) fn describe(file: &SessionFile) -> Result<Option<PastSession>> {
-    let Some(id) = session_of(&file.path) else {
+    let Some(id) = main_session_of(&file.path) else {
         return Ok(None);
     };
-    let opened = match File::open(&file.path) {
-        Ok(opened) => opened,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(Error::io("opening", &file.path, err)),
+    let opened = match open_regular(&file.path) {
+        Ok((opened, _)) => opened,
+        Err(err) if err.is_no_regular_file() => return Ok(None),
+        Err(err) => return Err(err),
     };
-    let (cwd, started) = head(BufReader::new(opened.take(MAX_BYTES)))
-        .map_err(|e| Error::io("reading", &file.path, e))?;
+    let (cwd, started) =
+        head(BufReader::new(opened)).map_err(|e| Error::io("reading", &file.path, e))?;
     Ok(Some(PastSession {
         kind: AgentKind::Claude,
         id,
@@ -77,9 +81,10 @@ pub(super) fn describe(file: &SessionFile) -> Result<Option<PastSession>> {
     }))
 }
 
-/// The cwd and start found in the first lines of `reader`. A line cut off
-/// by the byte cap ends the search: it is not parsed.
-fn head(mut reader: impl BufRead) -> io::Result<(Option<PathBuf>, Option<Timestamp>)> {
+/// The cwd and start found in the first lines of `reader`. A line longer
+/// than [`MAX_LINE_BYTES`] is skipped unread; an unterminated last line
+/// (still being written, or cut off by [`MAX_BYTES`]) ends the search.
+fn head(reader: impl BufRead) -> io::Result<(Option<PathBuf>, Option<Timestamp>)> {
     #[derive(Deserialize)]
     struct Record {
         #[serde(default)]
@@ -87,11 +92,24 @@ fn head(mut reader: impl BufRead) -> io::Result<(Option<PathBuf>, Option<Timesta
         #[serde(default)]
         timestamp: Option<String>,
     }
+    let mut reader = reader.take(MAX_BYTES);
     let mut started = None;
     let mut line = Vec::new();
     for _ in 0..MAX_LINES {
         line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
+        let read = reader
+            .by_ref()
+            .take(MAX_LINE_BYTES)
+            .read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        if !line.ends_with(b"\n") {
+            if read as u64 == MAX_LINE_BYTES {
+                // Too long to parse: drop the rest of it unbuffered.
+                reader.skip_until(b'\n')?;
+                continue;
+            }
             break;
         }
         let Ok(record) = serde_json::from_slice::<Record>(&line) else {
@@ -109,32 +127,20 @@ fn head(mut reader: impl BufRead) -> io::Result<(Option<PathBuf>, Option<Timesta
 }
 
 /// The session a main transcript's file name carries: its stem, if that
-/// is a UUID. The id ends up on a command line
+/// is a UUID and the name ends in `.jsonl`. Every listing of Claude
+/// sessions, past ([`session_files`]) or live (the folder match), goes by
+/// this. The id ends up on a command line
 /// ([`resume_args`](crate::AgentAdapter::resume_args)), so nothing else
-/// counts.
-fn session_of(path: &Path) -> Option<ResumableId> {
+/// counts: older releases' `agent-*.jsonl` subagent transcripts do not.
+pub(super) fn main_session_of(path: &Path) -> Option<ResumableId> {
     let stem = path.file_name()?.to_str()?.strip_suffix(".jsonl")?;
     ResumableId::new(SessionId::new(stem).ok()?).ok()
 }
 
-/// The entries of `dir` with their type (symlinks not followed). A missing
-/// `dir` is empty; an entry that cannot be read is skipped.
-fn listing(dir: &Path) -> Result<Vec<(PathBuf, fs::FileType)>> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(Error::io("listing", dir, err)),
-    };
-    Ok(entries
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            Some((entry.path(), entry.file_type().ok()?))
-        })
-        .collect())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::io::Cursor;
     use std::os::unix::fs::symlink;
 
     use super::*;
@@ -288,14 +294,70 @@ mod tests {
                 .expect("a session")
                 .cwd
         };
-        let oversized = format!("{{\"pad\":\"{}\"}}\n", "x".repeat(2 * 1024 * 1024));
-        assert_eq!(cwd_of(&format!("{oversized}{{\"cwd\":\"/w\"}}\n")), None);
         assert_eq!(cwd_of("{\"cwd\":\"w\"}\n"), None, "relative");
         assert_eq!(cwd_of("{\"cwd\":\"/w/../x\"}\n"), None, "`..`");
         assert_eq!(cwd_of("{\"cwd\":\"/w\"}"), None, "unterminated");
+        let oversized = format!("{{\"pad\":\"{}\"}}\n", "x".repeat(2 * 1024 * 1024));
+        assert_eq!(
+            cwd_of(&format!("{oversized}{{\"cwd\":\"/w\"}}\n")),
+            Some(PathBuf::from("/w")),
+            "past an oversized line"
+        );
         let late = format!("{}{{\"cwd\":\"/w\"}}\n", "{}\n".repeat(MAX_LINES));
         assert_eq!(cwd_of(&late), None, "past the line cap");
         assert_eq!(cwd_of("{\"cwd\":\"/w\"}\n"), Some(PathBuf::from("/w")));
+    }
+
+    #[test]
+    fn an_oversized_line_is_skipped_not_the_end() {
+        let pad = "x".repeat(usize::try_from(MAX_LINE_BYTES).expect("small") + 10);
+        let text = format!(
+            "{{\"cwd\":\"/big\",\"timestamp\":\"2026-11-08T13:00:00.000Z\",\"image\":\"{pad}\"}}\n\
+             {{\"cwd\":\"/w\",\"timestamp\":\"2026-11-08T13:01:00.000Z\"}}\n"
+        );
+        let (cwd, started) = head(Cursor::new(text)).expect("read");
+        assert_eq!(cwd, Some(PathBuf::from("/w")));
+        assert_eq!(started, parse_rfc3339("2026-11-08T13:01:00.000Z"));
+
+        // A line just within the cap is parsed.
+        let fits = "x".repeat(usize::try_from(MAX_LINE_BYTES).expect("small") - 40);
+        let text = format!("{{\"cwd\":\"/fits\",\"p\":\"{fits}\"}}\n{{\"cwd\":\"/w\"}}\n");
+        assert_eq!(
+            head(Cursor::new(text)).expect("read").0,
+            Some(PathBuf::from("/fits"))
+        );
+    }
+
+    #[test]
+    fn the_search_stops_at_the_byte_cap() {
+        let pad = "x".repeat(usize::try_from(MAX_LINE_BYTES).expect("small"));
+        let lines = usize::try_from(MAX_BYTES / MAX_LINE_BYTES).expect("small");
+        let mut text = format!("{{\"pad\":\"{pad}\"}}\n").repeat(lines);
+        text.push_str("{\"cwd\":\"/w\"}\n");
+        assert_eq!(head(Cursor::new(text)).expect("read").0, None);
+    }
+
+    #[test]
+    fn a_fifo_or_symlink_in_place_of_a_listed_file_is_no_session() {
+        use crate::fs::tests::{mkfifo, promptly};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("-w").join(format!("{ID}.jsonl"));
+        write(&path, "{\"cwd\":\"/w\"}\n");
+        let adapter = ClaudeAdapter::new(dir.path());
+        let files = adapter.session_files().expect("list");
+        let file = files.first().expect("listed").clone();
+
+        let outside = dir.path().join("outside.jsonl");
+        write(&outside, "{\"cwd\":\"/secret\"}\n");
+        fs::remove_file(&path).expect("rm");
+        symlink(&outside, &path).expect("symlink");
+        assert_eq!(adapter.describe(&file).expect("not an error"), None);
+
+        fs::remove_file(&path).expect("rm");
+        mkfifo(&path);
+        let described = promptly(move || adapter.describe(&file).expect("not an error"));
+        assert_eq!(described, None);
     }
 
     #[test]

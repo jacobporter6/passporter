@@ -54,15 +54,23 @@ pub trait AgentAdapter: Send + Sync + fmt::Debug {
         TranscriptReader::with_thread(path, self.thread())
     }
 
-    /// Every main-session transcript under [`root`](Self::root), past or
-    /// live, at any age: no subagent or sidechain files. Directories are
-    /// listed and entries `lstat`ed, never read; symlinks are never
-    /// followed. A missing root has none.
+    /// Every transcript under [`root`](Self::root) that may hold a main
+    /// session, past or live, at any age. Directories are listed and
+    /// entries `lstat`ed, never read; symlinks are never followed. A
+    /// missing root has none.
+    ///
+    /// Files a kind tells apart by name (Claude Code's subagent and
+    /// sidechain transcripts) are left out. Others can only be told apart
+    /// by their content (a Codex subagent's rollout), so the list may hold
+    /// files [`describe`](Self::describe) turns down: only a file it
+    /// describes is a main session.
     fn session_files(&self) -> Result<Vec<SessionFile>>;
 
     /// The id, working directory and start of the session in `file`, from
     /// a bounded read of its start; `None` when it is not a resumable main
-    /// session.
+    /// session (a subagent's, for one) or no longer a regular file. The
+    /// file is opened without following a symlink or waiting on a FIFO put
+    /// in its place since it was listed.
     fn describe(&self, file: &SessionFile) -> Result<Option<PastSession>>;
 
     /// The arguments to start this kind's CLI with so it resumes session

@@ -63,7 +63,7 @@ async fn claude_fixture() -> ClaudeFixture {
     let cwd = tmp.path().join("repo");
     let projects = tmp.path().join("projects");
     fs::create_dir_all(&cwd).expect("cwd");
-    let project = projects.join(transcripts::project_slug(&cwd));
+    let project = projects.join(transcripts::claude::project_slug(&cwd));
     fs::create_dir_all(&project).expect("project dir");
     let transcript = project.join(format!("{SESSION}.jsonl"));
     append(&transcript, &(user("hello") + &assistant("hi there")));

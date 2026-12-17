@@ -9,8 +9,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use protocol::{AgentKind, Timestamp};
 use transcripts::claude::ClaudeAdapter;
+use transcripts::claude::project_slug;
 use transcripts::codex::CodexAdapter;
-use transcripts::{Adapters, AgentAdapter, LiveLookup, LiveWant, Located, SessionId, project_slug};
+use transcripts::{Adapters, AgentAdapter, LiveLookup, LiveWant, Located, SessionId};
 
 const A: &str = "01a1bb68-3fa5-78d3-9809-5887b47e4fcc";
 const B: &str = "01a1bb6f-45a9-7332-adc0-fd8600af2b96";

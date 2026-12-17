@@ -53,11 +53,14 @@ const BATCH_PAUSE: Duration = Duration::from_millis(200);
 /// How often idle archive readers are dropped.
 const SWEEP_EVERY: Duration = Duration::from_mins(1);
 
-/// What one sync batch may do. The deadline also bounds how long a search
-/// can wait for the index.
+/// What one sync batch may do. A search waits for the index at most about
+/// the deadline plus one file's read, of at most [`FILE_BYTES`].
 const BATCH_FILES: usize = 256;
 /// See [`BATCH_FILES`].
 const BATCH_BYTES: u64 = 64 * 1024 * 1024;
+/// See [`BATCH_FILES`]. Only the messages in a longer transcript's head are
+/// searchable.
+const FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// See [`BATCH_FILES`].
 const BATCH_TIME: Duration = Duration::from_secs(2);
 
@@ -202,6 +205,7 @@ impl History {
         let budget = Budget {
             max_files: BATCH_FILES,
             max_bytes: BATCH_BYTES,
+            max_file_bytes: FILE_BYTES,
             deadline: Instant::now() + BATCH_TIME,
         };
         let synced = self.index().sync(&self.adapters, budget);

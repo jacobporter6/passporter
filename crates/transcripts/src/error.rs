@@ -67,6 +67,20 @@ impl Error {
             source,
         }
     }
+
+    /// Whether opening a path failed because it names no regular file:
+    /// it is missing, a symlink (refused by `O_NOFOLLOW`) or something
+    /// else, such as a FIFO or a directory.
+    pub(crate) fn is_no_regular_file(&self) -> bool {
+        match self {
+            Self::NotRegular { .. } => true,
+            Self::Io { source, .. } => {
+                source.kind() == io::ErrorKind::NotFound
+                    || source.raw_os_error() == Some(libc::ELOOP)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Shorthand for results in this crate.

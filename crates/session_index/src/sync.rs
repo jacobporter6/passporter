@@ -25,14 +25,20 @@ pub(crate) const MARK_OPEN: char = '\u{E000}';
 pub(crate) const MARK_CLOSE: char = '\u{E001}';
 
 /// How much one [`Index::sync`](crate::Index::sync) may do. Files that are
-/// unchanged, deferred or vanished cost nothing; at least one changed file
-/// is indexed when the deadline allows, however large.
+/// unchanged, deferred or vanished cost nothing. A file is only started
+/// before the deadline, and at most its first `max_file_bytes` are read, so
+/// a sync ends at most one such read past the deadline. At least one
+/// changed file is indexed when the deadline allows, even past `max_bytes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budget {
     /// Most changed files read.
     pub max_files: usize,
     /// Most transcript bytes read, summed over the files.
     pub max_bytes: u64,
+    /// Most bytes read from one file. Only the messages in a longer
+    /// file's first `max_file_bytes` are indexed, and it is not read again
+    /// until it changes.
+    pub max_file_bytes: u64,
     /// No file is started after this.
     pub deadline: Instant,
 }
@@ -87,6 +93,9 @@ struct Changed {
     kind: &'static str,
     path: String,
     file: SessionFile,
+    /// Messages are read up to this byte: the file's length, at most
+    /// [`Budget::max_file_bytes`].
+    read_to: u64,
 }
 
 /// What became of one changed file.
@@ -170,6 +179,7 @@ pub(crate) fn sync(
                     adapter: Arc::clone(adapter),
                     kind,
                     path,
+                    read_to: file.len.min(budget.max_file_bytes),
                     file,
                 });
             }
@@ -180,13 +190,13 @@ pub(crate) fn sync(
     let mut bytes = 0u64;
     for (files, next) in changed.into_iter().enumerate() {
         let over = files >= budget.max_files
-            || (files > 0 && bytes.saturating_add(next.file.len) > budget.max_bytes)
+            || (files > 0 && bytes.saturating_add(next.read_to) > budget.max_bytes)
             || Instant::now() >= budget.deadline;
         if over {
             stats.more = true;
             break;
         }
-        bytes = bytes.saturating_add(next.file.len);
+        bytes = bytes.saturating_add(next.read_to);
         match index_file(conn, &next)? {
             Outcome::Indexed => stats.indexed += 1,
             Outcome::Passed => stats.skipped += 1,
@@ -297,8 +307,9 @@ fn index_file(conn: &mut Connection, next: &Changed) -> Result<Outcome> {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )
             .map_err(write)?;
-        // Up to the length listed: matches the stamp stored.
-        transcripts::each_item(adapter, &next.file.path, next.file.len, |item| {
+        // Up to the length listed (matching the stamp stored), or the
+        // per-file cap: a longer file's head is indexed, its rest never.
+        transcripts::each_item(adapter, &next.file.path, next.read_to, |item| {
             if failed.is_none()
                 && let Err(err) = insert_item(&mut insert, rowid, &item)
             {

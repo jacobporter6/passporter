@@ -153,12 +153,6 @@ pub(crate) enum OnSuccess {
     Diffs(Vec<ThreadContent>),
 }
 
-impl Default for Thread {
-    fn default() -> Self {
-        claude::thread(Scope::Main)
-    }
-}
-
 impl Thread {
     /// An empty thread that reads lines with `parser`, with default
     /// [`Limits`] and [`Window`].

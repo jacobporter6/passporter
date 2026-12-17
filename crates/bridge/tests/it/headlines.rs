@@ -454,7 +454,7 @@ fn workdir(
     text: &str,
 ) -> (PathBuf, PathBuf) {
     let cwd = root.join(name);
-    let project = projects.join(transcripts::project_slug(&cwd));
+    let project = projects.join(transcripts::claude::project_slug(&cwd));
     fs::create_dir_all(&cwd).expect("cwd");
     fs::create_dir_all(&project).expect("project dir");
     let transcript = project.join(format!("{session}.jsonl"));
