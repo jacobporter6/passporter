@@ -21,9 +21,9 @@ use protocol::{
     KeySequence, KeysPayload, OptionId, Origin, PendingId, PendingInput, PendingKind,
     PendingOption, PendingOptions, PendingSource, ProjectName, ProjectTemplate, PromptPayload,
     PromptText, RefusalReason, ResumeRequest, Risk, ScreenTail, SearchText, Seq, SessionId,
-    SessionRef, SpawnKind, SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult, StatusLine,
-    StepUpReason, ThreadContent, ThreadCursor, ThreadEpoch, ThreadItem, ThreadPage, Timestamp,
-    Tldr, ToolStatus, Transcript, TurnHeadline, TurnIndex,
+    SessionName, SessionRef, SpawnKind, SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult,
+    StatusLine, StepUpReason, ThreadContent, ThreadCursor, ThreadEpoch, ThreadItem, ThreadPage,
+    Timestamp, Tldr, ToolStatus, Transcript, TurnHeadline, TurnIndex,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -509,12 +509,13 @@ fn golden_action_result() {
 }
 
 #[test]
-fn golden_spawn() {
+fn golden_spawn_request() {
     let requests = vec![
         SpawnRequest {
             idempotency_key: IdempotencyKey::new(KEY).unwrap(),
             project: ProjectName::new("passporter").unwrap(),
             kind: SpawnKind::Claude,
+            name: Some(SessionName::new("Flaky stream test").unwrap()),
             prompt: Some(PromptText::new("Fix the flaky stream test").unwrap()),
             created_at: T0,
         },
@@ -522,6 +523,7 @@ fn golden_spawn() {
             idempotency_key: IdempotencyKey::new(KEY).unwrap(),
             project: ProjectName::new("web-2").unwrap(),
             kind: SpawnKind::Codex,
+            name: None,
             prompt: None,
             created_at: T0,
         },
@@ -531,6 +533,10 @@ fn golden_spawn() {
         include_str!("golden/spawn_request.json"),
         &requests,
     );
+}
+
+#[test]
+fn golden_spawn() {
     let options = vec![
         SpawnOptions {
             projects: vec![ProjectName::new("passporter").unwrap()],

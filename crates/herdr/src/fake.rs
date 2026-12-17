@@ -87,6 +87,7 @@ pub enum Method {
     WorkspaceCreate,
     TabCreate,
     TabGet,
+    TabRename,
     PaneSplit,
     PaneGet,
     PaneRead,
@@ -114,6 +115,7 @@ impl Method {
             Self::WorkspaceCreate => "workspace.create",
             Self::TabCreate => "tab.create",
             Self::TabGet => "tab.get",
+            Self::TabRename => "tab.rename",
             Self::PaneSplit => "pane.split",
             Self::PaneGet => "pane.get",
             Self::PaneRead => "pane.read",
@@ -1177,6 +1179,21 @@ impl Herdr for FakeHerdr {
         };
         self.after(M)?;
         Ok(found)
+    }
+
+    /// Emits no event: the bridge does not subscribe to `tab.renamed`.
+    async fn rename_tab(&self, tab: &TabId, label: &str) -> Result<()> {
+        const M: Method = Method::TabRename;
+        self.before(M).await?;
+        {
+            let mut state = self.state();
+            let Some((_, current)) = state.tabs.get_mut(tab) else {
+                let msg = format!("tab {tab} not found");
+                return Err(server_err(M, ErrorCode::TabNotFound, msg));
+            };
+            label.clone_into(current);
+        }
+        self.after(M)
     }
 
     async fn close_pane(&self, pane: &PaneId) -> Result<()> {

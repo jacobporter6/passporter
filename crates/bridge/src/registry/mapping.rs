@@ -80,7 +80,9 @@ pub(crate) fn to_protocol(
 }
 
 /// The agent's name, else the title it reported, else the terminal title,
-/// else its kind, else its pane id: the first one that is not blank.
+/// else its kind, else its pane id: the first one that is not blank. An
+/// agent the bridge started is titled after its tab instead
+/// ([`tab_title`]), when that has a label.
 fn title(agent: &herdr::Agent) -> String {
     let candidates = [
         agent.name.as_ref().map(herdr::AgentName::as_str),
@@ -94,6 +96,14 @@ fn title(agent: &herdr::Agent) -> String {
         .map(sanitize_label)
         .find(|t| !t.is_empty())
         .unwrap_or_else(|| agent.pane_id.as_str().to_owned())
+}
+
+/// The title of an agent the bridge started, from its herdr tab's `label`
+/// (the session name given on the phone, else its project, or whatever
+/// the tab was renamed to): [`sanitize_label`]d like any title, `None`
+/// when nothing visible is left.
+pub(crate) fn tab_title(label: &str) -> Option<String> {
+    Some(sanitize_label(label)).filter(|title| !title.is_empty())
 }
 
 pub(crate) fn status(status: herdr::AgentStatus) -> AgentStatus {
@@ -147,6 +157,19 @@ mod tests {
         let long = asking(&"x".repeat(MAX_ASK_CHARS * 2)).expect("an ask");
         assert_eq!(long.chars().count(), MAX_ASK_CHARS + 1);
         assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn tab_titles_are_clean_capped_lines_or_nothing() {
+        assert_eq!(tab_title("Fix login bug").as_deref(), Some("Fix login bug"));
+        assert_eq!(
+            tab_title("evil\u{1b}[2J\u{202E}tab\n").as_deref(),
+            Some("evil[2Jtab")
+        );
+        assert_eq!(tab_title(""), None);
+        assert_eq!(tab_title(" \u{200B} "), None, "nothing visible");
+        let long = tab_title(&"t".repeat(MAX_LABEL_CHARS * 2)).expect("a title");
+        assert_eq!(long.chars().count(), MAX_LABEL_CHARS + 1);
     }
 
     fn herdr_agent() -> herdr::Agent {

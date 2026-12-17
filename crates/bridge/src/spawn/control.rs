@@ -45,6 +45,9 @@ pub trait SpawnControl: Send + Sync + 'static {
     ) -> HerdrFuture<'a, herdr::Agent>;
     /// `tab.get`: the tab now, with how many panes it holds.
     fn tab<'a>(&'a self, tab: &'a TabId) -> HerdrFuture<'a, Tab>;
+    /// `tab.rename`: the label of a new workspace's first tab, which herdr
+    /// labels itself.
+    fn rename_tab<'a>(&'a self, tab: &'a TabId, label: &'a str) -> HerdrFuture<'a, ()>;
     /// `tab.close`: closes the tab with every pane in it. Used for a tab a
     /// launch made and could not use ([`Tabs`](super::tabs::Tabs)), and by
     /// [`end::close_spawned`](super::end::close_spawned) (End and the idle
@@ -113,6 +116,10 @@ impl<H: Herdr + 'static> SpawnControl for HerdrControl<H> {
 
     fn tab<'a>(&'a self, tab: &'a TabId) -> HerdrFuture<'a, Tab> {
         Box::pin(self.0.tab(tab))
+    }
+
+    fn rename_tab<'a>(&'a self, tab: &'a TabId, label: &'a str) -> HerdrFuture<'a, ()> {
+        Box::pin(self.0.rename_tab(tab, label))
     }
 
     fn close_tab<'a>(&'a self, tab: &'a TabId) -> HerdrFuture<'a, ()> {

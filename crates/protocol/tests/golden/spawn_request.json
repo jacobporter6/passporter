@@ -3,6 +3,7 @@
     "idempotencyKey": "9ca09978-ef89-46fd-9a85-118b84bee7b4",
     "project": "passporter",
     "kind": "claude",
+    "name": "Flaky stream test",
     "prompt": "Fix the flaky stream test",
     "createdAt": 1762500000000
   },

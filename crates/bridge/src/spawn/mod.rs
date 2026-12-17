@@ -15,7 +15,9 @@
 //! audit `execute` line → herdr → audit `result` line.
 //!
 //! In herdr: a tab in the `[spawn] workspace` (made on first use, unfocused)
-//! with its shell in the project folder; once that shell is at its prompt,
+//! with its shell in the project folder, labelled with the request's
+//! session name (else the project's; the phone shows that label as the
+//! agent's title, see `registry::driver`); once that shell is at its prompt,
 //! `agent.start` with the name `pp-<key>`, the kind and **no
 //! native arguments**, so Claude starts in its normal permission mode and
 //! no client input ever reaches a command line. Then wait (boundedly) for
@@ -495,13 +497,19 @@ async fn decide_and_spawn(
         tracing::error!(%error, "cannot write the audit log; refusing to spawn");
         return Outcome::undecided("The audit log is unavailable; nothing was started.");
     }
-    // herdr's part: a tab named for the project in its folder, the agent
-    // started there, first prompt, listing.
+    // herdr's part: a tab in the project's folder, labelled with the
+    // session's name (else the project's), the agent started there, first
+    // prompt, listing.
+    let tab_label = request
+        .name
+        .as_ref()
+        .map_or(project.name.as_str(), protocol::SessionName::as_str)
+        .to_owned();
     start(state, &request.idempotency_key, |name| LaunchPlan {
         name,
         kind: request.kind,
         cwd: project.path.clone(),
-        tab_label: project.name.as_str().to_owned(),
+        tab_label,
         // Fixed: no native arguments, ever. Claude starts in its normal
         // permission mode, and nothing from the client reaches a command.
         args: Vec::new(),
@@ -551,7 +559,7 @@ fn launched(launched: Result<launch::Launched, LaunchError>) -> Outcome {
 }
 
 /// `pp-<the key's last 29 hex digits>`: unique per spawn request, and the
-/// same for every retry of it (the tab carries the project's name). Always
+/// same for every retry of it (the tab carries the name people read). Always
 /// a valid herdr name: the key is lowercase hex.
 pub(crate) fn agent_name(
     key: &protocol::IdempotencyKey,

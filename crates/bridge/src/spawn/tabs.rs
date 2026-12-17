@@ -53,7 +53,8 @@ impl Tabs {
 
     /// A fresh, unfocused tab labelled `label` with its shell in `cwd`, in
     /// the workspace (made, with this as its first tab, if herdr has none
-    /// by that label). Returns the tab and its pane.
+    /// by that label, and its first tab relabelled: best effort, the tab
+    /// works without). Returns the tab and its pane.
     pub(crate) async fn open(&self, label: &str, cwd: &Path) -> herdr::Result<(TabId, Pane)> {
         let control = self.control.as_ref();
         let mut known = self.known.lock().await;
@@ -74,7 +75,13 @@ impl Tabs {
         }
         let created = control.create_workspace(&self.workspace, cwd).await?;
         *known = Some(created.workspace.workspace_id);
-        Ok((created.tab.tab_id, created.root_pane))
+        let tab = created.tab;
+        if tab.label != label
+            && let Err(error) = control.rename_tab(&tab.tab_id, label).await
+        {
+            tracing::warn!(%error, tab = %tab.tab_id, "cannot label a new workspace's first tab");
+        }
+        Ok((tab.tab_id, created.root_pane))
     }
 
     /// Closes a tab that was opened and could not be used. Best effort.

@@ -180,7 +180,7 @@ POST /v1/audio                        → { audioId }        (chunked/resumable 
 GET  /v1/audio/:id/transcript         → Transcript
 POST /v1/attachments                  → AttachmentReceipt  (one photo, re-encoded and metadata stripped; or one named file, stored as sent)
 GET  /v1/projects                     → SpawnOptions       (project names an agent may start in: [spawn] projects, plus the git repos under projects_root, most recent first)
-POST /v1/agents                       → SpawnResult        (start an agent in a project, by name only)
+POST /v1/agents                       → SpawnResult        (start an agent in a project, by name only; an optional session name labels its tab)
 POST /v1/projects                     → CreateProjectResult (opt-in: a new git repo in projects_root, by name, empty or from a Rust/Python template)
 POST /v1/agents/:id/end               → EndResult          (close the tab of an agent the bridge started; §6.7)
 GET  /v1/history?q=&kind=&limit=      → HistoryHits        (search past sessions: one hit per session, a marked snippet, never a path)
@@ -223,8 +223,9 @@ Rules:
 - Three segments, **Blocked · Working · Done** (herdr `idle` and `done` both
   count as Done/ready, with an unread dot for completions not yet seen). The
   Blocked badge count also shows on the app icon.
-- Each card shows the agent name or terminal title, repo and worktree, time in
-  state, and one line of the latest question or result.
+- Each card shows the agent name or terminal title (for an agent the phone
+  started, its herdr tab's label: the session name, else the project), repo
+  and worktree, time in state, and one line of the latest question or result.
 - Swipe left/right in the detail view to move to the next agent *in the same
   segment*. A "Next blocked" button gives an inbox-zero loop.
 - Live updates over the WebSocket. A cached snapshot shows instantly when

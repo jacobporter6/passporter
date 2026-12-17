@@ -133,8 +133,9 @@ pub use runbook::{
 };
 pub use screen::{AgentScreen, MAX_SCREEN_LINES, StreamAuth};
 pub use spawn::{
-    CreateProjectRequest, CreateProjectResult, MAX_PROJECT_NAME_LEN, ProjectName, ProjectTemplate,
-    SpawnKind, SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult,
+    CreateProjectRequest, CreateProjectResult, MAX_PROJECT_NAME_LEN, MAX_SESSION_NAME_CHARS,
+    ProjectName, ProjectTemplate, SessionName, SpawnKind, SpawnOptions, SpawnRefusal, SpawnRequest,
+    SpawnResult,
 };
 pub use status_line::{MAX_STATUS_LINE_CHARS, StatusLine};
 pub use suggestion::{MAX_SUGGESTION_CHARS, MAX_SUGGESTIONS, SuggestionRejected, suggestion};

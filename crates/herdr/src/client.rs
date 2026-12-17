@@ -150,6 +150,9 @@ pub trait Herdr: Send + Sync {
     /// One tab (`tab.get`), with how many panes it holds now.
     fn tab(&self, tab: &TabId) -> impl Future<Output = Result<Tab>> + Send;
 
+    /// Relabels a tab (`tab.rename`), as renaming it in herdr's UI does.
+    fn rename_tab(&self, tab: &TabId, label: &str) -> impl Future<Output = Result<()>> + Send;
+
     fn close_pane(&self, pane: &PaneId) -> impl Future<Output = Result<()>> + Send;
 
     fn close_tab(&self, tab: &TabId) -> impl Future<Output = Result<()>> + Send;
@@ -645,6 +648,19 @@ impl Herdr for SocketClient {
         Ok(reply.tab)
     }
 
+    async fn rename_tab(&self, tab: &TabId, label: &str) -> Result<()> {
+        let params = json!({"tab_id": tab.as_str(), "label": label});
+        let _: Value = self
+            .call(
+                "tab.rename",
+                params,
+                &["tab_renamed", "tab_info", "ok"],
+                self.request_timeout,
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn close_pane(&self, pane: &PaneId) -> Result<()> {
         self.call_ok("pane.close", json!({"pane_id": pane.as_str()}))
             .await
@@ -954,6 +970,28 @@ mod tests {
             .await
             .expect_err("gone");
         assert!(err.code().is_some_and(ErrorCode::is_not_found), "{err}");
+    }
+
+    /// The request shape of herdr 0.9.1's `tab.rename` (`TabRenameParams`).
+    #[tokio::test]
+    async fn renames_a_tab() {
+        let server = TestServer::replying(|req| {
+            assert_eq!(req["method"], "tab.rename");
+            assert_eq!(
+                req["params"],
+                json!({"tab_id": "w5:t2", "label": "Fix login bug"})
+            );
+            vec![ok(
+                req,
+                &json!({"type": "tab_renamed", "tab_id": "w5:t2",
+                        "workspace_id": "w5", "label": "Fix login bug"}),
+            )]
+        });
+        server
+            .client()
+            .rename_tab(&TabId::new("w5:t2"), "Fix login bug")
+            .await
+            .expect("renamed");
     }
 
     #[tokio::test]

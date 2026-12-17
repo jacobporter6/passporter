@@ -308,6 +308,9 @@ impl Herdr for CuttableHerdr {
         self.tab_lookups.fetch_add(1, Ordering::SeqCst);
         self.fake.tab(tab).await
     }
+    async fn rename_tab(&self, tab: &TabId, label: &str) -> herdr::Result<()> {
+        self.fake.rename_tab(tab, label).await
+    }
     async fn close_pane(&self, pane: &PaneId) -> herdr::Result<()> {
         self.fake.close_pane(pane).await
     }
