@@ -18,7 +18,7 @@ use protocol::AgentKind;
 use self::locate::{CodexLocator, CodexLookup, CodexSession};
 use crate::adapter::{AgentAdapter, LiveLookup, LiveWant, Located, PastSession, SessionFile};
 use crate::error::Result;
-use crate::session::SessionId;
+use crate::session::ResumableId;
 use crate::thread::{Parser, Thread};
 
 /// An empty thread that reads Codex rollout lines, with default
@@ -103,7 +103,7 @@ impl AgentAdapter for CodexAdapter {
         Ok(sessions::describe(file))
     }
 
-    fn resume_args(&self, id: &SessionId) -> Vec<String> {
+    fn resume_args(&self, id: &ResumableId) -> Vec<String> {
         vec!["resume".to_owned(), id.to_string()]
     }
 }

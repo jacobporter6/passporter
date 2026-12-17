@@ -21,7 +21,7 @@ use protocol::AgentKind;
 
 use crate::error::Result;
 use crate::reader::TranscriptReader;
-use crate::session::SessionId;
+use crate::session::{ResumableId, SessionId};
 use crate::thread::Thread;
 
 /// Everything Passporter knows about one agent kind's transcripts.
@@ -66,8 +66,9 @@ pub trait AgentAdapter: Send + Sync + fmt::Debug {
     fn describe(&self, file: &SessionFile) -> Result<Option<PastSession>>;
 
     /// The arguments to start this kind's CLI with so it resumes session
-    /// `id` (herdr's `agent.start`).
-    fn resume_args(&self, id: &SessionId) -> Vec<String>;
+    /// `id` (herdr's `agent.start`). Only a UUID is taken, so no id can
+    /// read as a flag.
+    fn resume_args(&self, id: &ResumableId) -> Vec<String>;
 
     /// Whether `path` is a regular, non-symlink file whose canonical path
     /// lies under the canonical [`root`](Self::root): the check a path
@@ -110,7 +111,7 @@ pub struct PastSession {
     /// The agent kind that wrote it.
     pub kind: AgentKind,
     /// Its session id, as [`AgentAdapter::resume_args`] takes it.
-    pub id: SessionId,
+    pub id: ResumableId,
     /// Its transcript.
     pub file: SessionFile,
     /// The working directory it ran in: absolute without `..`, when known.

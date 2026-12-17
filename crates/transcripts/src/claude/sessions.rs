@@ -16,7 +16,7 @@ use serde::Deserialize;
 use crate::adapter::{PastSession, SessionFile};
 use crate::error::{Error, Result};
 use crate::fs::check_cwd;
-use crate::session::SessionId;
+use crate::session::{ResumableId, SessionId};
 use crate::time::parse_rfc3339;
 
 /// Most lines read looking for a session's cwd.
@@ -27,7 +27,8 @@ const MAX_BYTES: u64 = 1024 * 1024;
 
 /// The main-session transcripts under `projects`: regular `*.jsonl` files
 /// directly inside real (not symlinked) project directories, named by a
-/// valid session id that is not a subagent's (`agent-…`). A project
+/// UUID (what Claude Code names a session; subagents' `agent-…` and
+/// anything else are not resumable). A project
 /// directory that cannot be listed is skipped.
 pub(super) fn session_files(projects: &Path) -> Result<Vec<SessionFile>> {
     let mut found = Vec::new();
@@ -107,16 +108,13 @@ fn head(mut reader: impl BufRead) -> io::Result<(Option<PathBuf>, Option<Timesta
     Ok((None, started))
 }
 
-/// The session a main transcript's file name carries. A name starting
-/// with `-` carries none: the id ends up on a command line
-/// ([`resume_args`](crate::AgentAdapter::resume_args)), where it would
-/// read as a flag.
-fn session_of(path: &Path) -> Option<SessionId> {
+/// The session a main transcript's file name carries: its stem, if that
+/// is a UUID. The id ends up on a command line
+/// ([`resume_args`](crate::AgentAdapter::resume_args)), so nothing else
+/// counts.
+fn session_of(path: &Path) -> Option<ResumableId> {
     let stem = path.file_name()?.to_str()?.strip_suffix(".jsonl")?;
-    if stem.starts_with("agent-") || stem.starts_with('-') {
-        return None;
-    }
-    SessionId::new(stem).ok()
+    ResumableId::new(SessionId::new(stem).ok()?).ok()
 }
 
 /// The entries of `dir` with their type (symlinks not followed). A missing
@@ -169,6 +167,7 @@ mod tests {
     fn lists_main_sessions_only() {
         let dir = tempfile::tempdir().expect("temp dir");
         let projects = dir.path().join("projects");
+        write(&projects.join(format!("-w/{ID}.jsonl")), "{}\n");
         write(&projects.join("-w/a.jsonl"), "{}\n");
         write(&projects.join("-w/agent-a68d166416019d2c0.jsonl"), "{}\n");
         write(&projects.join("-w/a/subagents/agent-x.jsonl"), "{}\n");
@@ -180,13 +179,21 @@ mod tests {
             "{}\n",
         );
         write(&projects.join("stray.jsonl"), "");
-        write(&dir.path().join("elsewhere/-v/b.jsonl"), "{}\n");
+        let other = "bcb59b47-a307-4f07-9239-9e7513f93896";
+        write(
+            &dir.path().join(format!("elsewhere/-v/{other}.jsonl")),
+            "{}\n",
+        );
         symlink(dir.path().join("elsewhere/-v"), projects.join("-v")).expect("symlink");
-        symlink(projects.join("-w/a.jsonl"), projects.join("-w/c.jsonl")).expect("symlink");
+        symlink(
+            projects.join(format!("-w/{ID}.jsonl")),
+            projects.join(format!("-w/{other}.jsonl")),
+        )
+        .expect("symlink");
 
         let adapter = ClaudeAdapter::new(&projects);
         let files = adapter.session_files().expect("list");
-        assert_eq!(names(&files, &projects), ["-w/a.jsonl"]);
+        assert_eq!(names(&files, &projects), [format!("-w/{ID}.jsonl")]);
         let file = files.first().expect("one");
         assert_eq!(file.len, 3);
 
@@ -195,14 +202,26 @@ mod tests {
     }
 
     #[test]
-    fn a_dash_led_name_is_no_session() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("-w/--x.jsonl");
-        write(&path, "{\"cwd\":\"/w\"}\n");
-        let file = SessionFile::stat(path).expect("file");
-        let adapter = ClaudeAdapter::new(dir.path());
-        assert_eq!(adapter.session_files().expect("list"), []);
-        assert_eq!(adapter.describe(&file).expect("read"), None);
+    fn a_name_without_a_uuid_is_no_session() {
+        for stem in [
+            "--x",
+            "-",
+            "--dangerously-skip-permissions",
+            "-cb59b47-a307-4f07-9239-9e7513f93895",
+            "BCB59B47-A307-4F07-9239-9E7513F93895",
+            "bcb59b47-a307-4f07-9239-9e7513f9389z",
+            "bcb59b47a3074f0792399e7513f93895",
+            "agent-a68d166416019d2c0",
+            "session",
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join(format!("-w/{stem}.jsonl"));
+            write(&path, "{\"cwd\":\"/w\"}\n");
+            let file = SessionFile::stat(path).expect("file");
+            let adapter = ClaudeAdapter::new(dir.path());
+            assert_eq!(adapter.session_files().expect("list"), [], "{stem}");
+            assert_eq!(adapter.describe(&file).expect("read"), None, "{stem}");
+        }
     }
 
     #[test]
@@ -293,7 +312,10 @@ mod tests {
     #[test]
     fn resume_args_name_the_session() {
         let adapter = ClaudeAdapter::new("/p");
-        let id = SessionId::new(ID).expect("id");
-        assert_eq!(adapter.resume_args(&id), ["--resume", ID]);
+        let id: ResumableId = ID.parse().expect("id");
+        assert_eq!(
+            adapter.resume_args(&id),
+            vec!["--resume".to_owned(), ID.to_owned()]
+        );
     }
 }

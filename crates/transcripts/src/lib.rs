@@ -74,7 +74,7 @@ pub use error::{Error, Result};
 pub use items::{Harvested, LOST_TO_WINDOW, Role, each_item};
 pub use reader::{Refresh, TranscriptReader};
 pub use render::Limits;
-pub use session::{InvalidSessionId, SessionId};
+pub use session::{InvalidSessionId, ResumableId, SessionId};
 pub use tail::{DEFAULT_MAX_LINE, LineSink, Poll, Tailer};
 pub use thread::{PARSER_VERSION, Scope, Thread, Window};
 // Kept: the bridge's default `LiveWant::scan_every`.

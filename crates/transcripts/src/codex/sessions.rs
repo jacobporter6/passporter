@@ -10,7 +10,7 @@
 //! - `~/.codex/archived_sessions` (sessions the user archived) is out of
 //!   scope: only the sessions directory is read.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use protocol::AgentKind;
 
@@ -18,14 +18,15 @@ use super::locate::{CodexLocator, Peek, read_meta, rollout_session};
 use crate::adapter::{PastSession, SessionFile};
 use crate::error::Result;
 use crate::fs::check_cwd;
-use crate::session::SessionId;
+use crate::session::{ResumableId, SessionId};
 
-/// Every regular `rollout-*.jsonl` file in every day directory, newest
-/// first.
+/// Every regular `rollout-*.jsonl` file in every day directory whose name
+/// carries a UUID ([`session_of`]), newest first.
 pub(super) fn session_files(locator: &CodexLocator) -> Result<Vec<SessionFile>> {
     Ok(locator
         .all_rollouts()?
         .into_iter()
+        .filter(|path| session_of(path).is_some())
         .filter_map(SessionFile::stat)
         .collect())
 }
@@ -33,13 +34,9 @@ pub(super) fn session_files(locator: &CodexLocator) -> Result<Vec<SessionFile>> 
 /// The session `file` holds: its id from the file name, its cwd and start
 /// from its `session_meta` record. `None` when the name carries no session,
 /// the first line is not (yet) a `session_meta`, or the id it records
-/// differs from the name's. The name's id must be a UUID: it ends up on
-/// a command line ([`resume_args`](crate::AgentAdapter::resume_args)),
-/// where one starting with `-` would read as a flag.
+/// differs from the name's.
 pub(super) fn describe(file: &SessionFile) -> Option<PastSession> {
-    let id = rollout_session(&file.path)
-        .filter(|id| is_uuid(id))
-        .and_then(|id| SessionId::new(id).ok())?;
+    let id = session_of(&file.path)?;
     let Peek::Meta(meta) = read_meta(&file.path) else {
         return None;
     };
@@ -61,19 +58,17 @@ pub(super) fn describe(file: &SessionFile) -> Option<PastSession> {
     })
 }
 
-/// Whether `id` is a hyphenated UUID (`8-4-4-4-12` hex digits).
-fn is_uuid(id: &str) -> bool {
-    let groups: Vec<&str> = id.split('-').collect();
-    groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12])
-        && groups
-            .iter()
-            .all(|g| g.bytes().all(|b| b.is_ascii_hexdigit()))
+/// The session a rollout's file name carries, if it is a UUID. The id
+/// ends up on a command line
+/// ([`resume_args`](crate::AgentAdapter::resume_args)), so nothing else
+/// counts.
+fn session_of(path: &Path) -> Option<ResumableId> {
+    ResumableId::new(SessionId::new(rollout_session(path)?).ok()?).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::Path;
 
     use super::*;
     use crate::AgentAdapter;
@@ -151,19 +146,28 @@ mod tests {
 
     #[test]
     fn a_name_without_a_uuid_is_none() {
+        for id in [
+            "-19a6338-0bb3-7d52-a4d4-7e2c6f5e8a10",
+            "------------------------------------",
+            "--dangerously-skip-permissions-xxxxx",
+            "019A6338-0BB3-7D52-A4D4-7E2C6F5E8A10",
+            "019a6338-0bb3-7d52-a4d4-7e2c6f5e8a1z",
+            "019a63380bb37d52a4d47e2c6f5e8a10xxxx",
+            "--x",
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let adapter = CodexAdapter::new(dir.path());
+            let path = rollout(dir.path(), "2020/01/02", id, &meta(id, "/w"));
+            let file = SessionFile::stat(path).expect("file");
+            assert_eq!(adapter.session_files().expect("list"), [], "{id}");
+            assert_eq!(adapter.describe(&file).expect("read"), None, "{id}");
+        }
         let dir = tempfile::tempdir().expect("temp dir");
         let adapter = CodexAdapter::new(dir.path());
-        let describe = |id: &str| {
-            let path = rollout(dir.path(), "2020/01/02", id, &meta(id, "/w"));
-            adapter
-                .describe(&SessionFile::stat(path).expect("file"))
-                .expect("read")
-        };
-        let dashed = "-19a6338-0bb3-7d52-a4d4-7e2c6f5e8a10";
-        assert_eq!(describe(dashed), None, "a dash-led id");
-        assert_eq!(describe("------------------------------------"), None);
-        assert_eq!(describe("019a6338-0bb3-7d52-a4d4-7e2c6f5e8a1z"), None);
-        assert!(describe(ID).is_some());
+        let path = rollout(dir.path(), "2020/01/02", ID, &meta(ID, "/w"));
+        assert_eq!(adapter.session_files().expect("list").len(), 1);
+        let file = SessionFile::stat(path).expect("file");
+        assert!(adapter.describe(&file).expect("read").is_some());
     }
 
     #[test]
@@ -195,7 +199,10 @@ mod tests {
     #[test]
     fn resume_args_name_the_session() {
         let adapter = CodexAdapter::new("/s");
-        let id = SessionId::new(ID).expect("id");
-        assert_eq!(adapter.resume_args(&id), ["resume", ID]);
+        let id: ResumableId = ID.parse().expect("id");
+        assert_eq!(
+            adapter.resume_args(&id),
+            vec!["resume".to_owned(), ID.to_owned()]
+        );
     }
 }

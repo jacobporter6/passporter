@@ -23,7 +23,7 @@ pub use self::locate::project_slug;
 use self::locate::{Locator, Lookup};
 use crate::adapter::{AgentAdapter, LiveLookup, LiveWant, Located, PastSession, SessionFile};
 use crate::error::Result;
-use crate::session::SessionId;
+use crate::session::ResumableId;
 use crate::thread::{Parser, Scope, Thread};
 
 /// An empty thread that reads Claude Code transcript lines of the
@@ -114,7 +114,7 @@ impl AgentAdapter for ClaudeAdapter {
         sessions::describe(file)
     }
 
-    fn resume_args(&self, id: &SessionId) -> Vec<String> {
+    fn resume_args(&self, id: &ResumableId) -> Vec<String> {
         vec!["--resume".to_owned(), id.to_string()]
     }
 }
