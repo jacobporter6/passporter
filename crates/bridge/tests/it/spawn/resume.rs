@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use bridge::auth::RateLimit;
 use bridge::server::{AuthFuture, AuthRejection, AuthRequest, Authenticator, Principal};
 use herdr::{AgentName, AgentSession, Call, Herdr, StartAgent};
 use protocol::{HistoryHits, Scope, SpawnKind, SpawnRefusal, SpawnResult};
@@ -15,7 +16,7 @@ use serde_json::{Value, json};
 use transcripts::claude::ClaudeAdapter;
 use transcripts::codex::CodexAdapter;
 
-use super::{Fixture, KEY1, KEY2, NO_CALLS, NO_LINES, body, fixture_full, refusal};
+use super::{Fixture, KEY1, KEY2, KEY3, NO_CALLS, NO_LINES, body, fixture_full, refusal};
 use crate::harness::{Bridge, CuttableHerdr, PATIENCE, enable_history};
 
 /// A Claude session that ran in the `web` project.
@@ -33,12 +34,16 @@ struct Opts {
     history: bool,
     resume: bool,
     outside: bool,
+    /// Spawns (and resumes) each device may ask for per minute; the
+    /// default budget when `None`.
+    rate: Option<u32>,
 }
 
 const ON: Opts = Opts {
     history: true,
     resume: true,
     outside: false,
+    rate: None,
 };
 
 /// The spawn [`Fixture`] (both kinds allowed), plus a Claude session in
@@ -84,6 +89,9 @@ async fn resumable(opts: Opts) -> Fixture {
         tmp,
         |fake| fake.on_start(resumed_session),
         move |settings| {
+            if let Some(requests) = opts.rate {
+                settings.spawn.rate = RateLimit::per_minute(requests);
+            }
             if let Some(spawn) = settings.spawn.config.as_mut() {
                 spawn.kinds = vec![SpawnKind::Claude, SpawnKind::Codex];
             }
@@ -349,6 +357,56 @@ async fn a_session_a_live_agent_has_is_refused() {
     assert_eq!(refusal(&result), Some(SpawnRefusal::SessionLive));
     assert_eq!(f.started().len(), 1, "only the desk's");
     assert_eq!(f.audit_lines(), NO_LINES);
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn two_resumes_of_one_session_start_one_agent() {
+    let f = resumable(ON).await;
+    // Under different keys (two devices, or a retry under a fresh key),
+    // at once: the hub lists neither agent yet when both are checked.
+    let (first, second) = (
+        resume_body(KEY1, "claude", CLAUDE_ID),
+        resume_body(KEY2, "claude", CLAUDE_ID),
+    );
+    let (a, b) = tokio::join!(f.resume(&first), f.resume(&second));
+    let mut statuses = [a.0, b.0];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [200, 409], "{a:?} {b:?}");
+    let live = if a.0 == 409 { &a.1 } else { &b.1 };
+    assert_eq!(refusal(live), Some(SpawnRefusal::SessionLive));
+    assert_eq!(f.started().len(), 1, "one agent on the session");
+
+    // Once that resume is through, the session is the live agent's.
+    let (status, result) = f.resume(&resume_body(KEY3, "claude", CLAUDE_ID)).await;
+    assert_eq!(status, 409, "{result:?}");
+    assert_eq!(f.started().len(), 1);
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn refused_resumes_never_spend_the_rate_budget() {
+    let f = resumable(Opts {
+        rate: Some(1),
+        ..ON
+    })
+    .await;
+    for (key, kind, id) in [
+        ("00000000-0000-4000-8000-0000000000b1", "claude", UNKNOWN_ID),
+        ("00000000-0000-4000-8000-0000000000b2", "codex", STRAY_ID),
+        ("00000000-0000-4000-8000-0000000000b3", "codex", STRAY_ID),
+    ] {
+        let (status, result) = f.resume(&resume_body(key, kind, id)).await;
+        assert!(matches!(status, 404 | 422), "{id}: {result:?}");
+    }
+    let (status, result) = f.resume(&resume_body(KEY1, "claude", CLAUDE_ID)).await;
+    assert_eq!(status, 200, "{result:?}");
+    assert!(matches!(result, SpawnResult::Spawned { .. }), "{result:?}");
+    // That one spent it.
+    let (status, result) = f.resume(&resume_body(KEY2, "codex", CODEX_ID)).await;
+    assert_eq!(status, 429, "{result:?}");
+    assert_eq!(refusal(&result), Some(SpawnRefusal::RateLimited));
+    assert_eq!(f.started().len(), 1);
     f.bridge.stop().await.expect("clean stop");
 }
 
