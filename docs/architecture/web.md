@@ -60,7 +60,7 @@ flowchart TB
 - **On-demand modules.** Code a screen needs rarely (dictation, pairing,
   the sheets and Settings, the terminal-mode confirm, the push wake) is
   split into separate WASM modules loaded on first use, keeping the main
-  bundle under its budget: 416 KiB gzipped, enforced by `just gate`.
+  bundle under its budget: 428 KiB gzipped, enforced by `just gate`.
 
 ## Security in the browser
 
