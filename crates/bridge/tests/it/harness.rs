@@ -67,6 +67,9 @@ pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
 /// to expire sets it short itself.
 const FLOW_WAIT: Duration = PATIENCE;
 
+/// How often the idle reaper looks in tests.
+pub(crate) const REAP_EVERY: Duration = Duration::from_millis(20);
+
 /// Accepts `Authorization: Bearer test-token` as `test-device` and
 /// `Bearer other-token` as `other-device`, refuses everything else.
 #[derive(Debug)]
@@ -96,6 +99,10 @@ impl Authenticator for StubAuth {
 pub(crate) struct CuttableHerdr {
     pub(crate) fake: FakeHerdr,
     cut: watch::Sender<u64>,
+    /// See [`CuttableHerdr::hold_events`].
+    held: watch::Sender<bool>,
+    /// `tab.get` calls so far.
+    tab_lookups: AtomicUsize,
     lifecycle_subscriptions: AtomicUsize,
     unlisted: Mutex<Vec<PaneId>>,
     /// See [`CuttableHerdr::then_report`].
@@ -116,6 +123,8 @@ impl CuttableHerdr {
         Self {
             fake: FakeHerdr::new(),
             cut: watch::channel(0).0,
+            held: watch::channel(false).0,
+            tab_lookups: AtomicUsize::new(0),
             lifecycle_subscriptions: AtomicUsize::new(0),
             unlisted: Mutex::new(Vec::new()),
             later_status: Mutex::new(None),
@@ -149,6 +158,17 @@ impl CuttableHerdr {
     pub(crate) fn cut_streams(&self) {
         self.cut.send_modify(|generation| *generation += 1);
     }
+
+    /// Holds back every event from now on, without ending any stream: the
+    /// bridge keeps what it last heard while herdr moves on.
+    pub(crate) fn hold_events(&self) {
+        self.held.send_replace(true);
+    }
+
+    /// How many `tab.get` calls herdr has answered.
+    pub(crate) fn tab_lookups(&self) -> usize {
+        self.tab_lookups.load(Ordering::SeqCst)
+    }
 }
 
 /// A [`FakeEvents`] that ends when its herdr cuts streams.
@@ -156,13 +176,28 @@ impl CuttableHerdr {
 pub(crate) struct CuttableEvents {
     inner: FakeEvents,
     cut: watch::Receiver<u64>,
+    held: watch::Receiver<bool>,
 }
 
 impl EventStream for CuttableEvents {
     async fn next(&mut self) -> Option<herdr::Result<herdr::Event>> {
-        tokio::select! {
-            event = self.inner.next() => event,
-            _ = self.cut.changed() => None,
+        loop {
+            if *self.held.borrow() {
+                // Nothing more arrives, until the stream is cut.
+                let _ = self.cut.changed().await;
+                return None;
+            }
+            // Biased: an event that comes with the hold is held too.
+            tokio::select! {
+                biased;
+                changed = self.held.changed() => {
+                    if changed.is_err() {
+                        return None;
+                    }
+                }
+                _ = self.cut.changed() => return None,
+                event = self.inner.next() => return event,
+            }
         }
     }
 }
@@ -270,6 +305,7 @@ impl Herdr for CuttableHerdr {
         self.fake.send_pane_keys(pane, keys).await
     }
     async fn tab(&self, tab: &TabId) -> herdr::Result<Tab> {
+        self.tab_lookups.fetch_add(1, Ordering::SeqCst);
         self.fake.tab(tab).await
     }
     async fn close_pane(&self, pane: &PaneId) -> herdr::Result<()> {
@@ -288,6 +324,7 @@ impl Herdr for CuttableHerdr {
         Ok(CuttableEvents {
             inner: self.fake.subscribe(subscriptions).await?,
             cut: self.cut.subscribe(),
+            held: self.held.subscribe(),
         })
     }
 }
@@ -379,6 +416,9 @@ pub(crate) fn settings(static_dir: &Path) -> Settings {
             poll: Duration::from_millis(10),
             ..SpawnSettings::new(None)
         },
+        // Only runs with `[spawn] reap_after` set, which a test may set as
+        // short as it likes: the config file's bounds do not apply here.
+        reap_every: REAP_EVERY,
         runbooks: RunbookSettings {
             poll: Duration::from_millis(20),
             shell_wait: Duration::from_millis(50),

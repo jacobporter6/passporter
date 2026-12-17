@@ -56,6 +56,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::connect_info::Connected;
 use axum::serve::{IncomingStream, Listener};
@@ -78,6 +79,7 @@ use crate::registry::{Hub, QuietDone, RegistrySettings};
 use crate::runbooks::{RunbookDeps, RunbookSettings, Runbooks};
 use crate::server::{AppState, Authenticator, ServerSettings, Services};
 use crate::shutdown::Shutdown;
+use crate::spawn::end::reap::{self, ReapSettings, spawn_reaper};
 use crate::spawn::tabs::Tabs;
 use crate::spawn::{SpawnControl, SpawnSettings, Spawner};
 use crate::threads::{ThreadSettings, Threads};
@@ -105,6 +107,10 @@ pub struct Settings {
     pub actions: ActionSettings,
     /// Starting agents from the phone (`[spawn]`; off without it).
     pub spawn: SpawnSettings,
+    /// How often the idle reaper looks over the agents the phone started
+    /// (60 s). It runs only with `[spawn] reap_after_secs`, which says how
+    /// long an agent must have sat idle or done.
+    pub reap_every: Duration,
     /// Runbooks the phone may run (`[[runbooks]]`; none without them).
     pub runbooks: RunbookSettings,
     /// Terminal mode: commands from the agent's latest message.
@@ -229,6 +235,7 @@ impl Settings {
             history: HistorySettings::new(config.history.clone()),
             actions: ActionSettings::new(&config.audit_log),
             spawn: SpawnSettings::new(config.spawn.clone()),
+            reap_every: reap::DEFAULT_TICK,
             runbooks: RunbookSettings::new(config.runbooks.clone(), &config.state_dir),
             commands: CommandSettings::default(),
             pending: PendingSettings {
@@ -443,6 +450,7 @@ where
     ));
     let tldr_watcher = tldrs.spawn_watcher(shutdown.clone());
     let actions = Arc::new(Actions::new(&settings.actions));
+    let reap = ReapSettings::new(&settings.spawn, settings.reap_every);
     let Launchers {
         runbooks,
         commands,
@@ -457,6 +465,7 @@ where
         &hub,
         &actions,
     );
+    let reaper = reap.map(|reap| spawn_reaper(reap, &spawner, &control, &hub, &shutdown));
     // Runs a previous bridge started (one may have restarted it) carry on;
     // picked up before serving, so no request can overlap one.
     runbooks.resume().await;
@@ -486,6 +495,7 @@ where
         .chain(forgetter)
         .chain(tldr_watcher)
         .chain(indexer)
+        .chain(reaper)
     {
         task.abort();
         let _ = task.await;

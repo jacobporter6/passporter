@@ -1,7 +1,9 @@
 //! `POST /v1/agents/{id}/end`: the phone ends an agent it started by
-//! closing its tab, and nothing else, against `FakeHerdr`.
+//! closing its tab, and nothing else, against `FakeHerdr`; and the idle
+//! reaper (`[spawn] reap_after`), which ends them through the same guard.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bridge::server::{AuthFuture, AuthRejection, AuthRequest, Authenticator, Principal};
 use herdr::{
@@ -11,8 +13,8 @@ use herdr::{
 use protocol::{AgentId, EndRefusal, EndResult, Scope, SpawnResult};
 use serde_json::json;
 
-use super::{Fixture, KEY1, KEY2, KEY3, body, fixture};
-use crate::harness::{Bridge, CuttableHerdr};
+use super::{Fixture, KEY1, KEY2, KEY3, body, fixture, fixture_with};
+use crate::harness::{Bridge, CuttableHerdr, PATIENCE};
 
 const END1: &str = "00000000-0000-4000-8000-0000000000e1";
 const END2: &str = "00000000-0000-4000-8000-0000000000e2";
@@ -371,4 +373,207 @@ async fn the_car_may_not_end_agents() {
     assert_eq!(response.status, 403, "{}", response.body);
     assert_eq!(bridge.fake().closed(), []);
     bridge.stop().await.expect("clean stop");
+}
+
+/// How long an agent must sit idle before the reaper ends it, in the
+/// reaper tests: long enough that a test sets up what the reaper must
+/// skip before anything is due.
+const REAP_AFTER: Duration = Duration::from_secs(1);
+
+/// [`fixture`] with the reaper on, ending agents idle for `after`.
+async fn reaping(after: Duration) -> Fixture {
+    fixture_with(
+        |_| {},
+        move |spawn| spawn.config.as_mut().expect("spawn config").reap_after = Some(after),
+    )
+    .await
+}
+
+/// Polls until `done` holds.
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let poll = async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(PATIENCE, poll)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+impl Fixture {
+    /// The tab herdr has the agent in.
+    async fn tab_of(&self, id: &AgentId) -> herdr::TabId {
+        self.bridge
+            .fake()
+            .agent(&Target::from(&pane_of(id)))
+            .await
+            .expect("agent")
+            .tab_id
+    }
+
+    /// Waits until herdr has closed `tab`.
+    async fn wait_closed(&self, tab: &herdr::TabId) {
+        let closed = Closed::Tab(tab.clone());
+        until("the tab to close", || self.closed().contains(&closed)).await;
+    }
+
+    /// The agent `id` as the list has it.
+    async fn listed(&self, id: &AgentId) -> protocol::Agent {
+        self.bridge
+            .agents()
+            .await
+            .into_iter()
+            .find(|a| &a.id == id)
+            .expect("listed")
+    }
+
+    fn reap_lines(&self) -> Vec<serde_json::Value> {
+        self.audit_lines()
+            .into_iter()
+            .filter(|line| line["kind"] == "reap")
+            .collect()
+    }
+
+    /// Lists a user's agent (not started by the phone) named `name`, in a
+    /// workspace of its own.
+    async fn users_agent(&self, name: &str) -> PaneId {
+        let pane = self
+            .bridge
+            .fake()
+            .add_agent(name, "claude", AgentStatus::Idle);
+        let listed = self
+            .bridge
+            .wait_for_agents("the user's agent", |agents| {
+                agents.iter().any(|a| a.id.pane().as_str() == pane.as_str())
+            })
+            .await;
+        let agent = listed
+            .iter()
+            .find(|a| a.id.pane().as_str() == pane.as_str())
+            .expect("listed");
+        assert!(!agent.can.end, "never offered");
+        pane
+    }
+}
+
+#[tokio::test]
+async fn the_reaper_closes_only_old_idle_spawned_tabs() {
+    let f = reaping(REAP_AFTER).await;
+    f.users_agent("helper").await;
+    let id = f.spawned(KEY1).await;
+    let since = f.listed(&id).await.status_since;
+    let tab = f.tab_of(&id).await;
+    f.wait_closed(&tab).await;
+    assert_eq!(
+        f.closed(),
+        [Closed::Tab(tab)],
+        "only the spawned agent's tab"
+    );
+    let lines = f.reap_lines();
+    let at = lines[0]["at"].as_u64().expect("at");
+    let after = u64::try_from(REAP_AFTER.as_millis()).expect("ms");
+    assert!(
+        at - since.unix_millis() > after,
+        "ended {}ms after it went idle",
+        at - since.unix_millis()
+    );
+    let gone = id.clone();
+    f.bridge
+        .wait_for_agents("the agent to leave", |agents| {
+            agents.iter().all(|a| a.id != gone)
+        })
+        .await;
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn the_reaper_skips_a_users_pp_agent_in_another_workspace() {
+    let f = reaping(REAP_AFTER).await;
+    // Older than the spawned agent below, so due first, but not the
+    // reaper's to close.
+    let pane = f.users_agent("pp-09978ef8946fd9a85118b84bee7b4").await;
+    let witness = f.spawned(KEY1).await;
+    let tab = f.tab_of(&witness).await;
+    f.wait_closed(&tab).await;
+    assert_eq!(f.closed(), [Closed::Tab(tab)]);
+    assert!(f.bridge.fake().agent(&Target::from(&pane)).await.is_ok());
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn the_reaper_skips_an_agent_that_turned_working() {
+    // Working as far as the bridge knows: never picked.
+    let f = reaping(REAP_AFTER).await;
+    let busy = f.spawned(KEY1).await;
+    f.bridge
+        .fake()
+        .set_status(&pane_of(&busy), AgentStatus::Working);
+    let watched = busy.clone();
+    f.bridge
+        .wait_for_agents("the agent to work", |agents| {
+            agents
+                .iter()
+                .any(|a| a.id == watched && a.status == protocol::AgentStatus::Working)
+        })
+        .await;
+    let witness = f.spawned(KEY2).await;
+    let tab = f.tab_of(&witness).await;
+    f.wait_closed(&tab).await;
+    assert_eq!(f.closed(), [Closed::Tab(tab)], "the working agent stays");
+    f.bridge.stop().await.expect("clean stop");
+
+    // A turn the bridge has not heard of yet: herdr's seq moved on, so
+    // the guard refuses the close the reaper picked from the old state.
+    let f = reaping(REAP_AFTER).await;
+    let id = f.spawned(KEY1).await;
+    f.bridge.herdr.hold_events();
+    let fake = f.bridge.fake();
+    fake.set_status(&pane_of(&id), AgentStatus::Working);
+    fake.set_status(&pane_of(&id), AgentStatus::Idle);
+    let lookups = f.bridge.herdr.tab_lookups();
+    until("the reaper to look twice", || {
+        f.bridge.herdr.tab_lookups() >= lookups + 2
+    })
+    .await;
+    assert_eq!(f.closed(), []);
+    assert_eq!(f.reap_lines().len(), 0, "refused before the audit line");
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn the_reaper_skips_a_split_tab() {
+    let f = reaping(REAP_AFTER).await;
+    let split = f.spawned(KEY1).await;
+    f.bridge
+        .fake()
+        .split_pane(&pane_of(&split), SplitDirection::Right, None)
+        .await
+        .expect("split");
+    let witness = f.spawned(KEY2).await;
+    let tab = f.tab_of(&witness).await;
+    f.wait_closed(&tab).await;
+    assert_eq!(f.closed(), [Closed::Tab(tab)], "the split tab stays");
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn the_reaper_writes_reap_audit_lines() {
+    let f = reaping(REAP_AFTER).await;
+    let id = f.spawned(KEY1).await;
+    let seq = f.seq(&id).await;
+    let tab = f.tab_of(&id).await;
+    f.wait_closed(&tab).await;
+    let lines = f.reap_lines();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["phase"], "execute");
+    assert_eq!(lines[0]["agentId"], id.to_string());
+    assert_eq!(lines[0]["seq"], seq);
+    assert_eq!(lines[0]["confirm"], false);
+    assert!(lines[0].get("device").is_none(), "{lines:?}");
+    assert!(lines[0].get("idempotencyKey").is_none(), "{lines:?}");
+    assert_eq!(lines[1]["phase"], "result");
+    assert_eq!(lines[1]["outcome"], "ended");
+    assert_eq!(f.end_lines().len(), 0, "not the phone's End");
+    f.bridge.stop().await.expect("clean stop");
 }
