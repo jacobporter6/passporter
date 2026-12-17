@@ -21,6 +21,9 @@ and `docs/security.md` before changing code.
   with `concat!` rather than one literal, keep test vectors out of
   `name = "value"` shapes, and generate test keys at runtime where possible.
 - Never read or write `~/.ssh`, `~/.config/passporter`, `.env*` or keystores.
+- `docs/local/` and `local/` hold a deployment's private notes and tooling
+  (gitignored). Never commit them, force-add them, or copy their contents
+  (addresses, names, paths) into tracked files, PRs, commits or logs.
 - Do not change a live herdr session you are running in: no closing panes,
   tabs or workspaces you did not create, no `herdr server` commands. Use
   `FakeHerdr` or a **named test session** for integration tests.

@@ -208,3 +208,7 @@ corpus := env_var('HOME') / ".local/share/passporter/corpus"
 # Scrub raw transcript dumps into the corpus (docs/corpus.md); release build, debug takes minutes.
 scrub-corpus raw=(corpus / "raw") out=(corpus / "scrubbed"):
     cargo run --release --quiet --locked -p xtask -- scrub-corpus --raw {{raw}} --out {{out}}
+
+# Deploy the bridge and PWA from a commit CI passed (default origin/main), in a checkout of its own.
+deploy *args:
+    deploy/deploy.sh {{args}}

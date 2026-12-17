@@ -348,6 +348,17 @@ passporter doctor
 Re-running `setup.sh` rebuilds and reinstalls both binaries and the PWA,
 reinstalls the unit and restarts the bridge, keeping `config.toml`.
 
+To deploy only what CI has passed, and never your clone's work in progress,
+use `just deploy` (`deploy/deploy.sh`) instead. It checks that the `ci`
+workflow passed on the commit (default `origin/main`), checks that commit
+out in a git worktree of its own (`~/.local/share/passporter/deploy`, or
+`PASSPORTER_DEPLOY_DIR`), runs that checkout's `setup.sh`, then
+`passporter doctor`. Point `static_dir` in `config.toml` at
+`<deploy dir>/crates/web/dist` so the PWA and the bridge come from the same
+commit. `just deploy --dry-run` shows what it would do. This machine's
+`setup.sh` flags can go in `local/deploy.env` (gitignored): `LISTEN=` and
+`TRUSTED_PROXY=`.
+
 To confirm what is running: `curl -s <bridge>/v1/version` gives the
 bridge's commit and build time (`-dirty` for a modified tree), the
 bridge logs the same at startup, and the phone shows its own build and the
