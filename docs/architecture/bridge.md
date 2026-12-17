@@ -7,6 +7,8 @@ sources:
   - crates/bridge/src/main.rs
   - crates/bridge/src/cli/main.rs
   - crates/bridge/src/config.rs
+  - crates/bridge/src/spawn/mod.rs
+  - crates/bridge/src/history/mod.rs
   - crates/bridge/README.md
 ---
 
@@ -42,12 +44,13 @@ flowchart LR
     threads["threads"]
     pending["pending<br/>screen + hook"]
     tldr["tldr<br/>TL;DR · headline<br/>status · suggestions"]
+    history["history<br/>index · search<br/>read-only threads"]
   end
   subgraph act["Mutations"]
     actions["actions"]
     commands["commands<br/>terminal mode"]
     runbooks["runbooks"]
-    spawn["spawn"]
+    spawn["spawn<br/>new · end · reap · resume"]
     attachments["attachments"]
     audio["audio"]
   end
@@ -63,19 +66,26 @@ flowchart LR
 | Module | Responsibility |
 | --- | --- |
 | `config` | The mode-`0600` config file; every key is documented in `config.rs`. Unknown keys are refused (typos fail at startup) |
-| `registry` | herdr's agents as protocol `Agent`s, kept live from herdr events; broadcasts changes to the stream |
+| `registry` | herdr's agents as protocol `Agent`s, kept live from herdr events; broadcasts changes to the stream. It keeps each agent's placement (name, tab, workspace) and sets `Agent.can`: `thread` from the adapters, `end` from `registry::spawned::is_spawned` (exactly `pp-` + 29 hex digits, in the `[spawn]` workspace; fails closed) |
 | `server` | Routes, the auth middleware, the event stream, static files with the single-page fallback, security headers |
 | `auth` | Device pairing, signed 15-minute sessions, revocation; the admin socket the CLI uses |
-| `threads` | One transcript reader per open agent, polled and pushed as `thread_items` |
+| `threads` | One transcript reader per open agent, polled and pushed as `thread_items`. Readers come from the configured `transcripts::Adapters`, built once from `claude_projects_dir` and `codex_sessions_dir`; an agent whose kind has no adapter has no thread. The transcript is located by the agent's own cwd before the pane's foreground cwd, deliberately (a subshell can move the latter) |
+| `agents` | Per-kind TUI facts that are not about files: one `Profile` per kind (the screen dialect for `pending`, `@` mentions for attachments), with Claude's dialect and plain paths for kinds without one |
 | `pending` | What a blocked agent asks: parsed from its screen, with fuller text from the hook when it matches exactly |
 | `tldr` | TL;DRs, headlines, status lines and suggestions, cached and generated eagerly |
 | `actions` | `POST /v1/actions`: idempotency, rate limit, stale guard, policy, audit, then herdr |
-| `commands`, `runbooks`, `spawn` | [Terminal mode](../app/terminal-mode.md), [runbooks](../app/runbooks.md), [new agents](../app/new-agents.md) |
+| `commands`, `runbooks` | [Terminal mode](../app/terminal-mode.md), [runbooks](../app/runbooks.md) |
+| `spawn` | Agents in spawn tabs ([new agents](../app/new-agents.md)): `launch` is the one launch core (open the tab, start the agent, replay, first prompt); `resume` is its only caller with native arguments, the adapter's `resume_args`. `end` holds `close_spawned`, the only code that closes an agent's tab, used by `POST /v1/agents/:id/end` and by the idle reaper (`end::reap`, `[spawn] reap_after_secs`). `spawn::router()` holds all three routes, with their own timeout |
+| `history` | [Past sessions](../app/history.md): the `session_index` index, synced in the background (at start, then every `reindex_secs`, in budgeted batches; a search never syncs) over the spawnable kinds only, through three connections (sync, lookup, search) so a search never holds up a page, a resume or a sync; a search gives way to a newer one and is stopped after `search_time` (503), `GET /v1/history` and the read-only `GET /v1/history/:kind/:id/thread`, served by an archive of at most 3 readers kept apart from `threads` and never published. A path comes only from `Index::lookup` and is opened only if its adapter `owns` it. Off (404) when `[history]` is disabled or its index cannot be opened |
 | `attachments`, `audio` | [Photo uploads](../app/attachments.md); [dictation](../app/dictation.md) uploads, the transcription queue and retention |
 | `push` | Content-free [Web Push](../operations/push.md) pings and device subscriptions |
 | `control` | The herdr calls handlers make, behind a trait so tests use `FakeHerdr` |
 | `tls` | HTTPS for the reverse proxy, with leaf reloads on change or SIGHUP |
 | `doctor` | The read-only self-check behind `passporter doctor` |
+
+Adding an agent kind touches `agents` (its `Profile`) and the
+`transcripts` crate (its adapter); the checklist is on `AgentAdapter`
+([Transcripts](transcripts.md#one-module-per-agent-kind)).
 
 ## Rules every mutation follows
 
@@ -105,5 +115,6 @@ flowchart LR
 | `~/.local/state/passporter/devices.json` | Paired devices (public keys only) |
 | `~/.local/state/passporter/admin.sock` | How `passporter pair` and `devices` reach the running bridge |
 | `~/.local/state/passporter/{audio,attachments,runbooks}/` | Dictation clips, photos, runbook runs |
+| `~/.local/state/passporter/history.sqlite` | The past-session index (`0600`), a deletable cache ([History index](../operations/history.md)) |
 
 Every file mode and the systemd sandbox: [Deploy › Files and modes](../deploy.md#files-and-modes).

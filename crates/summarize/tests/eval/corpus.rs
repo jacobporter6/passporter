@@ -19,7 +19,7 @@ use std::path::{Component, Path, PathBuf};
 
 use protocol::{ThreadContent, ThreadItem, TurnIndex};
 use summarize::TurnStats;
-use transcripts::{Scope, TranscriptReader};
+use transcripts::{Scope, TranscriptReader, claude};
 
 /// How to choose turns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,7 +162,7 @@ fn finished_turns(reader: &TranscriptReader) -> Vec<TurnIndex> {
 /// Reads the transcript at `root/relative`.
 fn read(root: &Path, relative: &Path) -> Result<TranscriptReader, CorpusError> {
     let path = root.join(relative);
-    let mut reader = TranscriptReader::new(&path, Scope::Main);
+    let mut reader = TranscriptReader::with_thread(&path, claude::thread(Scope::Main));
     reader
         .refresh()
         .map_err(|source| CorpusError::Read { path, source })?;

@@ -15,6 +15,7 @@ mod doctor;
 mod folder;
 mod harness;
 mod headlines;
+mod history;
 mod hooks;
 mod http;
 mod native_push;

@@ -53,7 +53,7 @@ a VPN or tunnel → the herdr TUI. It works, but:
 ┌──────────────────────────────┐    ┌────────────────────────────┐    ┌──────────────────────────────────────────┐
 │ Passporter PWA (Leptos/WASM) │HTTPS│ one of:                    │HTTP │ passporter-bridge 127.0.0.1:8443          │
 │  • outbox (IndexedDB)        │+WSS │  • tailscale serve         │(loop│  ├─ herdr adapter ──► herdr socket API     │
-│  • recorder                  │════►│  • Caddy + public domain   │back)│  ├─ transcript reader ──► ~/.claude/…jsonl │
+│  • recorder                  │════►│  • Caddy + public domain   │back)│  ├─ transcripts ──► ~/.claude, ~/.codex    │
 │  • Web Push (wake pings) ◄───┼──┐  │  • your own edge (§3, ex.) │════►│  ├─ hook receiver ◄── Claude Code hooks    │
 └──────────────────────────────┘  │  └────────────────────────────┘    │  ├─ tl;dr + suggestions (claude -p)        │
                                   │                                    │  ├─ transcription ──► whisper.cpp (local)  │
@@ -95,14 +95,15 @@ Three deliverables:
 
 | Component | What | Where |
 |---|---|---|
-| `crates/bridge` | Rust service (axum) on the dev machine. Wraps herdr + Claude transcripts into a small, typed, authenticated API. | systemd user unit (or any supervisor); reachable only through your HTTPS proxy |
+| `crates/bridge` | Rust service (axum) on the dev machine. Wraps herdr + agent transcripts (Claude Code, Codex) into a small, typed, authenticated API. | systemd user unit (or any supervisor); reachable only through your HTTPS proxy |
 | `crates/web` | Mobile-first PWA, Rust compiled to WASM (Leptos). Works on its own in Chrome; also the UI inside the Android app. | served by the bridge |
 | `apps/android` (built; device and car checks by a human pending) | Tauri 2 mobile shell around `crates/web` plus Kotlin plugins: notifications with inline reply, Android Auto messaging, the bridge's built-in notification transport or UnifiedPush, recording that survives app kills. | sideloaded APK |
 
 Shared crates: `crates/protocol` (serde types compiled into both the bridge and
 the WASM frontend, so an API mismatch is a build error), `crates/herdr`
-(typed herdr client), `crates/transcripts` (Claude Code and Codex transcript
-readers) and `crates/summarize` (the TL;DR and suggestion model calls).
+(typed herdr client), `crates/transcripts` (agent transcript
+readers, one module per agent kind), `crates/session_index` (the SQLite
+full-text index of past sessions, a deletable cache) and `crates/summarize` (the TL;DR and suggestion model calls).
 
 ## 4. Data sources on the dev machine
 
@@ -118,16 +119,46 @@ screen only as a last resort.
 | Answering a dialog | `herdr agent send-keys` (digits, arrows, enter, esc) | raw-keys pad in the UI |
 | Code changes in a turn | transcript edit/write tool calls + `git diff --stat` in the agent's cwd | — |
 
-Non-Claude agents (codex, opencode, pi and others herdr knows) still get list,
+Every agent herdr knows (claude, codex, opencode, pi and others) gets list,
 state, prompt, keys and screen-read support through herdr. Transcripts are
-read per agent kind (`transcripts::Format`): Claude and Codex (codex-cli
-0.166) have threads, and TL;DRs, headlines, status lines and reply
-suggestions only when herdr reports their session id (never from a rollout
-guessed by cwd). Codex approval
-dialogs are screen-parsed into chips with the same risk rules as Claude's
-(approve once is low; *don't ask again* / *for this session* is elevated).
-Hooks are Claude-only. Under `~/.codex` the bridge reads `sessions/` and
-nothing else (it holds credentials).
+read per agent kind through **adapters**: `crates/transcripts` has one module
+per kind that writes transcripts (`claude`, `codex`), each implementing
+`AgentAdapter` (where its files live, how a live agent's file is found, how
+its lines parse), and `transcripts::Adapters` is the single list of the kinds
+that have them. The bridge builds it once from the config
+(`claude_projects_dir`, `codex_sessions_dir`) and never matches on the kind
+itself: an agent has a thread exactly when its kind has an adapter. History
+search, the read-only view and resume name a session's kind as a
+`SpawnKind`, so a kind with an adapter needs one too. Today that is Claude and Codex (codex-cli 0.166); both get
+TL;DRs, headlines, status lines and reply suggestions only when herdr
+reports their session id (never from a file guessed by folder). The adapter
+boundary is a trait object, because the bridge holds one stateful lookup per
+live agent and tests register adapters over temporary directories; parsing,
+on the per-line hot path, is a crate-internal enum instead. To locate a
+transcript the bridge uses the agent's own cwd before the pane's foreground
+cwd, deliberately: the agent's cwd names the folder its transcript is filed
+under, while a subshell or tool the agent runs can move the foreground one.
+
+What the bridge knows about a kind's TUI rather than its files lives in
+`bridge/src/agents/`: one `Profile` per kind (the screen dialect its dialogs
+are parsed with, and whether a prompt names an attachment with an `@`
+mention), with kinds that have none falling back to Claude's dialect and
+plain paths. Codex approval dialogs are screen-parsed into chips with the
+same risk rules as Claude's (approve once is low; *don't ask again* / *for
+this session* is elevated). Hooks exist only for Claude Code. Under
+`~/.codex` the bridge reads `sessions/` and nothing else (it holds
+credentials; `archived_sessions/` is not read either). Adding a kind is a short checklist, on `AgentAdapter` in
+`crates/transcripts/src/adapter.rs`.
+
+Past sessions come from the same adapters: each lists its kind's main
+session files however old (`session_files`), says which session a file
+holds, where it ran and when (`describe`), and how to start it again
+(`resume_args`). `crates/session_index` indexes their user and assistant
+messages in one SQLite FTS5 file in the state directory; it is a cache,
+rebuilt whenever it is missing, corrupt or of another version, and it is
+the only map from a session id to its file. Whatever path it returns is
+opened only if the adapter `owns` it (a regular file under its root, not a
+symlink). See §6.7.
 
 Hook event names and payloads were checked against Claude Code 2.1.x
 (docs/hooks.md); a newer Claude Code may change them.
@@ -151,6 +182,10 @@ POST /v1/attachments                  → AttachmentReceipt  (one photo, re-enco
 GET  /v1/projects                     → SpawnOptions       (project names an agent may start in: [spawn] projects, plus the git repos under projects_root, most recent first)
 POST /v1/agents                       → SpawnResult        (start an agent in a project, by name only)
 POST /v1/projects                     → CreateProjectResult (opt-in: a new git repo in projects_root, by name, empty or from a Rust/Python template)
+POST /v1/agents/:id/end               → EndResult          (close the tab of an agent the bridge started; §6.7)
+GET  /v1/history?q=&kind=&limit=      → HistoryHits        (search past sessions: one hit per session, a marked snippet, never a path)
+GET  /v1/history/:kind/:id/thread     → ThreadPage         (a past session, read-only, paged like a live thread)
+POST /v1/history/resume               → SpawnResult        (start an indexed past session again in a new spawn tab, by kind and id only)
 WS   /v1/stream                       → AgentEvent stream (state changes, new thread items, pending inputs)
 ```
 
@@ -440,6 +475,33 @@ Risks:     anything it flagged or skipped (failing tests, TODOs, assumptions)
     (docs/development/android.md has the DHU guide). These need a human
     to verify them.
 
+### 6.7 Past sessions and ending agents
+
+- **Search.** The triage screen's magnifier searches every past Claude Code
+  and Codex session (user and assistant text, not tool output), one hit per
+  session, best match first, newest on a tie. Words are matched literally,
+  the last as a prefix. A hit names the project by its folder's name only.
+- **Read-only view.** `/history/:kind/:id#c:cursor` opens a past session at
+  the matching item, in a static host around the same thread body the live
+  agent screen uses: no stream, no reply bar, no TL;DR. On the bridge its
+  readers are kept apart from the live threads and never published.
+- **Resume.** From the view or a hit: the phone names the session (kind and
+  id) and nothing else; the bridge opens a spawn tab in the session's own
+  folder and starts the agent with the arguments the kind's adapter builds
+  (`--resume <id>`, `resume <id>`). Refused when an agent in herdr already runs the
+  session (as the bridge knows: herdr reports it, a folder match, or a
+  resume it started), when the folder is not a `[spawn]` project (unless the operator
+  opts in), or when `[spawn]` or `[history] resume` is off. It shares the
+  spawn rate limit, idempotency and audit.
+- **End.** An agent the bridge started (`pp-…` in the spawn workspace,
+  alone in its tab) shows End in its header (`Agent.can.end`); a working or
+  blocked one asks first. The bridge re-checks everything against herdr
+  under the agent's current `seq`, audits, then closes the tab. An optional
+  reaper (`[spawn] reap_after_secs`) ends idle ones through the same guard.
+- **Naming.** Past agent sessions are called *history* in the protocol, the
+  bridge and the web app, because `web/src/session.rs` is already the
+  phone's sign-in session.
+
 ## 7. UI design principles
 
 - One thumb: primary actions in the bottom third, the mic as a bottom-center FAB.
@@ -472,8 +534,9 @@ third-party push or CDN service; and **malicious content in agent output**
 | Step-up (planned) | Elevated actions (*Always allow*, interrupt, any option tagged elevated) are to require device biometric unlock (WebAuthn user verification / BiometricPrompt). Not built yet: today they are refused, except raw keys and interrupt from the app, which go through without step-up (the keypad is the only way to answer a dialog, and an interrupt is one of its keys; see docs/security.md, known gaps). Never available from the car. |
 | Session scope | Every session has a scope chosen when it is made: `app` or `car`. The action origin is derived from it (a car session is always `car`; an app session's claim can only narrow), and car sessions reach only the car-safe endpoints (§6.6). |
 | App lock (planned) | Optional biometric lock on app open, with a configurable timeout. Not built: rely on the phone's own lock. |
-| Least privilege | Fixed verbs only (§5). No arbitrary command endpoint. Input size limits. Per-device rate limits. New agents and new projects are named, never located: the phone sends a project name and the bridge maps it to a folder it allows (a configured one, or a real directory directly under `projects_root`). |
-| Audit | Append-only log of every action: device, origin (app/notification/car, as derived from the session's scope), agent, payload, result (`audit.jsonl` in the state dir; an in-app viewer is planned). |
+| Least privilege | Fixed verbs only (§5). No arbitrary command endpoint. Input size limits. Per-device rate limits. New agents and new projects are named, never located: the phone sends a project name and the bridge maps it to a folder it allows (a configured one, or a real directory directly under `projects_root`). A new agent gets no native arguments; a resumed one only those its adapter builds from a session id the bridge's index knows, in that session's folder, which must be a project unless the operator opts in. Only agents the bridge started can be ended, and only alone in their tab. |
+| Audit | Append-only log of every action: device, origin (app/notification/car, as derived from the session's scope), agent, payload, result (`audit.jsonl` in the state dir; an in-app viewer is planned). Spawns, resumes (with the session id), ends and the reaper's ends are audited the same way, before herdr is asked. |
+| Stored history | The past-session index holds a copy of session text at rest: `0600` in the `0700` state dir, never sent whole (search answers snippets), deletable at any time and rebuilt from the transcripts; `[history] enabled = false` keeps none. |
 | Untrusted rendering | Agent output is rendered as sanitized Markdown with **no raw HTML**. Strict CSP (`default-src 'self'`, no inline scripts). Links show the full URL and need confirmation. |
 | Untrusted summarizing | TL;DR and suggestion models get no tools and a fixed output schema. Their output is shown, never executed. Suggestions are only ever *offered* (a tap sends one), never auto-sent (except the explicit high-confidence "yes" auto-send setting, which only maps to low-risk options). |
 | Secrets | No secrets in the repo. The bridge reads config from `~/.config/passporter/` (mode 600). Local storage on the phone is app-private. |
@@ -546,4 +609,9 @@ by bridge rather than agent ids changed. Not decided.
 | D5 | Tauri 2 mobile (Rust) rather than Capacitor or a fully native Compose app | **accepted** |
 | D7 | Rust everywhere it can run, including a Leptos/WASM frontend | **accepted** |
 | D6 | Built largely by coding agents under human review; every change passes the same gate | **accepted** |
+| D9 | Ending an agent is its own endpoint (`POST /v1/agents/:id/end`) rather than a fifth `ActionKind`. Actions are what the outbox queues and replays and what the car policy classifies; an end must never be queued (a late one could close a tab the user went back to), never reaches the car, needs the spawned-agent and single-pane checks that no action has, and closes a tab rather than typing into a pane. It keeps the action rules that apply: strict body, its own idempotency ledger, `expectedSeq` stale guard, audit first | **accepted** |
+| D10 | The past-session index is its own crate, `crates/session_index`, rather than a bridge module. It owns the schema and every query (rusqlite with bundled FTS5; the bridge links rusqlite only for `passporter doctor`'s FTS5 probe), it is tested on its own over temporary transcript trees, and `just gate` checks that SQLite never enters the web app's dependency tree. It depends on `transcripts` (to read) and `protocol` (for kinds and timestamps), and nothing depends on it but the bridge | **accepted** |
+| D11 | A resumed session starts in the folder it ran in, as indexed, but only when that folder (canonical, a real directory) lies in a `[spawn]` project: the same reach a spawn has. `[history] resume_outside_projects = true` lifts the project check for an operator who wants every past session resumable; the folder must still exist and be a real directory | **accepted** |
+| D12 | Past agent sessions are *history* (`protocol::history`, `bridge::history`, `web::history`, `/v1/history`), not *sessions*: in the web app `session` already means the device's sign-in session, and herdr's sessions are a third meaning (§10) | **accepted** |
+| D13 | What an agent can do on the phone is said by the bridge on the wire (`Agent.can`: `thread`, `end`), not inferred from its kind. `can.thread` comes from the configured transcript adapters, so the app no longer hard-codes Claude: this fixed Codex status lines, which the bridge served but the web app hid | **accepted** |
 | D8 | The Android app loads the PWA from the paired bridge's HTTPS origin rather than bundling it. The shell bundles only a Connect page that asks for that origin once; Tauri IPC is granted at runtime to exactly that origin (a remote capability), and the webview refuses to navigate anywhere else, so no other page reaches native plugins. Bundling the PWA was rejected: it would need a configurable API base, CORS and a widened CSP on the bridge, in-app pairing, and service workers and WebCrypto storage on Tauri's local scheme, and every UI change would need a new APK. The cost: the first launch needs the bridge reachable, and Web Push is unavailable in the webview (the app's own transport, built-in or UnifiedPush, replaces it, §6.6). Since T32c the device key in the APK is native (Android Keystore, §8), so native plugins authenticate on their own | **accepted** (T30b) |

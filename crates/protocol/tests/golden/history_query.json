@@ -1,0 +1,10 @@
+[
+  {
+    "q": "flaky stream test",
+    "kind": "claude",
+    "limit": 20
+  },
+  {
+    "q": "wasm budget"
+  }
+]

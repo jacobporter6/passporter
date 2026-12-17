@@ -15,6 +15,8 @@ use bridge::Settings;
 use bridge::actions::ActionSettings;
 use bridge::attachments::AttachmentSettings;
 use bridge::audio::{AudioSettings, Recognized, TranscribeFuture, Transcriber};
+use bridge::config::HistoryConfig;
+use bridge::history::HistorySettings;
 use bridge::pending::PendingSettings;
 use bridge::registry::RegistrySettings;
 use bridge::runbooks::RunbookSettings;
@@ -31,7 +33,7 @@ use futures_util::{SinkExt, StreamExt};
 use herdr::fake::FakeEvents;
 use herdr::{
     Agent, CreatedTab, CreatedWorkspace, EventStream, FakeHerdr, Herdr, Pane, PaneId, ReadSource,
-    Screen, ServerInfo, ShellWait, SplitDirection, StartAgent, Subscription, TabId, Target,
+    Screen, ServerInfo, ShellWait, SplitDirection, StartAgent, Subscription, Tab, TabId, Target,
     Workspace, WorkspaceId,
 };
 use protocol::AgentEvent;
@@ -42,6 +44,9 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message};
+use transcripts::Adapters;
+use transcripts::claude::ClaudeAdapter;
+use transcripts::codex::CodexAdapter;
 
 /// The token [`StubAuth`] accepts for `test-device`.
 pub(crate) const TOKEN: &str = "test-token";
@@ -61,6 +66,9 @@ pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
 /// As generous as [`PATIENCE`] for the same reason: a test that needs one
 /// to expire sets it short itself.
 const FLOW_WAIT: Duration = PATIENCE;
+
+/// How often the idle reaper looks in tests.
+pub(crate) const REAP_EVERY: Duration = Duration::from_millis(20);
 
 /// Accepts `Authorization: Bearer test-token` as `test-device` and
 /// `Bearer other-token` as `other-device`, refuses everything else.
@@ -91,6 +99,10 @@ impl Authenticator for StubAuth {
 pub(crate) struct CuttableHerdr {
     pub(crate) fake: FakeHerdr,
     cut: watch::Sender<u64>,
+    /// See [`CuttableHerdr::hold_events`].
+    held: watch::Sender<bool>,
+    /// `tab.get` calls so far.
+    tab_lookups: AtomicUsize,
     lifecycle_subscriptions: AtomicUsize,
     unlisted: Mutex<Vec<PaneId>>,
     /// See [`CuttableHerdr::then_report`].
@@ -111,6 +123,8 @@ impl CuttableHerdr {
         Self {
             fake: FakeHerdr::new(),
             cut: watch::channel(0).0,
+            held: watch::channel(false).0,
+            tab_lookups: AtomicUsize::new(0),
             lifecycle_subscriptions: AtomicUsize::new(0),
             unlisted: Mutex::new(Vec::new()),
             later_status: Mutex::new(None),
@@ -144,6 +158,17 @@ impl CuttableHerdr {
     pub(crate) fn cut_streams(&self) {
         self.cut.send_modify(|generation| *generation += 1);
     }
+
+    /// Holds back every event from now on, without ending any stream: the
+    /// bridge keeps what it last heard while herdr moves on.
+    pub(crate) fn hold_events(&self) {
+        self.held.send_replace(true);
+    }
+
+    /// How many `tab.get` calls herdr has answered.
+    pub(crate) fn tab_lookups(&self) -> usize {
+        self.tab_lookups.load(Ordering::SeqCst)
+    }
 }
 
 /// A [`FakeEvents`] that ends when its herdr cuts streams.
@@ -151,13 +176,28 @@ impl CuttableHerdr {
 pub(crate) struct CuttableEvents {
     inner: FakeEvents,
     cut: watch::Receiver<u64>,
+    held: watch::Receiver<bool>,
 }
 
 impl EventStream for CuttableEvents {
     async fn next(&mut self) -> Option<herdr::Result<herdr::Event>> {
-        tokio::select! {
-            event = self.inner.next() => event,
-            _ = self.cut.changed() => None,
+        loop {
+            if *self.held.borrow() {
+                // Nothing more arrives, until the stream is cut.
+                let _ = self.cut.changed().await;
+                return None;
+            }
+            // Biased: an event that comes with the hold is held too.
+            tokio::select! {
+                biased;
+                changed = self.held.changed() => {
+                    if changed.is_err() {
+                        return None;
+                    }
+                }
+                _ = self.cut.changed() => return None,
+                event = self.inner.next() => return event,
+            }
         }
     }
 }
@@ -264,6 +304,10 @@ impl Herdr for CuttableHerdr {
     async fn send_pane_keys(&self, pane: &PaneId, keys: &[&str]) -> herdr::Result<()> {
         self.fake.send_pane_keys(pane, keys).await
     }
+    async fn tab(&self, tab: &TabId) -> herdr::Result<Tab> {
+        self.tab_lookups.fetch_add(1, Ordering::SeqCst);
+        self.fake.tab(tab).await
+    }
     async fn close_pane(&self, pane: &PaneId) -> herdr::Result<()> {
         self.fake.close_pane(pane).await
     }
@@ -280,6 +324,7 @@ impl Herdr for CuttableHerdr {
         Ok(CuttableEvents {
             inner: self.fake.subscribe(subscriptions).await?,
             cut: self.cut.subscribe(),
+            held: self.held.subscribe(),
         })
     }
 }
@@ -333,7 +378,17 @@ pub(crate) fn settings(static_dir: &Path) -> Settings {
         write_timeout: Duration::from_secs(30),
         auth_timeout: Duration::from_secs(5),
     };
-    let mut threads = ThreadSettings::new(None);
+    // Both built-in kinds have transcripts, at empty directories a test
+    // replaces with its own (`settings.threads.adapters.with(..)`).
+    let projects = static_dir.with_file_name("claude-projects");
+    let sessions = static_dir.with_file_name("codex-sessions");
+    for dir in [&projects, &sessions] {
+        fs::create_dir_all(dir).expect("transcript dir");
+    }
+    let adapters = Adapters::default()
+        .with(Arc::new(ClaudeAdapter::new(projects)))
+        .with(Arc::new(CodexAdapter::new(sessions)));
+    let mut threads = ThreadSettings::new(adapters);
     threads.poll_every = Duration::from_millis(50);
     Settings {
         server,
@@ -345,6 +400,11 @@ pub(crate) fn settings(static_dir: &Path) -> Settings {
         },
         stream_queue: 64,
         threads,
+        // Off: a test turns it on with `enable_history`.
+        history: HistorySettings::new(HistoryConfig {
+            enabled: false,
+            ..history_config(&static_dir.with_file_name("history.sqlite"))
+        }),
         actions: ActionSettings::new(static_dir.with_file_name("audit.jsonl")),
         spawn: SpawnSettings {
             shell: ShellWait {
@@ -356,6 +416,9 @@ pub(crate) fn settings(static_dir: &Path) -> Settings {
             poll: Duration::from_millis(10),
             ..SpawnSettings::new(None)
         },
+        // Only runs with `[spawn] reap_after` set, which a test may set as
+        // short as it likes: the config file's bounds do not apply here.
+        reap_every: REAP_EVERY,
         runbooks: RunbookSettings {
             poll: Duration::from_millis(20),
             shell_wait: Duration::from_millis(50),
@@ -382,6 +445,26 @@ pub(crate) fn settings(static_dir: &Path) -> Settings {
         insecure_http: false,
         tls: None,
     }
+}
+
+/// `[history]` on, indexing into `index`, its first sync at once.
+fn history_config(index: &Path) -> HistoryConfig {
+    HistoryConfig {
+        enabled: true,
+        index: index.to_path_buf(),
+        reindex_every: Duration::from_secs(3600),
+        resume: true,
+        resume_outside_projects: false,
+    }
+}
+
+/// Turns history on in `settings`, with its index at `index` and the first
+/// sync right after start.
+pub(crate) fn enable_history(settings: &mut Settings, index: &Path) {
+    settings.history = HistorySettings {
+        first_sync_after: Duration::ZERO,
+        ..HistorySettings::new(history_config(index))
+    };
 }
 
 /// Content of a file planted next to (outside) the static dir.

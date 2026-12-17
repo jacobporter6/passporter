@@ -34,6 +34,7 @@ version.
 | POST | `/v1/agents/:id/car-reply` | session | Android Auto's spoken reply, mapped by the bridge so the phone stays a thin pipe. |
 | GET | `/v1/agents/:id/commands` | session | The candidates of the agent's latest message. |
 | POST | `/v1/agents/:id/commands/run` | session | Terminal mode: commands an agent asks the user to run, and the terminals those runs open. |
+| POST | `/v1/agents/:id/end` | session | Ending an agent the phone started: `POST /v1/agents/{id}/end` (protocol `end`) closes its herdr tab. |
 | GET | `/v1/agents/:id/pending` | session | What the agent is asking now: a `protocol::PendingInput` parsed from its screen while herdr reports it `blocked` (read fresh on every request), else `null`. |
 | GET | `/v1/agents/:id/screen` | session | The agent's terminal tail for the keypad fallback: the visible viewport while it works, else the last `MAX_SCREEN_LINES` lines of recent output (where a dialog's question may have scrolled off the viewport). |
 | POST | `/v1/agents/:id/status` | session | Remake a working agent's status line now (a tap on it; design §6.1, §6.4). |
@@ -48,8 +49,11 @@ version.
 | POST | `/v1/auth/challenge` | **public** | A single-use challenge for a paired device to sign. |
 | POST | `/v1/auth/pair` | **public** | Registers a device: its P-256 public key, with the one-time code `passporter pair` shows (single use, 5 minutes). |
 | POST | `/v1/auth/session` | **public** | Exchanges a signed challenge for a 15-minute session token. |
+| GET | `/v1/history` | session | The past sessions matching the query, best first, one hit each. |
+| GET | `/v1/history/:kind/:id/thread` | session | A page of a past session's thread, read-only. |
+| POST | `/v1/history/resume` | session | Start an indexed past session again, in a new spawn tab in the folder it ran in. |
 | GET | `/v1/projects` | session | The projects and kinds this device may start, and whether it may make a project; all empty when spawning is off. |
-| POST | `/v1/projects` | session | Makes a new, empty git repository in the projects root for agents to start in, if the config allows it (`create_projects`). |
+| POST | `/v1/projects` | session | Makes a new git repository in the projects root for agents to start in, if the config allows it (`create_projects`). |
 | GET | `/v1/push/key` | session | `{"vapidPublicKey": "<base64url>"}`, the PWA's `applicationServerKey`. |
 | POST | `/v1/push/native` | session | Stores the caller's built-in notice subscription at the registration's reserved endpoint (new keys replace the old) and names the key that signs its notices. |
 | GET | `/v1/push/native/:id/stream` | session | Streams the companion's newline-delimited JSON events of the caller's own registration (404 for any other), after `?since=<id>` if given. |
@@ -63,5 +67,5 @@ version.
 | GET | `/v1/terminals/:pane/screen` | session | The last lines of a terminal this device's run opened, while its pane still runs that terminal. |
 | GET | `/v1/version` | **public** | The bridge's build. |
 
-34 routes. Each description is the first sentence that the handler's doc comment, or its
+38 routes. Each description is the first sentence that the handler's doc comment, or its
 module's, gives for the route.

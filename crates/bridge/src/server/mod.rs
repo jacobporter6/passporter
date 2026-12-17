@@ -72,7 +72,7 @@ pub use stream::StreamSettings;
 pub use token::{
     ApiToken, InvalidToken, MAX_TOKEN_CHARS, MIN_TOKEN_CHARS, STATIC_DEVICE, StaticToken, bearer,
 };
-pub(crate) use views::{current_agent, screen_tail};
+pub(crate) use views::{current_agent, screen_tail, thread_query};
 
 use self::static_files::StaticFiles;
 use self::stream::OpenStreams;
@@ -81,6 +81,7 @@ use crate::attachments::Attachments;
 use crate::audio::Audio;
 use crate::commands::Commands;
 use crate::control::AgentControl;
+use crate::history::History;
 use crate::pending::Pendings;
 use crate::push::Push;
 use crate::registry::Hub;
@@ -137,6 +138,9 @@ pub struct AppState {
     pub(crate) audio: Arc<Audio>,
     pub(crate) attachments: Arc<Attachments>,
     pub(crate) tldrs: Arc<Tldrs>,
+    /// Past-session search and reading; `None` while `[history]` is off
+    /// (its routes answer 404).
+    pub(crate) history: Option<Arc<History>>,
     settings: Arc<ServerSettings>,
     pub(crate) shutdown: Shutdown,
     files: StaticFiles,
@@ -208,11 +212,22 @@ impl AppState {
             audio: services.audio,
             attachments: services.attachments,
             tldrs: services.tldrs,
+            history: None,
             files: StaticFiles::new(&settings.static_dir),
             settings: Arc::new(settings),
             shutdown,
             streams: OpenStreams::default(),
         }
+    }
+}
+
+impl AppState {
+    /// Serves past-session search and reading with `history` (`None`
+    /// leaves the routes answering 404).
+    #[must_use]
+    pub(crate) fn with_history(mut self, history: Option<Arc<History>>) -> Self {
+        self.history = history;
+        self
     }
 }
 
@@ -277,6 +292,7 @@ fn router(state: AppState) -> Router {
         .route("/audio", post(audio::create))
         .route("/audio/{id}", get(audio::status))
         .route("/audio/{id}/transcript", get(audio::transcript))
+        .merge(crate::history::router())
         .fallback(api_not_found)
         .layer(require_auth.clone())
         .route("/stream", get(stream::upgrade))
@@ -307,8 +323,7 @@ fn router(state: AppState) -> Router {
     // Starting an agent waits on herdr (shell, startup, first prompt): its
     // own timeout, past the handler's own answer deadline (merged into
     // `/agents`).
-    let spawns = Router::new()
-        .route("/agents", post(crate::spawn::post))
+    let spawns = crate::spawn::router()
         .layer(require_auth)
         .layer(timeout(state.spawner.settings().route_timeout()));
     Router::new()

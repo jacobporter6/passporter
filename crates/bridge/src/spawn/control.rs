@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use herdr::{
     AgentName, AgentStatus, CreatedTab, CreatedWorkspace, Herdr, Pane, PaneId, ReadSource,
-    ShellWait, StartAgent, TabId, Target, Workspace, WorkspaceId,
+    ShellWait, StartAgent, Tab, TabId, Target, Workspace, WorkspaceId,
 };
 
 use crate::control::{HerdrControl, HerdrFuture};
@@ -43,7 +43,13 @@ pub trait SpawnControl: Send + Sync + 'static {
         pane: &'a PaneId,
         timeout: Duration,
     ) -> HerdrFuture<'a, herdr::Agent>;
-    /// `tab.close`, for a tab this spawn created and failed to use.
+    /// `tab.get`: the tab now, with how many panes it holds.
+    fn tab<'a>(&'a self, tab: &'a TabId) -> HerdrFuture<'a, Tab>;
+    /// `tab.close`: closes the tab with every pane in it. Used for a tab a
+    /// launch made and could not use ([`Tabs`](super::tabs::Tabs)), and by
+    /// [`end::close_spawned`](super::end::close_spawned) (End and the idle
+    /// reaper), whose guard is the only path allowed to close an agent's
+    /// tab; any other caller must go through it.
     fn close_tab<'a>(&'a self, tab: &'a TabId) -> HerdrFuture<'a, ()>;
     /// `pane.send_text` of `line` plus Enter, into a shell pane (a runbook
     /// run's launch line, which only ever holds bridge-made paths).
@@ -103,6 +109,10 @@ impl<H: Herdr + 'static> SpawnControl for HerdrControl<H> {
                 .wait(&Target::from(pane), &SETTLED, Some(timeout))
                 .await
         })
+    }
+
+    fn tab<'a>(&'a self, tab: &'a TabId) -> HerdrFuture<'a, Tab> {
+        Box::pin(self.0.tab(tab))
     }
 
     fn close_tab<'a>(&'a self, tab: &'a TabId) -> HerdrFuture<'a, ()> {

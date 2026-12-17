@@ -438,8 +438,8 @@ impl Push {
             Change::Blocked(agent) => return Some((agent, Wake::Blocked)),
             Change::Finished(agent) => agent,
         };
-        let placement = hub.placement(agent.pane()).unwrap_or_default();
-        if let Some(verdict) = self.quiet_done.judge(&placement) {
+        let known = hub.placement(agent.pane());
+        if let Some(verdict) = known.and_then(|placement| self.quiet_done.judge(&placement)) {
             return Self::finished(&agent, verdict).then_some((agent, Wake::Finished));
         }
         let lookup = Arc::clone(lookup);
@@ -917,6 +917,7 @@ mod tests {
                 Placement {
                     workspace: workspace.map(str::to_owned),
                     name: name.map(str::to_owned),
+                    workspace_id: herdr::WorkspaceId::new("w1"),
                 },
             );
         }
@@ -1766,8 +1767,9 @@ mod tests {
         r.work_then_finish(&pane).await;
         assert_eq!(
             r.hub
-                .placement(&protocol::PaneId::new(pane.as_str()).expect("pane")),
-            Some(Placement::default())
+                .placement(&protocol::PaneId::new(pane.as_str()).expect("pane"))
+                .and_then(|placement| placement.workspace.or(placement.name)),
+            None
         );
         advance(Duration::from_secs(30)).await;
         assert!(r.sender.sent().is_empty(), "looked up: a swarm agent");

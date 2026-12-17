@@ -83,11 +83,36 @@ pub(crate) fn resolve(config: &SpawnConfig, name: &ProjectName) -> Option<SpawnP
     if let Some(project) = config.projects.iter().find(|p| &p.name == name) {
         return Some(project.clone());
     }
-    let path = config.projects_root.as_ref()?.join(name.as_str());
-    is_repo(&path).then(|| SpawnProject {
-        name: name.clone(),
-        path,
-    })
+    under_root(config.projects_root.as_ref()?, name.clone())
+}
+
+/// The repository `<root>/<name>`, if there is one. Blocking.
+fn under_root(root: &Path, name: ProjectName) -> Option<SpawnProject> {
+    let path = root.join(name.as_str());
+    is_repo(&path).then_some(SpawnProject { name, path })
+}
+
+/// The project the folder `cwd` lies in (or is): a configured project,
+/// else a repository directly under the root whose name no configured
+/// project has (as [`names`] lists them, so resuming reaches no folder a
+/// spawn could not). Both sides are compared canonical, so `cwd` should be
+/// canonical; it is not resolved again. `None` when it lies in none.
+/// Blocking.
+pub(crate) fn containing(config: &SpawnConfig, cwd: &Path) -> Option<SpawnProject> {
+    let configured = config
+        .projects
+        .iter()
+        .find(|p| std::fs::canonicalize(&p.path).is_ok_and(|path| cwd.starts_with(path)));
+    if let Some(project) = configured {
+        return Some(project.clone());
+    }
+    let root = std::fs::canonicalize(config.projects_root.as_ref()?).ok()?;
+    let first = cwd.strip_prefix(&root).ok()?.components().next()?;
+    let name = ProjectName::new(first.as_os_str().to_str()?).ok()?;
+    if config.projects.iter().any(|p| p.name == name) {
+        return None;
+    }
+    under_root(&root, name)
 }
 
 /// The repositories directly under `root` with when each was last worked
@@ -539,6 +564,7 @@ mod tests {
             projects_root: Some(root.to_owned()),
             create_projects: true,
             kinds: vec![SpawnKind::Claude],
+            reap_after: None,
         }
     }
 
@@ -572,6 +598,42 @@ mod tests {
         fs::create_dir_all(web.join(".git/logs")).expect("logs");
         fs::write(web.join(".git/logs/HEAD"), "commit\n").expect("log");
         assert_eq!(listed(&config)[0], "web");
+    }
+
+    #[test]
+    fn a_folder_lies_in_a_configured_project_or_a_repository_under_the_root() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("git");
+        let garden = repo(&root, "garden");
+        fs::create_dir_all(garden.join("src")).expect("src");
+        fs::create_dir_all(root.join("plain/sub")).expect("plain folder");
+        let outside = repo(tmp.path(), "outside");
+        fs::create_dir_all(outside.join("deep")).expect("deep");
+        let stray = repo(tmp.path(), "stray");
+        let config = config(&root, &[("web", outside.clone())]);
+        let real = |p: &Path| fs::canonicalize(p).expect("canonical");
+        let found = |p: &Path| containing(&config, &real(p)).map(|p| p.name.to_string());
+
+        assert_eq!(found(&outside).as_deref(), Some("web"));
+        assert_eq!(found(&outside.join("deep")).as_deref(), Some("web"));
+        assert_eq!(found(&garden).as_deref(), Some("garden"));
+        assert_eq!(found(&garden.join("src")).as_deref(), Some("garden"));
+        assert_eq!(found(&root.join("plain/sub")), None, "not a repository");
+        assert_eq!(found(&root), None, "the root itself is no project");
+        assert_eq!(found(&stray), None, "outside every project");
+
+        // A repository under the root whose name a configured project has
+        // is shadowed: neither listed nor reached through the other one.
+        let shadowed = repo(&root, "web");
+        fs::create_dir_all(shadowed.join("x")).expect("x");
+        assert_eq!(found(&shadowed.join("x")), None, "shadowed repository");
+        fs::create_dir_all(root.join("api/x")).expect("plain api");
+        let config = self::config(&root, &[("api", outside.clone())]);
+        assert_eq!(
+            containing(&config, &real(&root.join("api/x"))),
+            None,
+            "a plain folder named like a configured project"
+        );
     }
 
     #[test]

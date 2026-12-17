@@ -3,12 +3,14 @@
 //! The list comes from [`crate::live`]: the cached snapshot first (marked
 //! "as of HH:MM"), then the stream. The segments sit just above the dock,
 //! for one-thumb switching, with the `+` that starts a new agent
-//! ([`crate::spawn`]) beside them; runbooks, rarer, sit in the header.
+//! ([`crate::spawn`]) and the search of past sessions ([`crate::history`])
+//! beside them; runbooks, rarer, sit in the header.
 
 use leptos::prelude::*;
 use protocol::{Agent, AgentStatus};
 
 use crate::agent::status::{StatusLineText, shown_line};
+use crate::history::HistoryButton;
 pub use crate::live::agents::Segment;
 use crate::live::agents::{counts, in_segment};
 use crate::live::{Conn, use_live};
@@ -96,6 +98,7 @@ pub fn TriagePage() -> impl IntoView {
             </div>
             <div class="triage-dock">
                 <SegmentTabs current=current selected=selected tallies=tallies />
+                <HistoryButton shown=app.paired />
                 <NewAgentButton open=new_agent shown=app.paired />
             </div>
             <NewAgentSheet open=new_agent />
@@ -284,7 +287,7 @@ fn ConnectPrompt() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use protocol::{AgentKind, Seq, Timestamp};
+    use protocol::{AgentCaps, AgentKind, Seq, Timestamp};
 
     use super::*;
 
@@ -303,6 +306,7 @@ mod tests {
             status_line: None,
             ask: ask.map(str::to_owned),
             quiet_done: false,
+            can: AgentCaps::default(),
         }
     }
 

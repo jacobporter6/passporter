@@ -14,14 +14,16 @@ use std::path::PathBuf;
 
 use protocol::keys::Digit;
 use protocol::{
-    Action, ActionKind, ActionResult, Agent, AgentEvent, AgentId, AgentKind, AgentStatus,
-    AllowedKey, AttachmentId, Attachments, AudioId, CarRefusal, ChoosePayload, Confidence,
-    CreateProjectRequest, CreateProjectResult, FeedbackText, IdempotencyKey, InterruptPayload,
+    Action, ActionKind, ActionResult, Agent, AgentCaps, AgentEvent, AgentId, AgentKind,
+    AgentStatus, AllowedKey, AttachmentId, Attachments, AudioId, CarRefusal, ChoosePayload,
+    Confidence, CreateProjectRequest, CreateProjectResult, EndRefusal, EndRequest, EndResult,
+    FeedbackText, HistoryHit, HistoryHits, HistoryQuery, IdempotencyKey, InterruptPayload,
     KeySequence, KeysPayload, OptionId, Origin, PendingId, PendingInput, PendingKind,
     PendingOption, PendingOptions, PendingSource, ProjectName, ProjectTemplate, PromptPayload,
-    PromptText, RefusalReason, Risk, ScreenTail, Seq, SpawnKind, SpawnOptions, SpawnRefusal,
-    SpawnRequest, SpawnResult, StatusLine, StepUpReason, ThreadContent, ThreadCursor, ThreadEpoch,
-    ThreadItem, ThreadPage, Timestamp, Tldr, ToolStatus, Transcript, TurnHeadline, TurnIndex,
+    PromptText, RefusalReason, ResumeRequest, Risk, ScreenTail, SearchText, Seq, SessionId,
+    SessionRef, SpawnKind, SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult, StatusLine,
+    StepUpReason, ThreadContent, ThreadCursor, ThreadEpoch, ThreadItem, ThreadPage, Timestamp,
+    Tldr, ToolStatus, Transcript, TurnHeadline, TurnIndex,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -75,6 +77,7 @@ fn agent() -> Agent {
         status_line: None,
         ask: Some("Run `pnpm test`?".into()),
         quiet_done: false,
+        can: AgentCaps::default(),
     }
 }
 
@@ -94,6 +97,7 @@ fn agents() -> Vec<Agent> {
         status_line: None,
         ask: None,
         quiet_done: false,
+        can: AgentCaps::default(),
     };
     let working = Agent {
         id: format!("w7:p3~{KEY}").parse().unwrap(),
@@ -109,6 +113,7 @@ fn agents() -> Vec<Agent> {
         status_line: Some(status_line()),
         ask: None,
         quiet_done: false,
+        can: AgentCaps::default(),
     };
     // The orchestrator's implementer, done: quiet, so the flag is sent.
     let quiet = Agent {
@@ -125,6 +130,7 @@ fn agents() -> Vec<Agent> {
         status_line: None,
         ask: None,
         quiet_done: true,
+        can: AgentCaps::default(),
     };
     vec![agent(), minimal, working, quiet]
 }
@@ -216,6 +222,40 @@ fn item(cursor: u64, turn: u32, at: Option<Timestamp>, content: ThreadContent) -
 #[test]
 fn golden_agent() {
     check("agent.json", include_str!("golden/agent.json"), &agents());
+}
+
+#[test]
+fn agent_caps_absent_when_default_and_round_trip_when_set() {
+    let json = serde_json::to_value(agent()).unwrap();
+    assert!(json.get("can").is_none(), "default caps stay off the wire");
+
+    let mut capable = agent();
+    capable.can.thread = true;
+    let json = serde_json::to_value(&capable).unwrap();
+    assert_eq!(json["can"], serde_json::json!({ "thread": true }));
+    let parsed: Agent = serde_json::from_value(json).unwrap();
+    assert_eq!(parsed, capable);
+
+    capable.can.end = true;
+    let json = serde_json::to_value(&capable).unwrap();
+    assert_eq!(
+        json["can"],
+        serde_json::json!({ "thread": true, "end": true })
+    );
+    let parsed: Agent = serde_json::from_value(json).unwrap();
+    assert_eq!(parsed, capable);
+
+    let mut newer = serde_json::to_value(agent()).unwrap();
+    newer["can"] = serde_json::json!({ "end": true, "teleport": true });
+    let parsed: Agent = serde_json::from_value(newer).unwrap();
+    assert_eq!(
+        parsed.can,
+        AgentCaps {
+            thread: false,
+            end: true
+        },
+        "unknown caps ignored"
+    );
 }
 
 #[test]
@@ -528,6 +568,10 @@ fn golden_spawn() {
         SpawnResult::Failed {
             message: "herdr: timed out".into(),
         },
+        SpawnResult::Refused {
+            reason: SpawnRefusal::SessionLive,
+            message: "That session is already running.".into(),
+        },
     ];
     check(
         "spawn_result.json",
@@ -646,5 +690,174 @@ fn golden_transcript() {
         "transcript.json",
         include_str!("golden/transcript.json"),
         &[transcript],
+    );
+}
+
+fn session(kind: SpawnKind) -> SessionRef {
+    SessionRef {
+        kind,
+        id: SessionId::new(KEY).unwrap(),
+    }
+}
+
+#[test]
+fn golden_history() {
+    let queries = vec![
+        HistoryQuery {
+            q: SearchText::new("flaky stream test").unwrap(),
+            kind: Some(SpawnKind::Claude),
+            limit: Some(20),
+        },
+        HistoryQuery {
+            q: SearchText::new("wasm budget").unwrap(),
+            kind: None,
+            limit: None,
+        },
+    ];
+    check(
+        "history_query.json",
+        include_str!("golden/history_query.json"),
+        &queries,
+    );
+    let hits = vec![
+        HistoryHits {
+            hits: vec![
+                HistoryHit {
+                    session: session(SpawnKind::Claude),
+                    project: "passporter".into(),
+                    started: Some(Timestamp::from_unix_millis(1_762_400_000_000)),
+                    updated: T0,
+                    snippet: "\u{2026}the flaky stream test fails on CI\u{2026}".into(),
+                    marks: vec![[5, 10], [11, 22]],
+                    cursor: ThreadCursor(812),
+                    turn: TurnIndex(14),
+                    more: 3,
+                },
+                HistoryHit {
+                    session: session(SpawnKind::Codex),
+                    project: "gadget".into(),
+                    started: None,
+                    updated: T0,
+                    snippet: "stream test".into(),
+                    marks: Vec::new(),
+                    cursor: ThreadCursor(2),
+                    turn: TurnIndex(1),
+                    more: 0,
+                },
+            ],
+            indexing: false,
+        },
+        HistoryHits {
+            hits: Vec::new(),
+            indexing: true,
+        },
+    ];
+    check(
+        "history_hits.json",
+        include_str!("golden/history_hits.json"),
+        &hits,
+    );
+    let resumes = vec![ResumeRequest {
+        idempotency_key: IdempotencyKey::new(KEY).unwrap(),
+        session: session(SpawnKind::Codex),
+        created_at: T0,
+    }];
+    check(
+        "resume_request.json",
+        include_str!("golden/resume_request.json"),
+        &resumes,
+    );
+}
+
+#[test]
+fn history_inbound_refuses_unknown_fields_and_outbound_tolerates_new_variants() {
+    let query = serde_json::json!({ "q": "x", "sort": "newest" });
+    assert!(serde_json::from_value::<HistoryQuery>(query).is_err());
+    let mut resume = serde_json::to_value(ResumeRequest {
+        idempotency_key: IdempotencyKey::new(KEY).unwrap(),
+        session: session(SpawnKind::Claude),
+        created_at: T0,
+    })
+    .unwrap();
+    resume["args"] = serde_json::json!(["--yolo"]);
+    assert!(serde_json::from_value::<ResumeRequest>(resume).is_err());
+
+    let hits: HistoryHits = serde_json::from_value(serde_json::json!({
+        "hits": [
+            { "session": { "kind": "gemini", "id": "s" }, "project": "p", "updated": 1,
+              "snippet": "", "cursor": 1, "turn": 0 },
+            { "session": { "kind": "codex", "id": "s" }, "project": "p", "updated": 1,
+              "snippet": "", "cursor": 1, "turn": 0, "rank": 1 }
+        ],
+        "facets": {}
+    }))
+    .unwrap();
+    assert_eq!(
+        hits.hits.len(),
+        1,
+        "a hit of a kind this app predates is skipped"
+    );
+    assert_eq!(hits.hits[0].session.kind, SpawnKind::Codex);
+}
+
+#[test]
+fn golden_end() {
+    let requests = vec![
+        EndRequest {
+            idempotency_key: IdempotencyKey::new(KEY).unwrap(),
+            expected_seq: Seq(136),
+            confirm: false,
+        },
+        EndRequest {
+            idempotency_key: IdempotencyKey::new(KEY).unwrap(),
+            expected_seq: Seq(57),
+            confirm: true,
+        },
+    ];
+    check(
+        "end_request.json",
+        include_str!("golden/end_request.json"),
+        &requests,
+    );
+    let results = vec![
+        EndResult::Ended,
+        EndResult::Refused {
+            reason: EndRefusal::Busy,
+            message: "The agent is working. End it anyway?".into(),
+        },
+        EndResult::Refused {
+            reason: EndRefusal::NotSpawned,
+            message: "Only agents started from the phone can be ended.".into(),
+        },
+    ];
+    check(
+        "end_result.json",
+        include_str!("golden/end_result.json"),
+        &results,
+    );
+}
+
+#[test]
+fn end_inbound_refuses_unknown_fields_and_outbound_tolerates_new_variants() {
+    let mut request = serde_json::to_value(EndRequest {
+        idempotency_key: IdempotencyKey::new(KEY).unwrap(),
+        expected_seq: Seq(1),
+        confirm: true,
+    })
+    .unwrap();
+    request["closeWorkspace"] = serde_json::json!(true);
+    assert!(serde_json::from_value::<EndRequest>(request).is_err());
+
+    let parse = |json| serde_json::from_value::<EndResult>(json).unwrap();
+    assert_eq!(
+        parse(serde_json::json!({ "status": "detached" })),
+        EndResult::Unknown
+    );
+    assert_eq!(
+        parse(serde_json::json!({ "status": "refused", "reason": "solar_flare", "message": "m" })),
+        EndResult::Refused {
+            reason: EndRefusal::Other,
+            message: "m".into()
+        }
     );
 }

@@ -1,0 +1,15 @@
+[
+  {
+    "status": "ended"
+  },
+  {
+    "status": "refused",
+    "reason": "busy",
+    "message": "The agent is working. End it anyway?"
+  },
+  {
+    "status": "refused",
+    "reason": "not_spawned",
+    "message": "Only agents started from the phone can be ended."
+  }
+]

@@ -14,7 +14,7 @@
 
 use std::fmt;
 
-use crate::record::Origin;
+use super::record::Origin;
 
 /// Longest notification summary kept, in characters.
 const MAX_SUMMARY_CHARS: usize = 200;

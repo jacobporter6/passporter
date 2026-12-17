@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::broadcast;
@@ -60,6 +60,18 @@ pub enum Call {
     },
 }
 
+/// Something a test closed through herdr, in [`FakeHerdr::closed`]'s log.
+///
+/// Kept apart from [`Call`] so tests asserting the exact calls an agent
+/// received don't change when a pane or tab is also closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Closed {
+    /// `tab.close`.
+    Tab(TabId),
+    /// `pane.close`.
+    Pane(PaneId),
+}
+
 /// A herdr socket method, for [`FakeHerdr::fail_next`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Method {
@@ -74,6 +86,7 @@ pub enum Method {
     WorkspaceList,
     WorkspaceCreate,
     TabCreate,
+    TabGet,
     PaneSplit,
     PaneGet,
     PaneRead,
@@ -100,6 +113,7 @@ impl Method {
             Self::WorkspaceList => "workspace.list",
             Self::WorkspaceCreate => "workspace.create",
             Self::TabCreate => "tab.create",
+            Self::TabGet => "tab.get",
             Self::PaneSplit => "pane.split",
             Self::PaneGet => "pane.get",
             Self::PaneRead => "pane.read",
@@ -147,6 +161,13 @@ struct State {
     tabs: BTreeMap<TabId, (WorkspaceId, String)>,
     panes: BTreeMap<PaneId, FakePane>,
     calls: Vec<Call>,
+    /// Successful `pane.close` and `tab.close` calls, in order.
+    closed: Vec<Closed>,
+    /// Gives each started agent its session, from [`FakeHerdr::on_start`].
+    on_start: Option<StartHook>,
+    /// Run once after the next successful call of their method, from
+    /// [`FakeHerdr::after_next`].
+    after_next: Vec<(Method, AfterHook)>,
     faults: VecDeque<(Method, Fault)>,
     /// `agent.start` attempts each new pane refuses as `agent_pane_busy`.
     shell_startup: u32,
@@ -154,6 +175,28 @@ struct State {
     start_status: Option<AgentStatus>,
     /// Screen reads so far, for [`TICK`].
     reads: u64,
+}
+
+/// The session a started agent carries, derived from how it was started.
+type SessionFn = dyn Fn(&StartAgent) -> Option<AgentSession> + Send + Sync;
+
+/// A [`FakeHerdr::after_next`] hook.
+struct AfterHook(Box<dyn FnOnce(&FakeHerdr) + Send>);
+
+impl std::fmt::Debug for AfterHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AfterHook")
+    }
+}
+
+/// A [`FakeHerdr::on_start`] hook; shared so it runs outside the state lock.
+#[derive(Clone)]
+struct StartHook(Arc<SessionFn>);
+
+impl std::fmt::Debug for StartHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StartHook")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -413,6 +456,50 @@ impl FakeHerdr {
         self.state().start_status = Some(status);
     }
 
+    /// Agents started from now on carry the session `session` derives from
+    /// their [`StartAgent`] (e.g. a resumed Claude session named in its
+    /// args); `None` leaves them without one, the default. It replaces any
+    /// earlier hook, and runs on each `agent.start` call, refused ones too.
+    pub fn on_start(
+        &self,
+        session: impl Fn(&StartAgent) -> Option<AgentSession> + Send + Sync + 'static,
+    ) {
+        self.state().on_start = Some(StartHook(Arc::new(session)));
+    }
+
+    /// Runs `hook` once, right after the next call of `method` has taken
+    /// effect and before it answers: herdr changing under a caller between
+    /// two of its calls (e.g. the user splitting a tab the caller just
+    /// looked at). Hooks for one method run in the order given, one per
+    /// call.
+    pub fn after_next(&self, method: Method, hook: impl FnOnce(&Self) + Send + 'static) {
+        self.state()
+            .after_next
+            .push((method, AfterHook(Box::new(hook))));
+    }
+
+    /// A new shell pane in `beside`'s tab, as if the user split it in
+    /// herdr, emitting `pane_created`. Unlike [`Herdr::split_pane`] it is
+    /// not a call, so it can run inside an [`after_next`](Self::after_next)
+    /// hook.
+    ///
+    /// # Panics
+    /// If `beside` doesn't exist (a test bug).
+    pub fn split_beside(&self, beside: &PaneId) -> PaneId {
+        let (pane, created) = {
+            let mut state = self.state();
+            let (ws, tab) = {
+                let p = state.pane_mut(beside);
+                (p.workspace_id.clone(), p.tab_id.clone())
+            };
+            let new = state.new_pane(&ws, &tab, None);
+            let created = state.pane(&new);
+            (new, created)
+        };
+        self.emit([Event::PaneCreated { pane: created }]);
+        pane
+    }
+
     /// Injects `fault` into the next call of `method`.
     pub fn fail_next(&self, method: Method, fault: Fault) {
         self.state().faults.push_back((method, fault));
@@ -422,6 +509,12 @@ impl FakeHerdr {
     #[must_use]
     pub fn calls(&self) -> Vec<Call> {
         self.state().calls.clone()
+    }
+
+    /// Every pane and tab closed so far, in order.
+    #[must_use]
+    pub fn closed(&self) -> Vec<Closed> {
+        self.state().closed.clone()
     }
 
     /// The next pending fault for `method`, removed only if `take` accepts it.
@@ -451,6 +544,14 @@ impl FakeHerdr {
     /// A pending after-effect fault fails the call once its effect has happened.
     /// Calls that fail validation never reach this, so they don't consume it.
     fn after(&self, method: Method) -> Result<()> {
+        let hook = {
+            let mut state = self.state();
+            let i = state.after_next.iter().position(|(m, _)| *m == method);
+            i.map(|i| state.after_next.remove(i).1)
+        };
+        if let Some(AfterHook(hook)) = hook {
+            hook(self);
+        }
         match self.take_fault(method, |f| !matches!(f, Fault::Reject(_) | Fault::Delay(_))) {
             Some(Fault::AfterEffect(code)) => {
                 Err(server_err(method, code, "injected by FakeHerdr"))
@@ -840,6 +941,9 @@ impl Herdr for FakeHerdr {
     async fn start_agent(&self, spec: &StartAgent) -> Result<Agent> {
         const M: Method = Method::AgentStart;
         self.before(M).await?;
+        // Outside the lock: the hook is test code.
+        let hook = self.state().on_start.clone();
+        let session = hook.and_then(|StartHook(session)| session(spec));
         let agent = {
             let mut state = self.state();
             let taken = state
@@ -871,7 +975,7 @@ impl Herdr for FakeHerdr {
                 kind: spec.kind.clone(),
                 status,
                 seq: 1,
-                session: None,
+                session,
                 title: None,
             });
             state.calls.push(Call::Start {
@@ -1060,6 +1164,21 @@ impl Herdr for FakeHerdr {
         self.after(M)
     }
 
+    async fn tab(&self, tab: &TabId) -> Result<Tab> {
+        const M: Method = Method::TabGet;
+        self.before(M).await?;
+        let found = {
+            let state = self.state();
+            if !state.tabs.contains_key(tab) {
+                let msg = format!("tab {tab} not found");
+                return Err(server_err(M, ErrorCode::TabNotFound, msg));
+            }
+            state.tab(tab)
+        };
+        self.after(M)?;
+        Ok(found)
+    }
+
     async fn close_pane(&self, pane: &PaneId) -> Result<()> {
         const M: Method = Method::PaneClose;
         self.before(M).await?;
@@ -1068,6 +1187,7 @@ impl Herdr for FakeHerdr {
             if !state.panes.contains_key(pane) {
                 return Err(server_err(M, ErrorCode::PaneNotFound, pane.to_string()));
             }
+            state.closed.push(Closed::Pane(pane.clone()));
             state.remove_panes(|p| &p.pane_id == pane)
         };
         self.emit(events);
@@ -1083,6 +1203,7 @@ impl Herdr for FakeHerdr {
                 .tabs
                 .remove(tab)
                 .ok_or_else(|| server_err(M, ErrorCode::TabNotFound, tab.to_string()))?;
+            state.closed.push(Closed::Tab(tab.clone()));
             let mut events = state.remove_panes(|p| &p.tab_id == tab);
             events.push(Event::TabClosed {
                 tab_id: tab.clone(),
@@ -1762,6 +1883,136 @@ mod tests {
 
         assert_eq!(screen.text, "Run tests?\n1. Yes\n2. No");
         assert!(screen.truncated);
+    }
+
+    #[tokio::test]
+    async fn a_tab_counts_its_panes() {
+        let herdr = FakeHerdr::new();
+        let created = herdr.create_workspace("ws", None).await.expect("ws");
+        let tab_id = created.tab.tab_id.clone();
+        assert_eq!(herdr.tab(&tab_id).await.expect("tab").pane_count, 1);
+
+        let split = herdr
+            .split_pane(&created.root_pane.pane_id, SplitDirection::Down, None)
+            .await
+            .expect("split");
+        let tab = herdr.tab(&tab_id).await.expect("tab");
+        assert_eq!(tab.pane_count, 2, "the split joined the tab");
+        assert_eq!(tab.workspace_id, created.workspace.workspace_id);
+
+        herdr.close_pane(&split.pane_id).await.expect("close pane");
+        assert_eq!(herdr.tab(&tab_id).await.expect("tab").pane_count, 1);
+
+        let err = herdr
+            .tab(&TabId::new("w9:t9"))
+            .await
+            .expect_err("no such tab");
+        assert_eq!(err.code(), Some(&ErrorCode::TabNotFound));
+    }
+
+    #[tokio::test]
+    async fn closes_go_to_their_own_log() {
+        let herdr = FakeHerdr::new();
+        let created = herdr.create_workspace("ws", None).await.expect("ws");
+        let split = herdr
+            .split_pane(&created.root_pane.pane_id, SplitDirection::Right, None)
+            .await
+            .expect("split");
+        assert_eq!(herdr.closed(), Vec::new());
+
+        herdr.close_pane(&split.pane_id).await.expect("close pane");
+        herdr.fail_next(Method::TabClose, Fault::Reject(ErrorCode::Timeout));
+        herdr
+            .close_tab(&created.tab.tab_id)
+            .await
+            .expect_err("rejected");
+        herdr
+            .close_tab(&created.tab.tab_id)
+            .await
+            .expect("close tab");
+        herdr
+            .close_tab(&created.tab.tab_id)
+            .await
+            .expect_err("already gone");
+
+        assert_eq!(
+            herdr.closed(),
+            vec![Closed::Pane(split.pane_id), Closed::Tab(created.tab.tab_id)],
+            "only closes that happened, in order"
+        );
+        assert!(herdr.calls().is_empty(), "closes are not calls");
+    }
+
+    #[tokio::test]
+    async fn after_next_hooks_run_once_after_their_call() {
+        let herdr = FakeHerdr::new();
+        let pane = herdr.add_agent("a", "claude", AgentStatus::Idle);
+        let tab = herdr.pane(&pane).await.expect("pane").tab_id;
+        let beside = pane.clone();
+        herdr.after_next(Method::TabGet, move |fake| {
+            fake.split_beside(&beside);
+        });
+        let mut events = herdr
+            .subscribe(&[Subscription::PaneCreated])
+            .await
+            .expect("subscribe");
+
+        let seen = herdr.tab(&tab).await.expect("tab");
+        assert_eq!(seen.pane_count, 1, "the answer is made before the hook");
+        assert_eq!(herdr.tab(&tab).await.expect("tab").pane_count, 2);
+        assert_eq!(herdr.tab(&tab).await.expect("tab").pane_count, 2, "once");
+        let created = events.next().await.expect("event").expect("ok");
+        assert!(matches!(created, Event::PaneCreated { .. }), "{created:?}");
+        assert!(
+            herdr.calls().is_empty(),
+            "a split by the user is not a call"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_start_gives_started_agents_a_session() {
+        let herdr = FakeHerdr::new();
+        herdr.on_start(|spec| {
+            let resume = spec.args.iter().position(|a| a == "--resume")?;
+            Some(AgentSession {
+                source: "herdr:claude".to_owned(),
+                agent: spec.kind.clone(),
+                kind: "id".to_owned(),
+                value: spec.args.get(resume + 1)?.clone(),
+            })
+        });
+        let first = herdr.create_workspace("a", None).await.expect("ws");
+        let second = herdr.create_workspace("b", None).await.expect("ws");
+        let spec = |name: &str, pane: &PaneId, args: &[&str]| StartAgent {
+            name: AgentName::new(name).expect("valid"),
+            kind: "claude".to_owned(),
+            pane: pane.clone(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            timeout: None,
+        };
+
+        let resumed = herdr
+            .start_agent(&spec(
+                "resumed",
+                &first.root_pane.pane_id,
+                &["--resume", "abc"],
+            ))
+            .await
+            .expect("start");
+        let fresh = herdr
+            .start_agent(&spec("fresh", &second.root_pane.pane_id, &[]))
+            .await
+            .expect("start");
+
+        let session = resumed.agent_session.expect("derived from args");
+        assert_eq!(session.value, "abc");
+        assert_eq!(session.agent, "claude");
+        assert_eq!(fresh.agent_session, None);
+        let listed = herdr.agent(&name("resumed")).await.expect("agent");
+        assert_eq!(
+            listed.agent_session.map(|s| s.value).as_deref(),
+            Some("abc")
+        );
     }
 
     #[test]

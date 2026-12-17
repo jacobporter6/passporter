@@ -65,7 +65,11 @@ never send stale.
 
 Pick a repo, describe the task, and herdr opens a fresh tab on the dev box.
 Projects, agent kinds and runbooks come from allowlists you configure:
-never a free-form shell.
+never a free-form shell. End an agent you started when it is done, or let
+the bridge end idle ones.
+
+Search every past Claude Code and Codex session from the phone, read one,
+and resume it in a new tab, in the project it ran in.
 
 <p align="center">
   <img src="docs/assets/readme/spawn.png" width="280"
@@ -154,6 +158,10 @@ the known gaps) before you deploy it.
 If TL;DRs are on (the default when a `claude` CLI is installed), slices of
 your agents' transcripts are sent to Anthropic through your own Claude Code
 login, as Claude Code itself does. Turn it off with `[tldr] enabled = false`.
+
+Past-session search keeps an index of your sessions' message text in the
+bridge's state directory (`0600`); it is a cache you can delete at any time,
+or turn off with `[history] enabled = false`.
 
 ## Status
 

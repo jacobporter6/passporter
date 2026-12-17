@@ -146,7 +146,7 @@ fn names(agents: &[Agent]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use protocol::{AgentKind, AgentStatus, Seq, Timestamp};
+    use protocol::{AgentCaps, AgentKind, AgentStatus, Seq, Timestamp};
 
     use super::*;
 
@@ -166,6 +166,7 @@ mod tests {
             status_line: None,
             ask: None,
             quiet_done: false,
+            can: AgentCaps::default(),
         }
     }
 

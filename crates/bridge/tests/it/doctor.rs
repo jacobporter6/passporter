@@ -220,6 +220,7 @@ async fn a_healthy_deployment_passes_every_check() {
             Check::Herdr,
             Check::Whisper,
             Check::Push,
+            Check::History,
             Check::Unit,
         ],
         "{report}"

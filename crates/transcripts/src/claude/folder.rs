@@ -4,75 +4,56 @@
 //! agent running with hooks disabled (the swarm runs agents with
 //! `disableAllHooks`) never gets one, so its transcript can only be matched
 //! by folder: every session started in a cwd is a `<session>.jsonl` in that
-//! cwd's project directory (see [`Locator`]). [`FolderLookup`] picks one:
+//! cwd's project directory (see [`Locator`]). [`FolderLookup`] implements
+//! the folder-match rules stated on [`ClaudeAdapter`](super::ClaudeAdapter),
+//! with [`MAX_AGE`] as the age limit of a first match.
 //!
-//! - **First match:** the most recently modified session file, modified
-//!   within [`DEFAULT_MAX_AGE`] (an old session is not a fresh agent's)
-//!   and, when the agent's start is known, since then. A file created
-//!   since the agent started wins over one that was not (its own session
-//!   over another pane's in the same cwd).
-//! - **Stable:** the match is kept while it lives, so it never flips
-//!   between the files of two agents in one cwd.
-//! - **Replaced:** it is given up for a newer file that was created after
-//!   the match was last written, once the match has stopped growing: what
-//!   `/clear` or a restart in the same pane leaves behind. Also for a file
-//!   created since the agent started, when the match was not.
-//!
-//! Only regular files directly inside the cwd's project directory are
-//! considered; that directory must be a real directory (not a symlink),
-//! and the cwd must be absolute without `..`. The slug is made of ASCII
-//! letters, digits and `-` only, so it always names a direct child of the
-//! projects directory.
+//! The slug is made of ASCII letters, digits and `-` only, so it always
+//! names a direct child of the projects directory.
 
 use std::collections::HashMap;
 use std::fs;
-use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::error::{Error, Result};
-use crate::locate::{Locator, MAX_VERBATIM_SLUG, Throttle, project_slug};
+use super::locate::{Locator, MAX_VERBATIM_SLUG, project_slug};
+use super::sessions::main_session_of;
+use crate::adapter::SessionFile;
+use crate::error::Result;
+use crate::fs::{check_cwd, list_dir};
 use crate::session::SessionId;
+use crate::throttle::Throttle;
 
-/// Default oldest last write of a first match.
-pub const DEFAULT_MAX_AGE: Duration = Duration::from_hours(24);
+/// Oldest last write of a first match.
+pub(crate) const MAX_AGE: Duration = Duration::from_hours(24);
 
 /// A transcript matched by folder rather than named by a session id.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Matched {
+pub(crate) struct Matched {
     /// The transcript.
-    pub path: PathBuf,
+    pub(crate) path: PathBuf,
     /// Its session (the file name).
-    pub session: SessionId,
+    pub(crate) session: SessionId,
 }
 
-/// One session file in a project directory, as listed.
+/// One session file in a project directory, as listed: the file, the
+/// session its name carries and, where the filesystem records it, when it
+/// was created.
 #[derive(Debug, Clone)]
-pub(crate) struct SessionFile {
-    path: PathBuf,
+pub(crate) struct ProjectEntry {
+    file: SessionFile,
     session: SessionId,
-    len: u64,
-    modified: SystemTime,
     created: Option<SystemTime>,
 }
 
-/// Fails unless `cwd` is absolute with no `..` component: a working
-/// directory herdr reports is both, so anything else was crafted.
-pub(crate) fn check_cwd(cwd: &Path) -> Result<()> {
-    if !cwd.is_absolute() {
-        return Err(Error::RelativeCwd { path: cwd.into() });
-    }
-    if cwd.components().any(|c| c == Component::ParentDir) {
-        return Err(Error::UnsafeCwd { path: cwd.into() });
-    }
-    Ok(())
-}
-
 impl Locator {
-    /// The session files of `cwd`'s project directory. Empty when it does
-    /// not exist, is not a real directory, or has a hashed name (a slug
-    /// longer than Claude Code keeps verbatim is never guessed).
-    pub(crate) fn sessions_in(&self, cwd: &Path) -> Result<Vec<SessionFile>> {
+    /// The main-session files of `cwd`'s project directory: the files the
+    /// past-session listing would list there (named as a main session, see
+    /// [`main_session_of`]; regular, not symlinks). Empty when the
+    /// directory does not exist, is not a real directory, or has a hashed
+    /// name (a slug longer than Claude Code keeps verbatim is never
+    /// guessed). An entry that cannot be read is skipped.
+    pub(crate) fn sessions_in(&self, cwd: &Path) -> Result<Vec<ProjectEntry>> {
         check_cwd(cwd)?;
         let slug = project_slug(cwd);
         if slug.len() > MAX_VERBATIM_SLUG {
@@ -82,37 +63,27 @@ impl Locator {
         if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
             return Ok(Vec::new());
         }
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => return Err(Error::io("listing", &dir, err)),
-        };
         let mut found = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|e| Error::io("listing", &dir, e))?;
-            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        for (path, kind) in list_dir(&dir)? {
+            if !kind.is_file() {
                 continue;
             }
-            let name = entry.file_name();
-            let Some(session) = name
-                .to_str()
-                .and_then(|name| name.strip_suffix(".jsonl"))
-                .and_then(|stem| SessionId::new(stem).ok())
-            else {
+            let Some(session) = main_session_of(&path) else {
                 continue;
             };
-            // `DirEntry::metadata` does not follow symlinks.
-            let Ok(meta) = entry.metadata() else {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            let Ok(modified) = meta.modified() else {
+            let (true, Ok(modified)) = (meta.is_file(), meta.modified()) else {
                 continue;
             };
-            found.push(SessionFile {
-                path: entry.path(),
-                session,
-                len: meta.len(),
-                modified,
+            found.push(ProjectEntry {
+                file: SessionFile {
+                    path,
+                    len: meta.len(),
+                    modified,
+                },
+                session: session.session().clone(),
                 created: meta.created().ok(),
             });
         }
@@ -123,10 +94,9 @@ impl Locator {
 /// Keeps one agent's transcript matched by folder (see the
 /// [module docs](self)), scanning at most once per interval.
 #[derive(Debug, Clone)]
-pub struct FolderLookup {
+pub(crate) struct FolderLookup {
     cwd: PathBuf,
     not_before: Option<SystemTime>,
-    max_age: Duration,
     throttle: Throttle,
     chosen: Option<Chosen>,
     /// When each listed file came to be: its creation time, else (a
@@ -146,12 +116,12 @@ struct Chosen {
 }
 
 impl Chosen {
-    fn of(file: &SessionFile) -> Self {
+    fn of(file: &ProjectEntry) -> Self {
         Self {
-            path: file.path.clone(),
+            path: file.file.path.clone(),
             session: file.session.clone(),
-            len: file.len,
-            modified: file.modified,
+            len: file.file.len,
+            modified: file.file.modified,
         }
     }
 }
@@ -161,11 +131,10 @@ impl FolderLookup {
     /// `not_before`, if known: files last written before then are not
     /// its own.
     #[must_use]
-    pub fn new(cwd: impl Into<PathBuf>, not_before: Option<SystemTime>) -> Self {
+    pub(crate) fn new(cwd: impl Into<PathBuf>, not_before: Option<SystemTime>) -> Self {
         Self {
             cwd: cwd.into(),
             not_before,
-            max_age: DEFAULT_MAX_AGE,
             throttle: Throttle::default(),
             chosen: None,
             births: HashMap::new(),
@@ -175,22 +144,15 @@ impl FolderLookup {
 
     /// Overrides the minimum time between scans.
     #[must_use]
-    pub fn with_interval(mut self, interval: Duration) -> Self {
+    pub(crate) fn with_interval(mut self, interval: Duration) -> Self {
         self.throttle.set_interval(interval);
-        self
-    }
-
-    /// Overrides [`DEFAULT_MAX_AGE`].
-    #[must_use]
-    pub fn with_max_age(mut self, max_age: Duration) -> Self {
-        self.max_age = max_age;
         self
     }
 
     /// The current match, scanning first if a scan is due. `now` and
     /// `wall` (the same moment, monotonic and wall-clock) are passed in so
     /// callers control throttling and age.
-    pub fn poll(
+    pub(crate) fn poll(
         &mut self,
         locator: &Locator,
         now: Instant,
@@ -208,67 +170,67 @@ impl FolderLookup {
         }))
     }
 
-    fn note_births(&mut self, files: &[SessionFile]) {
+    fn note_births(&mut self, files: &[ProjectEntry]) {
         self.births
-            .retain(|path, _| files.iter().any(|f| f.path == *path));
+            .retain(|path, _| files.iter().any(|f| f.file.path == *path));
         for file in files {
             self.births
-                .entry(file.path.clone())
+                .entry(file.file.path.clone())
                 .or_insert_with(|| file.created.or(self.last_scan));
         }
     }
 
-    fn birth(&self, file: &SessionFile) -> Option<SystemTime> {
-        self.births.get(&file.path).copied().flatten()
+    fn birth(&self, file: &ProjectEntry) -> Option<SystemTime> {
+        self.births.get(&file.file.path).copied().flatten()
     }
 
     /// Created since the agent started (known only when both are).
-    fn born_since_start(&self, file: &SessionFile) -> bool {
+    fn born_since_start(&self, file: &ProjectEntry) -> bool {
         self.not_before
             .zip(self.birth(file))
             .is_some_and(|(start, born)| born >= start)
     }
 
     /// The match after a scan that listed `files`.
-    fn choose(&self, files: &[SessionFile], wall: SystemTime) -> Option<Chosen> {
+    fn choose(&self, files: &[ProjectEntry], wall: SystemTime) -> Option<Chosen> {
         let held = self
             .chosen
             .as_ref()
-            .and_then(|chosen| Some((chosen, files.iter().find(|f| f.path == chosen.path)?)));
+            .and_then(|chosen| Some((chosen, files.iter().find(|f| f.file.path == chosen.path)?)));
         let Some((before, now)) = held else {
             return self.first_match(files, wall).map(Chosen::of);
         };
-        let grew = now.len != before.len || now.modified != before.modified;
+        let grew = now.file.len != before.len || now.file.modified != before.modified;
         let own = self.born_since_start(now);
         let successor = files
             .iter()
-            .filter(|f| f.path != now.path)
+            .filter(|f| f.file.path != now.file.path)
             .filter(|f| {
                 let replaced = !grew
-                    && f.modified > now.modified
+                    && f.file.modified > now.file.modified
                     && self.birth(f).is_some_and(|born| born >= before.modified);
                 replaced || (!own && self.born_since_start(f))
             })
-            .max_by_key(|f| f.modified);
+            .max_by_key(|f| f.file.modified);
         Some(Chosen::of(successor.unwrap_or(now)))
     }
 
     /// The best match among `files` with none held yet.
     fn first_match<'a>(
         &self,
-        files: &'a [SessionFile],
+        files: &'a [ProjectEntry],
         wall: SystemTime,
-    ) -> Option<&'a SessionFile> {
+    ) -> Option<&'a ProjectEntry> {
         files
             .iter()
             .filter(|f| {
                 // A file written "in the future" (clock skew) is recent.
                 let recent = wall
-                    .duration_since(f.modified)
-                    .map_or(true, |age| age <= self.max_age);
-                recent && self.not_before.is_none_or(|start| f.modified >= start)
+                    .duration_since(f.file.modified)
+                    .map_or(true, |age| age <= MAX_AGE);
+                recent && self.not_before.is_none_or(|start| f.file.modified >= start)
             })
-            .max_by_key(|f| (self.born_since_start(f), f.modified))
+            .max_by_key(|f| (self.born_since_start(f), f.file.modified))
     }
 }
 
@@ -277,6 +239,7 @@ mod tests {
     use std::fs::File;
 
     use super::*;
+    use crate::error::Error;
 
     const A: &str = "11111111-1111-4111-8111-111111111111";
     const B: &str = "22222222-2222-4222-8222-222222222222";
@@ -350,7 +313,7 @@ mod tests {
     #[test]
     fn a_stale_session_does_not_match() {
         let d = dir();
-        d.write(A, DEFAULT_MAX_AGE + MIN);
+        d.write(A, MAX_AGE + MIN);
         let mut l = lookup(&d, None);
         assert_eq!(poll(&mut l, &d), None);
         // Nor one written before the agent started.
@@ -475,6 +438,10 @@ mod tests {
         fs::create_dir(d.project.join(format!("{B}.jsonl"))).expect("dir");
         fs::write(d.project.join("notes.txt"), "").expect("write");
         fs::write(d.project.join("bad id.jsonl"), "").expect("write");
+        // Older releases' subagent transcripts: never a main session, live
+        // or past.
+        fs::write(d.project.join("agent-a68d166416019d2c0.jsonl"), "{}\n").expect("write");
+        fs::write(d.project.join("session.jsonl"), "{}\n").expect("write");
         let mut l = lookup(&d, None);
         assert_eq!(poll(&mut l, &d), None);
 

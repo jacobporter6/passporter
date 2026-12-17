@@ -122,14 +122,6 @@ pub(crate) enum Dialect {
 }
 
 impl Dialect {
-    /// The dialect of a herdr agent kind (`claude`, `codex`, …).
-    pub(crate) fn for_kind(kind: Option<&str>) -> Self {
-        match crate::registry::agent_kind(kind) {
-            protocol::AgentKind::Codex => Self::Codex,
-            _ => Self::Claude,
-        }
-    }
-
     /// The marker in front of the selected option.
     fn cursor(self) -> char {
         match self {
@@ -1377,9 +1369,6 @@ mod tests {
             strip_key_hint("Option (b)", Dialect::Claude),
             ("Option (b)", None)
         );
-        assert_eq!(Dialect::for_kind(Some("codex")), Dialect::Codex);
-        assert_eq!(Dialect::for_kind(Some("claude")), Dialect::Claude);
-        assert_eq!(Dialect::for_kind(None), Dialect::Claude);
     }
 
     #[test]

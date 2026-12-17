@@ -1,8 +1,8 @@
 //! Incremental, line-oriented reading of an append-only file.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
@@ -53,6 +53,8 @@ pub struct Tailer {
     /// a poll that fails right after reopening still reports the reset on
     /// the next call.
     reset_pending: bool,
+    /// Never read at or past this byte.
+    end: u64,
 }
 
 #[derive(Debug)]
@@ -64,17 +66,7 @@ struct OpenFile {
 
 impl OpenFile {
     fn open(path: &Path) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .map_err(|e| Error::io("opening", path, e))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| Error::io("inspecting", path, e))?;
-        if !meta.is_file() {
-            return Err(Error::NotRegular { path: path.into() });
-        }
+        let (file, meta) = crate::fs::open_regular(path)?;
         Ok(Self {
             file,
             identity: (meta.dev(), meta.ino()),
@@ -123,6 +115,7 @@ impl Tailer {
             max_line: DEFAULT_MAX_LINE,
             buf: Vec::new(),
             reset_pending: false,
+            end: u64::MAX,
         }
     }
 
@@ -130,6 +123,14 @@ impl Tailer {
     #[must_use]
     pub fn with_max_line(mut self, max_line: usize) -> Self {
         self.max_line = max_line;
+        self
+    }
+
+    /// Reads no byte at or past `end`: a line that runs past it is never
+    /// delivered.
+    #[must_use]
+    pub(crate) fn with_end(mut self, end: u64) -> Self {
+        self.end = end;
         self
     }
 
@@ -190,7 +191,8 @@ impl Tailer {
             self.reset_pending = true;
         }
         self.report_reset(sink, &mut poll);
-        if len == self.pos {
+        let len = len.min(self.end);
+        if len <= self.pos {
             return Ok(poll);
         }
 
@@ -340,6 +342,17 @@ mod tests {
         append(&path, "\n");
         assert_eq!(collect(&mut tailer).0, ["four"]);
         assert_eq!(tailer.offset(), 21);
+    }
+
+    #[test]
+    fn reads_no_further_than_its_end() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("t.jsonl");
+        append(&path, "one\ntwo\nthree\n");
+        let mut tailer = Tailer::new(&path).with_end(6);
+        assert_eq!(collect(&mut tailer).0, ["one"], "`two` runs past the end");
+        assert_eq!(tailer.offset(), 4);
+        assert_eq!(collect(&mut tailer).0, Vec::<String>::new());
     }
 
     #[test]

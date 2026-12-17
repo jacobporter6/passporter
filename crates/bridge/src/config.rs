@@ -58,6 +58,16 @@
 //! projects_root = "/home/me/git"      # also every git repo directly in here (default none)
 //! create_projects = false             # default; true lets the phone make a new
 //!                                     # repo in projects_root (git init)
+//! reap_after_secs = 86400             # end an idle agent started from the phone after
+//!                                     # this long, 300–2592000 (default never)
+//!
+//! [history]                           # past sessions: search and resume
+//! enabled = true                      # false: no index, no search
+//! index = "/home/me/.local/state/passporter/history.sqlite"  # default: in state_dir
+//! reindex_secs = 300                  # how often transcripts are re-indexed, 30–86400
+//! resume = true                       # the phone may resume a past session (needs [spawn])
+//! resume_outside_projects = false     # default; true resumes sessions whose folder is not
+//!                                     # a [spawn] project
 //!
 //! [[runbooks]]                        # operations the phone may run (crate::runbooks)
 //! name = "Deploy bridge"
@@ -201,6 +211,8 @@ pub struct Config {
     pub spawn: Option<SpawnConfig>,
     /// Operations the phone may run (`[[runbooks]]`), in config order.
     pub runbooks: Vec<RunbookConfig>,
+    /// Past-session search and resume (`[history]`).
+    pub history: HistoryConfig,
 }
 
 /// The `[spawn]` table: which agents the phone may start, and where
@@ -225,6 +237,9 @@ pub struct SpawnConfig {
     pub create_projects: bool,
     /// The kinds the phone may pick, in display order.
     pub kinds: Vec<SpawnKind>,
+    /// How long an agent started from the phone may sit idle (or done)
+    /// before the bridge ends it; `None` never ends one.
+    pub reap_after: Option<Duration>,
 }
 
 /// One allowlisted project.
@@ -242,6 +257,11 @@ pub const DEFAULT_SPAWN_WORKSPACE: &str = "passporter";
 /// Longest `[spawn] workspace` label, in characters.
 const MAX_WORKSPACE_LABEL_CHARS: usize = 64;
 
+/// Shortest allowed `[spawn] reap_after_secs`: five minutes.
+pub const MIN_REAP_AFTER_SECS: u64 = 300;
+/// Longest allowed `[spawn] reap_after_secs`: thirty days.
+pub const MAX_REAP_AFTER_SECS: u64 = 30 * 24 * 3600;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSpawn {
@@ -252,6 +272,7 @@ struct RawSpawn {
     #[serde(default)]
     create_projects: bool,
     kinds: Option<Vec<SpawnKind>>,
+    reap_after_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -305,12 +326,26 @@ impl RawSpawn {
         if kinds.is_empty() {
             return Err(ParseError::SpawnNoKinds);
         }
+        let reap_after = match self.reap_after_secs {
+            None => None,
+            Some(secs @ MIN_REAP_AFTER_SECS..=MAX_REAP_AFTER_SECS) => {
+                Some(Duration::from_secs(secs))
+            }
+            Some(_) => {
+                return Err(ParseError::OutOfRange {
+                    key: "spawn.reap_after_secs",
+                    min: MIN_REAP_AFTER_SECS,
+                    max: MAX_REAP_AFTER_SECS,
+                });
+            }
+        };
         Ok(SpawnConfig {
             workspace,
             projects,
             projects_root: self.projects_root,
             create_projects: self.create_projects,
             kinds,
+            reap_after,
         })
     }
 }
@@ -557,6 +592,66 @@ impl RawTldr {
     }
 }
 
+/// The `[history]` table: the index of past sessions, searched and resumed
+/// from the phone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryConfig {
+    /// Keep the index and serve search at all.
+    pub enabled: bool,
+    /// The index database; by default [`HISTORY_INDEX_FILE`] in the state
+    /// directory.
+    pub index: PathBuf,
+    /// How often the transcripts are re-indexed.
+    pub reindex_every: Duration,
+    /// Whether the phone may resume a past session (also needs `[spawn]`).
+    pub resume: bool,
+    /// Whether a session whose folder is not a `[spawn]` project may be
+    /// resumed. Off by default.
+    pub resume_outside_projects: bool,
+}
+
+/// The index database's default file name, in the state directory.
+pub const HISTORY_INDEX_FILE: &str = "history.sqlite";
+/// The default `[history] reindex_secs`.
+pub const DEFAULT_REINDEX_SECS: u64 = 300;
+/// Shortest allowed `[history] reindex_secs`.
+pub const MIN_REINDEX_SECS: u64 = 30;
+/// Longest allowed `[history] reindex_secs`: a day.
+pub const MAX_REINDEX_SECS: u64 = 24 * 3600;
+
+/// The `[history]` table's shape.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHistory {
+    enabled: Option<bool>,
+    index: Option<PathBuf>,
+    reindex_secs: Option<u64>,
+    resume: Option<bool>,
+    resume_outside_projects: Option<bool>,
+}
+
+impl RawHistory {
+    fn validate(self, state_dir: &Path) -> Result<HistoryConfig, ParseError> {
+        let reindex_secs = self.reindex_secs.unwrap_or(DEFAULT_REINDEX_SECS);
+        if !(MIN_REINDEX_SECS..=MAX_REINDEX_SECS).contains(&reindex_secs) {
+            return Err(ParseError::OutOfRange {
+                key: "history.reindex_secs",
+                min: MIN_REINDEX_SECS,
+                max: MAX_REINDEX_SECS,
+            });
+        }
+        Ok(HistoryConfig {
+            enabled: self.enabled.unwrap_or(true),
+            index: self
+                .index
+                .unwrap_or_else(|| state_dir.join(HISTORY_INDEX_FILE)),
+            reindex_every: Duration::from_secs(reindex_secs),
+            resume: self.resume.unwrap_or(true),
+            resume_outside_projects: self.resume_outside_projects.unwrap_or(false),
+        })
+    }
+}
+
 /// The name a proxy verifies the bridge's leaf against when `tls.name` is
 /// not set. `.internal` is reserved for private use, so it never collides
 /// with a public name; set `tls.name` to whatever your leaf is issued for.
@@ -630,6 +725,8 @@ struct RawConfig {
     spawn: Option<RawSpawn>,
     #[serde(default)]
     runbooks: Vec<runbooks::RawRunbook>,
+    #[serde(default)]
+    history: RawHistory,
 }
 
 /// Why the config could not be loaded. Each variant names the path involved.
@@ -956,6 +1053,7 @@ impl Config {
             .map(|spawn| spawn.validate(push.as_ref()))
             .transpose()?;
         let runbooks = runbooks::validate(raw.runbooks)?;
+        let history = raw.history.validate(&state_dir)?;
         Ok(Self {
             listen: raw.listen.unwrap_or(DEFAULT_LISTEN),
             static_dir: raw.static_dir.unwrap_or_else(default_static_dir),
@@ -977,6 +1075,7 @@ impl Config {
             tldr,
             spawn,
             runbooks,
+            history,
         })
     }
 }
@@ -1562,6 +1661,7 @@ state_dir = "/home/me/.local/state/passporter"
         assert_eq!(only_claude.kinds, [SpawnKind::Claude], "deduplicated");
         assert_eq!(only_claude.projects_root, None);
         assert!(!only_claude.create_projects, "off by default");
+        assert_eq!(only_claude.reap_after, None, "never reaped by default");
 
         let rooted =
             Config::parse("[spawn]\nprojects_root = \"/home/me/git\"\ncreate_projects = true")
@@ -1570,6 +1670,110 @@ state_dir = "/home/me/.local/state/passporter"
                 .expect("spawn");
         assert_eq!(rooted.projects_root, Some(PathBuf::from("/home/me/git")));
         assert!(rooted.create_projects);
+
+        for secs in [MIN_REAP_AFTER_SECS, 86_400, MAX_REAP_AFTER_SECS] {
+            let reaped = Config::parse(&format!("[spawn]\nreap_after_secs = {secs}"))
+                .expect("parses")
+                .spawn
+                .expect("spawn");
+            assert_eq!(reaped.reap_after, Some(Duration::from_secs(secs)));
+        }
+    }
+
+    #[test]
+    fn reap_after_secs_is_checked() {
+        for bad in [0, MIN_REAP_AFTER_SECS - 1, MAX_REAP_AFTER_SECS + 1] {
+            let err = Config::parse(&format!("[spawn]\nreap_after_secs = {bad}")).expect_err("bad");
+            assert!(
+                matches!(
+                    err,
+                    ParseError::OutOfRange {
+                        key: "spawn.reap_after_secs",
+                        ..
+                    }
+                ),
+                "{bad}: {err}"
+            );
+        }
+        assert!(Config::parse("[spawn]\nreap_after_secs = -1").is_err());
+        assert!(
+            Config::parse("[spawn]\nreap_after = 600").is_err(),
+            "unknown key"
+        );
+    }
+
+    #[test]
+    fn history_defaults_and_overrides() {
+        let config = Config::parse("state_dir = \"/var/lib/pp\"").expect("parses");
+        assert_eq!(
+            config.history,
+            HistoryConfig {
+                enabled: true,
+                index: PathBuf::from("/var/lib/pp/history.sqlite"),
+                reindex_every: Duration::from_secs(DEFAULT_REINDEX_SECS),
+                resume: true,
+                resume_outside_projects: false,
+            }
+        );
+        let history = Config::parse(
+            r#"
+            [history]
+            enabled = false
+            index = "/srv/index.sqlite"
+            reindex_secs = 30
+            resume = false
+            resume_outside_projects = true
+            "#,
+        )
+        .expect("parses")
+        .history;
+        assert_eq!(
+            history,
+            HistoryConfig {
+                enabled: false,
+                index: PathBuf::from("/srv/index.sqlite"),
+                reindex_every: Duration::from_secs(30),
+                resume: false,
+                resume_outside_projects: true,
+            }
+        );
+        let longest = Config::parse(&format!("[history]\nreindex_secs = {MAX_REINDEX_SECS}"))
+            .expect("parses")
+            .history;
+        assert_eq!(longest.reindex_every, Duration::from_secs(MAX_REINDEX_SECS));
+    }
+
+    #[test]
+    fn history_values_are_checked() {
+        for bad in [0, MIN_REINDEX_SECS - 1, MAX_REINDEX_SECS + 1] {
+            let err = Config::parse(&format!("[history]\nreindex_secs = {bad}")).expect_err("bad");
+            assert!(
+                matches!(
+                    err,
+                    ParseError::OutOfRange {
+                        key: "history.reindex_secs",
+                        ..
+                    }
+                ),
+                "{bad}: {err}"
+            );
+        }
+        for bad in [
+            "enabled = \"yes\"",
+            "index = 3",
+            "resume = 1",
+            "resume_outside_projects = \"no\"",
+            "reindex_secs = -5",
+        ] {
+            assert!(
+                Config::parse(&format!("[history]\n{bad}")).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(
+            Config::parse("[history]\nreindex = 60").is_err(),
+            "unknown key"
+        );
     }
 
     #[test]

@@ -1879,14 +1879,14 @@ fn arrived_finished(statuses: &HashMap<AgentId, AgentStatus>, event: &AgentEvent
     }
 }
 
-/// Tracks the status of each agent that may have a transcript (Claude or
-/// Codex, see [`has_transcript`]) through `event` and returns the
-/// agents that just finished a turn: went from working or blocked to idle
-/// or done. A snapshot is compared with the statuses it replaces, so
-/// turns that finished while the watcher lagged are still caught; the
-/// first snapshot only records statuses, so a restart does not summarize
-/// every idle agent (they get a backfilled headline instead, see
-/// [`arrived_finished`]).
+/// Tracks the status of each agent that may have a transcript (a kind
+/// with a configured adapter, see [`has_transcript`]) through `event` and
+/// returns the agents that just finished a turn: went from working or
+/// blocked to idle or done. A snapshot is compared with the statuses it
+/// replaces, so turns that finished while the watcher lagged are still
+/// caught; the first snapshot only records statuses, so a restart does
+/// not summarize every idle agent (they get a backfilled headline
+/// instead, see [`arrived_finished`]).
 fn finished_turns(
     statuses: &mut HashMap<AgentId, AgentStatus>,
     event: &AgentEvent,
@@ -1922,15 +1922,15 @@ fn finished_turns(
 
 #[cfg(test)]
 mod tests {
-    use protocol::AgentKind;
     use protocol::{Agent, Seq, Timestamp};
+    use protocol::{AgentCaps, AgentKind};
 
     use super::*;
 
     const NONE: [AgentId; 0] = [];
 
     fn agent(pane: &str, kind: AgentKind, status: AgentStatus) -> Agent {
-        Agent {
+        let mut agent = Agent {
             id: format!("{pane}~5f0c6a1e").parse().expect("agent id"),
             title: "worker".into(),
             repo: "repo".into(),
@@ -1944,7 +1944,11 @@ mod tests {
             status_line: None,
             ask: None,
             quiet_done: false,
-        }
+            can: AgentCaps::default(),
+        };
+        // As the registry lists it with the Claude and Codex adapters.
+        agent.can.thread = matches!(kind, AgentKind::Claude | AgentKind::Codex);
+        agent
     }
 
     fn updated(agent: Agent) -> AgentEvent {

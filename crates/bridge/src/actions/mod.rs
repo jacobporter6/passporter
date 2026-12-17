@@ -55,8 +55,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use protocol::{
-    Action, ActionKind, ActionResult, Agent, AgentId, ChoosePayload, Origin, PendingInput,
-    RefusalReason, Seq,
+    Action, ActionKind, ActionResult, Agent, AgentId, AgentKind, ChoosePayload, Origin,
+    PendingInput, RefusalReason, Seq,
 };
 
 use self::audit::{AuditLog, Entry, Phase};
@@ -475,8 +475,11 @@ async fn execute(
     let pane = &agent.pane_id;
     let sent = match &action.kind {
         ActionKind::Prompt(prompt) => {
-            let text =
-                attachments::prompt_text(prompt.text.as_str(), agent.kind.as_deref(), attached);
+            let text = attachments::prompt_text(
+                prompt.text.as_str(),
+                AgentKind::from_herdr(agent.kind.as_deref()),
+                attached,
+            );
             control.prompt(pane, &text).await.map(drop)
         }
         ActionKind::Keys(keys) => {

@@ -16,9 +16,10 @@
 //! `pending_changed` events that follow.
 //!
 //! The hub also remembers where herdr placed each agent's pane: its
-//! workspace label and herdr agent name ([`Hub::placement`]). That is
-//! bridge-internal (the push dispatcher uses it to quiet "done" pings for
-//! swarm agents) and never sent to clients.
+//! workspace (label and id) and herdr agent name ([`Hub::placement`]).
+//! That is bridge-internal (the push dispatcher uses it to quiet "done"
+//! pings for swarm agents, End to tell the bridge's own agents by name and
+//! workspace) and never sent to clients.
 //!
 //! It also notes when herdr detected each pane's agent
 //! ([`Hub::note_arrival`], [`Hub::arrived`]): the time of the detection
@@ -59,12 +60,14 @@ fn same_dialog(a: &PendingInput, b: &PendingInput) -> bool {
 
 /// Where herdr placed an agent, as far as the registry knows: facts that
 /// tell the orchestrator's agents from the user's own. Bridge-internal.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
     /// The label of the agent's herdr workspace; `None` while unknown.
     pub workspace: Option<String>,
     /// The agent's herdr name, if it was given one (`agent start`).
     pub name: Option<String>,
+    /// The herdr workspace the agent's pane is in.
+    pub workspace_id: herdr::WorkspaceId,
 }
 
 /// The live agent list. Shared by the registry driver (the only writer) and
@@ -186,9 +189,10 @@ impl Hub {
             .flatten()
     }
 
-    /// Where herdr placed the agent in `pane`; `None` if no agent is there.
-    /// Keyed by pane rather than [`AgentId`], so it still answers for an
-    /// agent whose session id appeared since.
+    /// Where herdr placed the agent in `pane`; `None` if no agent is there
+    /// or its placement is not recorded. Keyed by pane rather than
+    /// [`AgentId`], so it still answers for an agent whose session id
+    /// appeared since.
     #[must_use]
     pub fn placement(&self, pane: &protocol::PaneId) -> Option<Placement> {
         let state = self.lock();
@@ -196,7 +200,8 @@ impl Hub {
         state
             .agents
             .contains_key(&pane)
-            .then(|| state.placements.get(&pane).cloned().unwrap_or_default())
+            .then(|| state.placements.get(&pane).cloned())
+            .flatten()
     }
 
     /// Records where herdr placed `pane`. Set it before upserting the pane's
@@ -394,7 +399,7 @@ impl Feed {
 mod tests {
     use std::time::Duration;
 
-    use protocol::{AgentKind, AgentStatus, PendingId, Seq, Timestamp};
+    use protocol::{AgentCaps, AgentKind, AgentStatus, PendingId, Seq, Timestamp};
 
     use super::*;
 
@@ -413,6 +418,7 @@ mod tests {
             status_line: None,
             ask: None,
             quiet_done: false,
+            can: AgentCaps::default(),
         }
     }
 
@@ -497,6 +503,7 @@ mod tests {
         let swarm = |name: Option<&str>| Placement {
             workspace: Some("agent-swarm".to_owned()),
             name: name.map(str::to_owned),
+            workspace_id: herdr::WorkspaceId::new("w1"),
         };
         let id: AgentId = "w1:p1".parse().expect("id");
         hub.set_placement(&pane("w1:p1"), swarm(Some("impl-t1")));
@@ -512,11 +519,7 @@ mod tests {
 
         hub.remove(&pane("w1:p1"));
         hub.upsert(&pane("w1:p1"), agent("w1:p1", AgentStatus::Idle, 1, 10));
-        assert_eq!(
-            hub.placement(id.pane()),
-            Some(Placement::default()),
-            "forgotten with the agent"
-        );
+        assert_eq!(hub.placement(id.pane()), None, "forgotten with the agent");
     }
 
     #[test]

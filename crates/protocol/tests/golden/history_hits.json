@@ -1,0 +1,44 @@
+[
+  {
+    "hits": [
+      {
+        "session": {
+          "kind": "claude",
+          "id": "9ca09978-ef89-46fd-9a85-118b84bee7b4"
+        },
+        "project": "passporter",
+        "started": 1762400000000,
+        "updated": 1762500000000,
+        "snippet": "…the flaky stream test fails on CI…",
+        "marks": [
+          [
+            5,
+            10
+          ],
+          [
+            11,
+            22
+          ]
+        ],
+        "cursor": 812,
+        "turn": 14,
+        "more": 3
+      },
+      {
+        "session": {
+          "kind": "codex",
+          "id": "9ca09978-ef89-46fd-9a85-118b84bee7b4"
+        },
+        "project": "gadget",
+        "updated": 1762500000000,
+        "snippet": "stream test",
+        "cursor": 2,
+        "turn": 1
+      }
+    ]
+  },
+  {
+    "hits": [],
+    "indexing": true
+  }
+]

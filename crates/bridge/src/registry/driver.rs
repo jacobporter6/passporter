@@ -33,9 +33,17 @@
 //! Each agent's workspace label comes from `workspace.list`, read on every
 //! resync and when an agent turns up in a workspace not seen yet (at most
 //! once per workspace between resyncs). It is handed to the hub with the
-//! agent's herdr name ([`Placement`]) before the agent, never to clients. A
-//! herdr that cannot list workspaces only leaves the labels unknown (the
-//! push dispatcher then asks herdr itself).
+//! agent's herdr name and workspace ([`Placement`]) before the agent, never
+//! to clients (they only see the `can.end` it decides). A herdr that cannot
+//! list workspaces only leaves the labels unknown (the push dispatcher then
+//! asks herdr itself, and no agent is listed with `can.end`).
+//!
+//! `can.end` also needs the agent alone in its tab: for each agent the
+//! bridge started, every read also reads its tab (`tab.get`), and a pane
+//! created, closed or exited in its workspace (a split, say) has it re-read.
+//! A tab that cannot be read counts as shared. End re-checks the tab itself,
+//! so the flag only keeps the phone and the reaper from offering an End that
+//! would be refused.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -43,13 +51,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use herdr::{ErrorCode, Event, EventStream, Herdr, PaneId, Subscription, Target, WorkspaceId};
-use protocol::Timestamp;
+use protocol::{AgentKind, Timestamp};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 use super::backoff::Backoff;
 use super::hub::{Hub, Placement};
+use super::is_spawned;
 use super::mapping;
 use super::quiet::QuietDone;
 use super::repo::RepoCache;
@@ -69,6 +78,12 @@ pub struct RegistrySettings {
     pub retry_max: Duration,
     /// Which agents the list flags `quietDone`.
     pub quiet_done: QuietDone,
+    /// The agent kinds the bridge reads transcripts of (one per configured
+    /// transcript adapter): their agents are listed with `can.thread`.
+    pub transcript_kinds: Vec<AgentKind>,
+    /// The `[spawn]` workspace label (`None`: spawning is off). Agents the
+    /// bridge started there are listed with `can.end`.
+    pub spawn_workspace: Option<String>,
 }
 
 impl Default for RegistrySettings {
@@ -78,6 +93,8 @@ impl Default for RegistrySettings {
             retry_min: Duration::from_millis(250),
             retry_max: Duration::from_secs(30),
             quiet_done: QuietDone::default(),
+            transcript_kinds: Vec::new(),
+            spawn_workspace: None,
         }
     }
 }
@@ -104,6 +121,7 @@ where
         cwds: HashMap::new(),
         labels: HashMap::new(),
         unlabeled: HashSet::new(),
+        spawned: HashMap::new(),
     };
     tokio::spawn(driver.run(shutdown))
 }
@@ -169,6 +187,9 @@ struct Driver<H> {
     /// Workspaces missing from `labels` that were already looked up since
     /// the last resync, so an unlabeled one is not re-listed on every read.
     unlabeled: HashSet<WorkspaceId>,
+    /// The panes of the agents the bridge started ([`is_spawned`]), by
+    /// workspace, so a layout change there re-reads them.
+    spawned: HashMap<PaneId, WorkspaceId>,
 }
 
 /// A per-pane status watcher, aborted when dropped.
@@ -263,9 +284,12 @@ impl<H: Herdr + 'static> Driver<H> {
 
     async fn on_event(&mut self, event: Event) -> FollowUp {
         match event {
-            Event::PaneCreated { pane } if pane.agent_kind.is_some() => {
-                self.hub.note_arrival(&pane.pane_id, now());
-                self.refresh_all(vec![pane.pane_id]).await;
+            Event::PaneCreated { pane } => {
+                self.recheck_tabs(&pane.workspace_id);
+                if pane.agent_kind.is_some() {
+                    self.hub.note_arrival(&pane.pane_id, now());
+                    self.refresh_all(vec![pane.pane_id]).await;
+                }
             }
             Event::PaneAgentDetected {
                 pane_id,
@@ -276,9 +300,18 @@ impl<H: Herdr + 'static> Driver<H> {
                 self.hub.note_arrival(&pane_id, now());
                 self.refresh_all(vec![pane_id]).await;
             }
-            Event::PaneAgentDetected { pane_id, .. }
-            | Event::PaneClosed { pane_id, .. }
-            | Event::PaneExited { pane_id, .. } => self.forget(&pane_id),
+            Event::PaneAgentDetected { pane_id, .. } => self.forget(&pane_id),
+            Event::PaneClosed {
+                pane_id,
+                workspace_id,
+            }
+            | Event::PaneExited {
+                pane_id,
+                workspace_id,
+            } => {
+                self.forget(&pane_id);
+                self.recheck_tabs(&workspace_id);
+            }
             Event::TabClosed { .. } | Event::WorkspaceClosed { .. } => return FollowUp::Resync,
             _ => {}
         }
@@ -354,6 +387,14 @@ impl<H: Herdr + 'static> Driver<H> {
         }
     }
 
+    /// Asks for a re-read of every agent the bridge started in `workspace`:
+    /// a pane came or went there, so its tab may no longer hold it alone.
+    fn recheck_tabs(&self, workspace: &WorkspaceId) {
+        for (pane, _) in self.spawned.iter().filter(|(_, ws)| *ws == workspace) {
+            self.requests.request(pane);
+        }
+    }
+
     /// Asks for a re-read of every pane working in one of `cwds` (their repo
     /// location changed).
     fn remap(&self, cwds: &[std::path::PathBuf]) {
@@ -390,10 +431,14 @@ impl<H: Herdr + 'static> Driver<H> {
             .resolve(agents.iter().filter_map(cwd), true)
             .await;
         let now = now();
-        let next: BTreeMap<PaneId, protocol::Agent> = agents
-            .iter()
-            .filter_map(|agent| Some((agent.pane_id.clone(), self.map(agent, now)?)))
-            .collect();
+        self.spawned.clear();
+        let mut next = BTreeMap::new();
+        for agent in &agents {
+            let can_end = self.can_end(agent).await;
+            if let Some(mapped) = self.map(agent, now, can_end) {
+                next.insert(agent.pane_id.clone(), mapped);
+            }
+        }
         // Pending retries stay: a pane not listed yet (still launching) is
         // read again when due, and dropped only once herdr says it is gone.
         self.watchers.retain(|pane, _| next.contains_key(pane));
@@ -425,7 +470,8 @@ impl<H: Herdr + 'static> Driver<H> {
         if !self.labels.contains_key(workspace) && self.unlabeled.insert(workspace.clone()) {
             self.refresh_labels().await;
         }
-        if let Some(mapped) = self.map(agent, now()) {
+        let can_end = self.can_end(agent).await;
+        if let Some(mapped) = self.map(agent, now(), can_end) {
             self.hub
                 .set_placement(&agent.pane_id, self.placement(agent));
             self.hub.upsert(&agent.pane_id, mapped);
@@ -451,17 +497,44 @@ impl<H: Herdr + 'static> Driver<H> {
         Placement {
             workspace: self.labels.get(&agent.workspace_id).cloned(),
             name: agent.name.as_ref().map(|name| name.as_str().to_owned()),
+            workspace_id: agent.workspace_id.clone(),
+        }
+    }
+
+    /// Whether `agent` may be offered to End: the bridge started it
+    /// ([`is_spawned`]) and `tab.get` says its tab holds one pane. Notes
+    /// (or forgets) it as spawned, so a layout change re-reads it.
+    async fn can_end(&mut self, agent: &herdr::Agent) -> bool {
+        let spawned = is_spawned(
+            &self.placement(agent),
+            self.settings.spawn_workspace.as_deref(),
+        );
+        if !spawned {
+            self.spawned.remove(&agent.pane_id);
+            return false;
+        }
+        self.spawned
+            .insert(agent.pane_id.clone(), agent.workspace_id.clone());
+        match self.herdr.tab(&agent.tab_id).await {
+            Ok(tab) => tab.pane_count == 1,
+            Err(error) => {
+                tracing::debug!(pane = %agent.pane_id, %error, "cannot read a spawned agent's tab");
+                false
+            }
         }
     }
 
     /// `agent` for clients, flagged `quietDone` if it is known to be one
-    /// of the orchestrator's.
-    fn map(&self, agent: &herdr::Agent, now: Timestamp) -> Option<protocol::Agent> {
+    /// of the orchestrator's, and `can.end` as decided by [`Self::can_end`].
+    fn map(&self, agent: &herdr::Agent, now: Timestamp, can_end: bool) -> Option<protocol::Agent> {
         let location = self.repos.get(cwd(agent));
-        let mut mapped = mapping::to_protocol(agent, &location, now)
-            .inspect_err(|error| tracing::warn!(%error, "skipping agent"))
-            .ok()?;
-        mapped.quiet_done = self.settings.quiet_done.is_quiet(&self.placement(agent));
+        let mut mapped =
+            mapping::to_protocol(agent, &location, now, &self.settings.transcript_kinds)
+                .inspect_err(|error| tracing::warn!(%error, "skipping agent"))
+                .ok()?;
+        let placement = self.placement(agent);
+        mapped.quiet_done = self.settings.quiet_done.is_quiet(&placement);
+        mapped.can.end = can_end;
         Some(mapped)
     }
 
@@ -469,6 +542,7 @@ impl<H: Herdr + 'static> Driver<H> {
         self.watchers.remove(pane);
         self.retries.remove(pane);
         self.cwds.remove(pane);
+        self.spawned.remove(pane);
         self.hub.remove(pane);
     }
 
@@ -545,7 +619,94 @@ pub(crate) fn now() -> Timestamp {
 
 #[cfg(test)]
 mod tests {
+    use herdr::{AgentName, FakeHerdr, StartAgent};
+
     use super::*;
+
+    /// Starts an agent named `name` in a new tab of the workspace `label`
+    /// (made if missing); its pane.
+    async fn start_in(herdr: &FakeHerdr, label: &str, name: &str) -> PaneId {
+        let known = herdr.workspaces().await.expect("workspaces");
+        let workspace = if let Some(ws) = known.into_iter().find(|ws| ws.label == label) {
+            ws.workspace_id
+        } else {
+            let created = herdr.create_workspace(label, None).await.expect("ws");
+            created.workspace.workspace_id
+        };
+        let tab = herdr.create_tab(&workspace, "t", None).await.expect("tab");
+        let pane = tab.root_pane.pane_id;
+        herdr
+            .start_agent(&StartAgent {
+                name: AgentName::new(name).expect("name"),
+                kind: "claude".to_owned(),
+                pane: pane.clone(),
+                args: Vec::new(),
+                timeout: None,
+            })
+            .await
+            .expect("start");
+        pane
+    }
+
+    /// Waits until `hub` lists `pane` with `can.end` equal to `end`.
+    async fn until_end(hub: &Hub, pane: &PaneId, end: bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let listed = hub
+                    .agents()
+                    .into_iter()
+                    .find(|agent| agent.id.pane().as_str() == pane.as_str());
+                if listed.is_some_and(|agent| agent.can.end == end) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{pane} never listed with can.end = {end}"));
+    }
+
+    #[tokio::test]
+    async fn can_end_marks_spawned_agents_alone_in_their_tab() {
+        const SPAWNED: &str = "pp-09978ef8946fd9a85118b84bee7b4";
+        let herdr = Arc::new(FakeHerdr::new());
+        let spawned = start_in(&herdr, "passporter", SPAWNED).await;
+        let lookalike = start_in(&herdr, "gadget", SPAWNED.replace('4', "5").as_str()).await;
+        let odd = start_in(&herdr, "passporter", "pp-x").await;
+        let hub = Arc::new(Hub::new(16));
+        let settings = RegistrySettings {
+            spawn_workspace: Some("passporter".to_owned()),
+            // Only the layout events may flip `can.end` in this test.
+            resync_every: Duration::from_secs(3600),
+            ..RegistrySettings::default()
+        };
+        let (trigger, shutdown) = crate::shutdown::channel();
+        let task = spawn(Arc::clone(&herdr), Arc::clone(&hub), settings, shutdown);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while hub.agents().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("three agents");
+
+        until_end(&hub, &spawned, true).await;
+        until_end(&hub, &lookalike, false).await;
+        until_end(&hub, &odd, false).await;
+        let id = protocol::PaneId::new(spawned.as_str()).expect("pane");
+        let placement = hub.placement(&id).expect("spawned placed");
+        assert_eq!(placement.workspace.as_deref(), Some("passporter"));
+
+        let split = herdr
+            .split_pane(&spawned, herdr::SplitDirection::Right, None)
+            .await
+            .expect("split");
+        until_end(&hub, &spawned, false).await;
+        herdr.close_pane(&split.pane_id).await.expect("close");
+        until_end(&hub, &spawned, true).await;
+        trigger.trigger();
+        task.await.expect("stopped");
+    }
 
     #[tokio::test]
     async fn refresh_requests_are_coalesced() {

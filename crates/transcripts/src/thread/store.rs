@@ -48,6 +48,9 @@ pub(super) struct Store {
     /// The last revision stamped on an item; never reset, so revisions
     /// only grow for the thread's lifetime.
     rev: u64,
+    /// User and assistant messages dropped while still in `changed`, so
+    /// before any [`take_changed`](Self::take_changed) reported them.
+    unseen_dropped: u64,
 }
 
 impl Store {
@@ -65,6 +68,12 @@ impl Store {
 
     pub(super) fn truncated(&self) -> bool {
         self.truncated
+    }
+
+    /// User and assistant messages the window dropped before
+    /// [`take_changed`](Self::take_changed) reported them; never reset.
+    pub(super) fn unseen_dropped(&self) -> u64 {
+        self.unseen_dropped
     }
 
     fn index(&self, cursor: ThreadCursor) -> Option<usize> {
@@ -148,6 +157,15 @@ impl Store {
         if drop == 0 {
             return;
         }
+        self.unseen_dropped += self.items[..drop]
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.content,
+                    ThreadContent::User { .. } | ThreadContent::Assistant { .. }
+                ) && self.changed.contains(&item.cursor.0)
+            })
+            .count() as u64;
         self.items.drain(..drop);
         self.bytes = bytes;
         self.base += drop as u64;
@@ -218,6 +236,7 @@ mod tests {
         assert_eq!(store.last_cursor(), ThreadCursor(9));
         assert!(store.truncated());
         assert_eq!(store.get(ThreadCursor(3)), None);
+        assert_eq!(store.unseen_dropped(), 3, "never reported");
         assert_eq!(store.since(ThreadCursor(0)).len(), 6);
         assert_eq!(
             store.take_changed(),
@@ -240,6 +259,39 @@ mod tests {
         store.enforce(&window);
         assert_eq!(store.items().len(), 1, "the newest stays even when over");
         assert_eq!(store.first_cursor(), ThreadCursor(3));
+        assert_eq!(store.unseen_dropped(), 2);
+    }
+
+    #[test]
+    fn counts_only_unreported_messages_as_unseen_drops() {
+        let window = Window {
+            max_items: 4,
+            ..Window::default()
+        };
+        let aside = || ThreadContent::Aside {
+            label: "l".into(),
+            text: "t".into(),
+        };
+        let mut store = Store::default();
+        store.push(TurnIndex(0), None, text(1));
+        store.take_changed();
+        store.push(TurnIndex(0), None, aside());
+        store.push(TurnIndex(0), None, text(1));
+        store.push(TurnIndex(0), None, text(1));
+        store.push(TurnIndex(0), None, text(1));
+        store.enforce(&window);
+        assert_eq!(store.first_cursor(), ThreadCursor(3));
+        assert_eq!(
+            store.unseen_dropped(),
+            0,
+            "a reported message and an aside were dropped"
+        );
+        for _ in 0..2 {
+            store.push(TurnIndex(0), None, text(1));
+        }
+        store.enforce(&window);
+        assert_eq!(store.first_cursor(), ThreadCursor(5));
+        assert_eq!(store.unseen_dropped(), 2);
     }
 
     #[test]

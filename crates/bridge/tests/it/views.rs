@@ -4,6 +4,8 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use transcripts::claude::ClaudeAdapter;
 
 use herdr::{AgentSession, AgentStatus, PaneId};
 use protocol::{AgentEvent, AgentScreen, MAX_SCREEN_LINES, Seq, ThreadContent, ThreadPage};
@@ -61,14 +63,18 @@ async fn claude_fixture() -> ClaudeFixture {
     let cwd = tmp.path().join("repo");
     let projects = tmp.path().join("projects");
     fs::create_dir_all(&cwd).expect("cwd");
-    let project = projects.join(transcripts::project_slug(&cwd));
+    let project = projects.join(transcripts::claude::project_slug(&cwd));
     fs::create_dir_all(&project).expect("project dir");
     let transcript = project.join(format!("{SESSION}.jsonl"));
     append(&transcript, &(user("hello") + &assistant("hi there")));
 
     let herdr = CuttableHerdr::new();
     let bridge = Bridge::start_with(herdr, |settings| {
-        settings.threads.projects_dir = Some(projects);
+        settings.threads.adapters = settings
+            .threads
+            .adapters
+            .clone()
+            .with(Arc::new(ClaudeAdapter::new(projects)));
     })
     .await;
     let pane = start_agent(&bridge.herdr, "worker", "claude", &cwd).await;

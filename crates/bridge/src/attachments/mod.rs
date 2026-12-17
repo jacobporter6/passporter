@@ -78,8 +78,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use protocol::{
-    ATTACHMENT_NAME_HEADER, AttachmentContent, AttachmentId, AttachmentReceipt, FileName,
-    IDEMPOTENCY_KEY_HEADER,
+    ATTACHMENT_NAME_HEADER, AgentKind, AttachmentContent, AttachmentId, AttachmentReceipt,
+    FileName, IDEMPOTENCY_KEY_HEADER,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
@@ -513,14 +513,14 @@ fn unix_ms(at: SystemTime) -> u64 {
 /// The text typed into the agent for a prompt of `text` with `attached`:
 /// one line per attachment, a blank line, then the text (see the module docs
 /// for why Claude gets an `@` mention, and why the text comes last).
-/// `kind` is herdr's agent kind.
-pub(crate) fn prompt_text(text: &str, kind: Option<&str>, attached: &[Attached]) -> String {
+pub(crate) fn prompt_text(text: &str, kind: AgentKind, attached: &[Attached]) -> String {
+    let at_mentions = crate::agents::profile(kind).at_mentions;
     let mut out = String::new();
     for attachment in attached {
         let path = attachment.path.display().to_string();
         // An `@` mention ends at whitespace, so a path with any falls back
         // to the plain form (which Claude reads with its Read tool).
-        let mention = kind == Some("claude") && !path.contains(char::is_whitespace);
+        let mention = at_mentions && !path.contains(char::is_whitespace);
         let at = if mention { "@" } else { "" };
         let what = match attachment.content {
             AttachmentContent::Image { .. } => "image",
@@ -931,21 +931,21 @@ mod tests {
         };
         let one = [attached("/state/attachments/a.jpg")];
         assert_eq!(
-            prompt_text("What is this?", Some("claude"), &one),
+            prompt_text("What is this?", AgentKind::Claude, &one),
             "Attached image: @/state/attachments/a.jpg\n\nWhat is this?"
         );
         assert_eq!(
-            prompt_text("What is this?", Some("codex"), &one),
+            prompt_text("What is this?", AgentKind::Codex, &one),
             "Attached image: /state/attachments/a.jpg\n\nWhat is this?"
         );
-        assert_eq!(prompt_text("plain", Some("claude"), &[]), "plain");
+        assert_eq!(prompt_text("plain", AgentKind::Claude, &[]), "plain");
         let two = [attached("/s/a.jpg"), attached("/my state/b.png")];
         assert_eq!(
-            prompt_text("Compare", Some("claude"), &two),
+            prompt_text("Compare", AgentKind::Claude, &two),
             "Attached image: @/s/a.jpg\nAttached image: /my state/b.png\n\nCompare"
         );
         assert_eq!(
-            prompt_text("x", None, &one),
+            prompt_text("x", AgentKind::Unknown, &one),
             "Attached image: /state/attachments/a.jpg\n\nx"
         );
         let pdf = Attached {
@@ -955,7 +955,7 @@ mod tests {
             ..attached("/s/x--a.pdf")
         };
         assert_eq!(
-            prompt_text("Summarise", Some("claude"), &[pdf]),
+            prompt_text("Summarise", AgentKind::Claude, &[pdf]),
             "Attached file: @/s/x--a.pdf\n\nSummarise"
         );
     }

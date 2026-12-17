@@ -2,10 +2,11 @@
 //! loaded the first time one opens.
 //!
 //! The "New agent" sheet, the Runbooks sheet (with the voice-runbook
-//! confirm), the Settings groups and the link confirm are compiled into
-//! one on-demand module, with its own Leptos runtime, rather than the app,
-//! whose WASM has no room for views opened a few times a day
-//! ([`crate::lazy`]). One module for all four costs one runtime, not four.
+//! confirm), the Settings groups, the link confirm and the search of past
+//! sessions are compiled into one on-demand module, with its own Leptos
+//! runtime, rather than the app, whose WASM has no room for views opened a
+//! few times a day ([`crate::lazy`]). One module for all of them costs one
+//! runtime, not one each.
 //! `extras.js` and `extras_bg.wasm` are in the shell cache, like the rest
 //! of the app.
 //!
@@ -22,7 +23,8 @@
 //!   asks the page through that host.
 //!
 //! Each surface's code lives with its feature: [`crate::spawn`],
-//! [`crate::runbooks`], [`crate::settings`] and [`crate::ui::markdown`].
+//! [`crate::runbooks`], [`crate::settings`], [`crate::ui::markdown`] and
+//! [`crate::history`].
 
 pub mod mount;
 pub mod page;
@@ -42,16 +44,19 @@ pub enum Surface {
     /// it opens ([`crate::commands`]). Drawn by the terminal WASM, not the
     /// extras one ([`Surface::module`]).
     Command,
+    /// The search of past sessions ([`crate::history`]).
+    History,
 }
 
 impl Surface {
     /// Every surface.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::NewAgent,
         Self::Runbooks,
         Self::Settings,
         Self::Link,
         Self::Command,
+        Self::History,
     ];
 
     /// The name the surface crosses the module boundary by.
@@ -63,6 +68,7 @@ impl Surface {
             Self::Settings => "settings",
             Self::Link => "link",
             Self::Command => "command",
+            Self::History => "history",
         }
     }
 
@@ -74,7 +80,9 @@ impl Surface {
     pub const fn module(self) -> &'static str {
         match self {
             Self::Command => "terminal",
-            Self::NewAgent | Self::Runbooks | Self::Settings | Self::Link => "extras",
+            Self::NewAgent | Self::Runbooks | Self::Settings | Self::Link | Self::History => {
+                "extras"
+            }
         }
     }
 
@@ -94,7 +102,7 @@ impl Surface {
     /// filling it: where its loading spinner goes.
     #[must_use]
     pub const fn floats(self) -> bool {
-        !matches!(self, Self::Settings)
+        !matches!(self, Self::Settings | Self::History)
     }
 
     /// What the user calls it, for "… didn't load".
@@ -106,6 +114,7 @@ impl Surface {
             Self::Settings => "Settings",
             Self::Link => "The link",
             Self::Command => "The command",
+            Self::History => "Search",
         }
     }
 }
@@ -155,11 +164,17 @@ pub enum Ask {
     PushDisable,
     /// Sets the device preference named `a` to `b` (a boolean).
     SetPref,
+    /// The search of past sessions is now for `a`: the URL keeps it, so
+    /// Back from a session returns to it.
+    Searched,
+    /// The running agent that has the session with id `a`, when the agent
+    /// list has it: its id (a string), or `undefined`.
+    LiveAgent,
 }
 
 impl Ask {
     /// Every ask.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::Token,
         Self::Unauthorized,
         Self::Toast,
@@ -175,6 +190,8 @@ impl Ask {
         Self::PushEnable,
         Self::PushDisable,
         Self::SetPref,
+        Self::Searched,
+        Self::LiveAgent,
     ];
 
     /// The name it crosses the module boundary by.
@@ -196,6 +213,8 @@ impl Ask {
             Self::PushEnable => "push-enable",
             Self::PushDisable => "push-disable",
             Self::SetPref => "set-pref",
+            Self::Searched => "searched",
+            Self::LiveAgent => "live-agent",
         }
     }
 
@@ -227,5 +246,6 @@ mod tests {
         assert_eq!(Surface::named("nope"), None);
         assert_eq!(Surface::Command.module(), "terminal");
         assert_eq!(Surface::Link.module(), "extras");
+        assert_eq!(Surface::History.module(), "extras");
     }
 }

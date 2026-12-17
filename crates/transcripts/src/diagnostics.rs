@@ -130,6 +130,13 @@ impl Diagnostics {
         bump_by(&mut self.skipped, reason, 1);
     }
 
+    /// Records `n` skips for `reason`; nothing when `n` is zero.
+    pub(crate) fn skip_n(&mut self, reason: &str, n: u64) {
+        if n > 0 {
+            bump_by(&mut self.skipped, reason, n);
+        }
+    }
+
     /// Records how a user-role record was classified, e.g.
     /// `prompt (by origin)`.
     pub(crate) fn said(&mut self, key: &str) {

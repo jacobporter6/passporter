@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use transcripts::claude::ClaudeAdapter;
 
 use bridge::tldr::{DynSummarizer, SharedSummarizer};
 use herdr::{AgentSession, AgentStatus, Herdr, PaneId};
@@ -99,13 +100,17 @@ impl Fixture {
         let cwd = tmp.path().join("repo");
         let projects = tmp.path().join("projects");
         fs::create_dir_all(&cwd).expect("cwd");
-        let project = projects.join(transcripts::project_slug(&cwd));
+        let project = projects.join(transcripts::claude::project_slug(&cwd));
         fs::create_dir_all(&project).expect("project dir");
         let transcript = project.join(format!("{SESSION}.jsonl"));
         append(&transcript, transcript_text);
 
         let bridge = Bridge::start_with(CuttableHerdr::new(), |settings| {
-            settings.threads.projects_dir = Some(projects);
+            settings.threads.adapters = settings
+                .threads
+                .adapters
+                .clone()
+                .with(Arc::new(ClaudeAdapter::new(projects)));
             settings.tldr.summarizer = fake.map(|fake| SharedSummarizer::new(fake));
             adjust(settings);
         })

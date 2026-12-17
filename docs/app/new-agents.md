@@ -1,9 +1,11 @@
 ---
-description: Starting a Claude Code or Codex agent from the phone, in a project folder the bridge allowlists, with an optional first prompt.
+description: Starting a Claude Code or Codex agent from the phone, in a project folder the bridge allowlists, with an optional first prompt, and ending it again.
 sidebar:
   order: 7
 sources:
   - crates/web/src/spawn/mod.rs
+  - crates/web/src/agent/end.rs
+  - crates/bridge/src/spawn/end/mod.rs
   - crates/bridge/src/spawn/mod.rs
   - crates/bridge/src/spawn/projects.rs
   - crates/bridge/src/config.rs
@@ -36,6 +38,24 @@ sending it again.
 A start that takes longer than about two minutes answers "still starting".
 The phone keeps the request, even if you close the sheet, and tapping Start
 again repeats it with the same request id: it never starts a second agent.
+
+## Ending an agent
+
+An agent the phone started (here, or by [resuming a past
+session](history.md)) has **End** in its header. It closes the agent's tab
+in herdr. While the agent is working or waiting on a dialog, the phone asks
+first; if it changed since you looked, the phone asks again on what it is
+now. End is sent at once, never queued: an end that arrived late could
+close a tab you had gone back to.
+
+Only the bridge's own agents can be ended: named `pp-…` by the bridge, in
+its spawn workspace, and alone in their tab. If you split that tab in herdr,
+the phone leaves it to you. Agents you started yourself never show End.
+Every end is in the audit log before the tab closes.
+
+With `reap_after_secs` set, the bridge also ends its own agents once they
+have sat idle or done for that long
+([History index and idle agents](../operations/history.md#ending-idle-agents-spawn-reap_after_secs)).
 
 ## What happens on the dev machine
 
@@ -75,6 +95,7 @@ projects_root = "/home/you/git"      # every git repo directly in here
 # create_projects = true             # offer "New project…" (empty, Rust or Python, in projects_root)
 # workspace = "passporter"           # default; the herdr workspace (by label)
 # kinds = ["claude", "codex"]        # default
+# reap_after_secs = 86400           # end its idle agents after a day (default never)
 ```
 
 Then `systemctl --user restart passporter-bridge`. Names are short lowercase

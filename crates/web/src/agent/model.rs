@@ -44,7 +44,9 @@ pub struct ThreadModel {
     epoch: Option<ThreadEpoch>,
     items: BTreeMap<ThreadCursor, ThreadItem>,
     resume: ThreadCursor,
-    truncated: bool,
+    /// Where the bridge's kept history starts, once it said it dropped
+    /// older items.
+    truncated_before: Option<ThreadCursor>,
     /// The bridge matched the transcript by folder (as of the last page).
     inferred: bool,
     /// Headlines of turns.
@@ -52,6 +54,9 @@ pub struct ThreadModel {
     /// Bumped whenever `headlines` changes (never reset), so a view can
     /// track them without comparing the map.
     headlines_rev: u64,
+    /// Bumped whenever anything held may have changed (never reset), so a
+    /// view can tell this thread changed without comparing it.
+    rev: u64,
     /// `headline_ready` events that arrived before the first page, applied
     /// with it (the page may have been read before they were made).
     early: Vec<TurnHeadline>,
@@ -87,7 +92,14 @@ impl ThreadModel {
     /// Whether the bridge dropped older history.
     #[must_use]
     pub const fn truncated(&self) -> bool {
-        self.truncated
+        self.truncated_before.is_some()
+    }
+
+    /// The first cursor the bridge still keeps, once it dropped older
+    /// history (the latest page's word on it).
+    #[must_use]
+    pub const fn truncated_before(&self) -> Option<ThreadCursor> {
+        self.truncated_before
     }
 
     /// Whether the bridge matched the transcript by the agent's folder
@@ -114,6 +126,13 @@ impl ThreadModel {
         self.headlines_rev
     }
 
+    /// Changes whenever anything held does (and sometimes when nothing
+    /// did): a cheap stamp to track one thread by.
+    #[must_use]
+    pub const fn rev(&self) -> u64 {
+        self.rev
+    }
+
     /// Number of items held.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -129,6 +148,7 @@ impl ThreadModel {
     /// Applies the response to a fetch made with `since` (`None` = from the
     /// start).
     pub fn apply_page(&mut self, page: ThreadPage, since: Option<ThreadCursor>) -> Sync {
+        self.rev = self.rev.wrapping_add(1);
         let from_start = since.is_none_or(|c| c == ThreadCursor(0));
         let early = core::mem::take(&mut self.early);
         if self.epoch.as_ref() != Some(&page.epoch) {
@@ -140,7 +160,7 @@ impl ThreadModel {
             }
         }
         if page.truncated_before.is_some() {
-            self.truncated = true;
+            self.truncated_before = page.truncated_before;
         }
         self.inferred = page.inferred;
         // A page from the start carries the bridge's recent set; a later
@@ -181,6 +201,7 @@ impl ThreadModel {
         items: Vec<ThreadItem>,
         resume: ThreadCursor,
     ) -> Sync {
+        self.rev = self.rev.wrapping_add(1);
         match &self.epoch {
             None => Sync::Ignored,
             Some(current) if current != epoch => {
@@ -198,6 +219,7 @@ impl ThreadModel {
     /// Applies a live `headline_ready` event. Before the first page it is
     /// kept and applied with that page.
     pub fn apply_headline(&mut self, headline: TurnHeadline) {
+        self.rev = self.rev.wrapping_add(1);
         if self.is_loaded() {
             self.set_headline(headline);
         } else if self.early.len() < MAX_EARLY_HEADLINES {
@@ -222,12 +244,13 @@ impl ThreadModel {
         }
     }
 
-    /// Drops everything (keeping the headline revision moving), starting
+    /// Drops everything (keeping the revisions moving), starting
     /// over in `epoch` (`None`: unloaded, to be fetched again).
     fn reset(&mut self, epoch: Option<ThreadEpoch>) {
         *self = Self {
             epoch,
             headlines_rev: self.headlines_rev.wrapping_add(1),
+            rev: self.rev.wrapping_add(1),
             ..Self::default()
         };
     }
@@ -384,6 +407,10 @@ mod tests {
         first.truncated_before = Some(ThreadCursor(3));
         assert_eq!(model.apply_page(first, None), Sync::Merged { more: true });
         assert!(model.truncated());
+        assert_eq!(model.truncated_before(), Some(ThreadCursor(3)));
+        // A later page that says nothing of it keeps it.
+        model.apply_page(page("a", vec![], 3), Some(ThreadCursor(3)));
+        assert_eq!(model.truncated_before(), Some(ThreadCursor(3)));
     }
 
     #[test]
@@ -509,6 +536,40 @@ mod tests {
 
     fn headline_of(model: &ThreadModel, turn: TurnIndex) -> Option<&str> {
         model.headlines().get(&turn).map(|h| h.text.as_str())
+    }
+
+    #[test]
+    fn rev_moves_with_every_change() {
+        let mut model = ThreadModel::default();
+        let mut last = model.rev();
+        let mut moved = |model: &ThreadModel, what: &str| {
+            assert_ne!(model.rev(), last, "{what}");
+            last = model.rev();
+        };
+        model.apply_page(
+            page(
+                "a",
+                vec![tool(1, 1, ToolStatus::Running), text(2, 2, "x")],
+                1,
+            ),
+            None,
+        );
+        moved(&model, "a page");
+        // An item above the last one finishes: the resume cursor stays put.
+        model.apply_event(
+            &epoch("a"),
+            vec![tool(1, 3, ToolStatus::Ok)],
+            ThreadCursor(1),
+        );
+        moved(&model, "an earlier item updated");
+        model.apply_headline(TurnHeadline {
+            turn: TurnIndex(1),
+            text: "Listing.".into(),
+            provisional: false,
+        });
+        moved(&model, "a headline");
+        model.apply_event(&epoch("b"), Vec::new(), ThreadCursor(0));
+        moved(&model, "a reset");
     }
 
     #[test]

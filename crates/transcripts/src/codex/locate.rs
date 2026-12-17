@@ -7,8 +7,8 @@
 //! read here (it holds credentials).
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read};
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -16,13 +16,16 @@ use std::time::{Duration, Instant, SystemTime};
 use protocol::Timestamp;
 use serde::Deserialize;
 
-use crate::error::{Error, Result};
-use crate::locate::Throttle;
+use crate::error::Result;
+use crate::fs::{list_dir, open_regular};
 use crate::session::SessionId;
+use crate::throttle::Throttle;
 use crate::time::parse_rfc3339;
 
-/// Most day directories searched, newest first. A session older than this
-/// is not found (one resumed weeks later writes to its original file).
+/// Most day directories searched for a session herdr names, newest first.
+/// A session older than this is not found that way (one resumed weeks
+/// later writes to its original file); one the bridge resumed is searched
+/// for at any age ([`CodexSession::Resumed`]).
 const MAX_DAYS: usize = 31;
 
 /// Most rollout files whose first line is read in one search by cwd. The
@@ -40,10 +43,14 @@ const MAX_META_LINE: u64 = 1024 * 1024;
 
 /// Which session to look for.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CodexSession {
+pub(crate) enum CodexSession {
     /// The session with this id (herdr's `agent_session`), wherever it was
     /// started.
     Id(SessionId),
+    /// The session with this id that the agent was started to resume
+    /// (herdr names none): Codex appends to the original rollout, so it is
+    /// searched for in every day directory, however old.
+    Resumed(SessionId),
     /// A session in a working directory, for an agent herdr reports
     /// without a session id: with `not_before`, the **earliest** started
     /// at or after it (the agent's own first session, not one another pane
@@ -61,7 +68,7 @@ pub enum CodexSession {
 /// each rollout's `session_meta` (shared by every search, so N agents
 /// looking by cwd read each file once between them).
 #[derive(Debug)]
-pub struct CodexLocator {
+pub(crate) struct CodexLocator {
     sessions: PathBuf,
     peeked: Mutex<HashMap<PathBuf, Peeked>>,
 }
@@ -81,7 +88,7 @@ enum Peeked {
 impl CodexLocator {
     /// A locator over an explicit sessions directory (e.g. a test fixture).
     #[must_use]
-    pub fn new(sessions_dir: impl Into<PathBuf>) -> Self {
+    pub(crate) fn new(sessions_dir: impl Into<PathBuf>) -> Self {
         Self {
             sessions: sessions_dir.into(),
             peeked: Mutex::new(HashMap::new()),
@@ -90,27 +97,29 @@ impl CodexLocator {
 
     /// The sessions directory Codex itself uses: `$CODEX_HOME/sessions`,
     /// else `$HOME/.codex/sessions`.
-    pub fn from_env() -> Result<Self> {
-        crate::locate::config_dir("CODEX_HOME", ".codex", "sessions").map(Self::new)
+    pub(crate) fn from_env() -> Result<Self> {
+        crate::fs::config_dir("CODEX_HOME", ".codex", "sessions").map(Self::new)
     }
 
     /// The sessions directory this locator searches.
     #[must_use]
-    pub fn sessions_dir(&self) -> &Path {
+    pub(crate) fn sessions_dir(&self) -> &Path {
         &self.sessions
     }
 
     /// The rollout of `session`, if one exists in the last [`MAX_DAYS`] day
-    /// directories. A search by id only lists directories; a search by cwd
+    /// directories (in any, for a resumed one). A search by id only lists
+    /// directories; a search by cwd
     /// also reads the first line of up to [`MAX_PEEKS`] rollouts not read
     /// before, newest first, and finds nothing while more remain to be
     /// read (the next search carries on). Symlinks are never followed.
-    pub fn find(&self, session: &CodexSession) -> Result<Option<PathBuf>> {
+    pub(crate) fn find(&self, session: &CodexSession) -> Result<Option<PathBuf>> {
         let (cwd, not_before) = match session {
-            CodexSession::Id(id) => return self.search_id(id),
+            CodexSession::Id(id) => return self.search_id(id, MAX_DAYS),
+            CodexSession::Resumed(id) => return self.search_id(id, usize::MAX),
             CodexSession::LatestIn { cwd, not_before } => (cwd, *not_before),
         };
-        crate::folder::check_cwd(cwd)?;
+        crate::fs::check_cwd(cwd)?;
         // List first (directories only, cheap), so the cache can forget
         // rollouts that aged out or were deleted on every search.
         let mut listed = Vec::new();
@@ -189,13 +198,14 @@ impl CodexLocator {
     /// The session a rollout's file name carries, if it is one of Codex's
     /// (`rollout-<start>-<uuid>.jsonl`).
     #[must_use]
-    pub fn session_of(rollout: &Path) -> Option<SessionId> {
+    pub(crate) fn session_of(rollout: &Path) -> Option<SessionId> {
         rollout_session(rollout).and_then(|id| SessionId::new(id).ok())
     }
 
-    /// The newest rollout named for session `id`.
-    fn search_id(&self, id: &SessionId) -> Result<Option<PathBuf>> {
-        for day in self.days()? {
+    /// The newest rollout named for session `id`, in the newest `max_days`
+    /// day directories.
+    fn search_id(&self, id: &SessionId, max_days: usize) -> Result<Option<PathBuf>> {
+        for day in self.days_upto(max_days)? {
             if let Some(path) = rollouts(&day)?
                 .into_iter()
                 .find(|path| rollout_session(path) == Some(id.as_str()))
@@ -208,18 +218,42 @@ impl CodexLocator {
 
     /// The `YYYY/MM/DD` directories, newest first, at most [`MAX_DAYS`].
     fn days(&self) -> Result<Vec<PathBuf>> {
+        self.days_upto(MAX_DAYS)
+    }
+
+    /// The `YYYY/MM/DD` directories, newest first, at most `max`. Any
+    /// directory that cannot be listed fails the search: a session it
+    /// hides could be the one looked for.
+    fn days_upto(&self, max: usize) -> Result<Vec<PathBuf>> {
         let mut days = Vec::new();
         for year in numbered_dirs(&self.sessions, 4)? {
             for month in numbered_dirs(&year, 2)? {
                 for day in numbered_dirs(&month, 2)? {
                     days.push(day);
-                    if days.len() >= MAX_DAYS {
+                    if days.len() >= max {
                         return Ok(days);
                     }
                 }
             }
         }
         Ok(days)
+    }
+
+    /// The rollouts in every `YYYY/MM/DD` directory, however old, newest
+    /// first. Only a sessions directory that cannot be listed fails: a
+    /// year, month or day directory that cannot be listed costs only its
+    /// own rollouts.
+    pub(super) fn all_rollouts(&self) -> Result<Vec<PathBuf>> {
+        let below = |dir: &Path, width| numbered_dirs(dir, width).unwrap_or_default();
+        let mut found = Vec::new();
+        for year in numbered_dirs(&self.sessions, 4)? {
+            for month in below(&year, 2) {
+                for day in below(&month, 2) {
+                    found.extend(rollouts(&day).unwrap_or_default());
+                }
+            }
+        }
+        Ok(found)
     }
 }
 
@@ -257,16 +291,9 @@ fn rollouts(dir: &Path) -> Result<Vec<PathBuf>> {
 /// The entries of `dir` as (UTF-8 name, type without following symlinks,
 /// path); a missing `dir` is empty, entries with other names are skipped.
 fn entries(dir: &Path) -> Result<impl Iterator<Item = (String, fs::FileType, PathBuf)>> {
-    let listing = match fs::read_dir(dir) {
-        Ok(listing) => Some(listing),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(Error::io("listing", dir, err)),
-    };
-    Ok(listing.into_iter().flatten().filter_map(|entry| {
-        let entry = entry.ok()?;
-        let name = entry.file_name().into_string().ok()?;
-        let kind = entry.file_type().ok()?;
-        Some((name, kind, entry.path()))
+    Ok(list_dir(dir)?.into_iter().filter_map(|(path, kind)| {
+        let name = path.file_name()?.to_str()?.to_owned();
+        Some((name, kind, path))
     }))
 }
 
@@ -296,14 +323,21 @@ fn name_time(path: &Path) -> Option<Timestamp> {
 
 /// What a rollout's `session_meta` first line says about it.
 #[derive(Debug, Clone)]
-struct Meta {
-    cwd: String,
+pub(super) struct Meta {
+    /// The session's working directory, as recorded (unchecked).
+    pub(super) cwd: String,
     /// When the session started (`payload.timestamp`, else the record's).
-    started: Option<Timestamp>,
+    pub(super) started: Option<Timestamp>,
+    /// The session id it records (`payload.id`), if any.
+    pub(super) id: Option<String>,
+    /// Whether it is a subagent's rollout: `payload.source` names a
+    /// subagent (`{"subagent": …}`) rather than a front end (`"cli"`,
+    /// `"vscode"`, `"exec"`, …).
+    pub(super) subagent: bool,
 }
 
 /// What a rollout's first line turned out to be.
-enum Peek {
+pub(super) enum Peek {
     /// A `session_meta` record.
     Meta(Meta),
     /// A complete line (or one past [`MAX_META_LINE`]) that is not one:
@@ -315,7 +349,7 @@ enum Peek {
 }
 
 /// The first line of a rollout, read up to [`MAX_META_LINE`].
-fn read_meta(path: &Path) -> Peek {
+pub(super) fn read_meta(path: &Path) -> Peek {
     #[derive(Deserialize)]
     struct Line {
         #[serde(rename = "type")]
@@ -329,8 +363,15 @@ fn read_meta(path: &Path) -> Peek {
         cwd: String,
         #[serde(default)]
         timestamp: Option<String>,
+        #[serde(default)]
+        id: Option<String>,
+        /// What started the session: a string for a front end, an object
+        /// for a subagent; any shape parses.
+        #[serde(default)]
+        source: Option<serde_json::Value>,
     }
-    let Ok(file) = File::open(path) else {
+    // Never follows a symlink nor waits on a FIFO put in a rollout's place.
+    let Ok((file, _)) = open_regular(path) else {
         return Peek::Unfinished;
     };
     let mut first = Vec::new();
@@ -356,20 +397,26 @@ fn read_meta(path: &Path) -> Peek {
         .as_deref()
         .or(line.timestamp.as_deref())
         .and_then(parse_rfc3339);
+    let subagent = line
+        .payload
+        .source
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|source| source.contains_key("subagent"));
     Peek::Meta(Meta {
         cwd: line.payload.cwd,
         started,
+        id: line.payload.id,
+        subagent,
     })
 }
 
 /// Polls for one session's rollout while it may not exist yet, searching
 /// at most once per interval, and keeps it once found. A rollout found by
-/// cwd ([`CodexSession::LatestIn`]) is given up only once it has stopped
-/// growing and a session started in the same cwd after its last write:
-/// what `/new` or a restart in the same pane leaves behind. It never
-/// switches to a session that ran alongside it.
+/// cwd ([`CodexSession::LatestIn`]) is replaced by the rules stated on
+/// [`CodexAdapter`](super::CodexAdapter).
 #[derive(Debug, Clone)]
-pub struct CodexLookup {
+pub(crate) struct CodexLookup {
     session: CodexSession,
     throttle: Throttle,
     found: Option<Found>,
@@ -401,7 +448,7 @@ impl CodexLookup {
     /// Looks for `session`, searching at most every
     /// [`DEFAULT_SCAN_INTERVAL`](crate::DEFAULT_SCAN_INTERVAL).
     #[must_use]
-    pub fn new(session: CodexSession) -> Self {
+    pub(crate) fn new(session: CodexSession) -> Self {
         Self {
             session,
             throttle: Throttle::default(),
@@ -411,14 +458,14 @@ impl CodexLookup {
 
     /// Overrides the minimum time between searches.
     #[must_use]
-    pub fn with_interval(mut self, interval: Duration) -> Self {
+    pub(crate) fn with_interval(mut self, interval: Duration) -> Self {
         self.throttle.set_interval(interval);
         self
     }
 
     /// The rollout held, searching first if a search is due. `now` is
     /// passed in so callers control throttling.
-    pub fn poll(&mut self, locator: &CodexLocator, now: Instant) -> Result<Option<PathBuf>> {
+    pub(crate) fn poll(&mut self, locator: &CodexLocator, now: Instant) -> Result<Option<PathBuf>> {
         if self.throttle.due(now) {
             self.found = self.search(locator)?;
         }
@@ -463,7 +510,10 @@ fn timestamp(at: SystemTime) -> Timestamp {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+
     use super::*;
+    use crate::error::Error;
 
     const A: &str = "01a1bb68-3fa5-78d3-9809-5887b47e4fcc";
     const B: &str = "01a1bb6f-45a9-7332-adc0-fd8600af2b96";
@@ -679,6 +729,49 @@ mod tests {
         // Unchanged since: skipped without a read, so the budget reaches
         // the older match.
         assert_eq!(locator.find(&latest).expect("second"), Some(target));
+    }
+
+    #[test]
+    fn a_fifo_or_symlink_rollout_is_never_read() {
+        use crate::fs::tests::{mkfifo, promptly};
+
+        let root = tempfile::tempdir().expect("temp dir");
+        let real = rollout(root.path(), "elsewhere", "2026-11-08T13-00-00", A, "/w");
+        let link = root.path().join("link.jsonl");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert!(matches!(read_meta(&link), Peek::Unfinished));
+        let fifo = root.path().join("fifo.jsonl");
+        mkfifo(&fifo);
+        assert!(matches!(
+            promptly(move || read_meta(&fifo)),
+            Peek::Unfinished
+        ));
+        assert!(matches!(read_meta(&real), Peek::Meta(_)));
+    }
+
+    #[test]
+    fn subagent_rollouts_are_told_apart_by_their_source() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let path = root.path().join("r.jsonl");
+        let subagent = |source: serde_json::Value| {
+            let meta = serde_json::json!({
+                "type": "session_meta",
+                "payload": {"id": A, "cwd": "/w", "source": source},
+            });
+            fs::write(&path, format!("{meta}\n")).expect("write");
+            match read_meta(&path) {
+                Peek::Meta(meta) => meta.subagent,
+                _ => panic!("not a session_meta"),
+            }
+        };
+        assert!(subagent(serde_json::json!({"subagent": "review"})));
+        assert!(subagent(
+            serde_json::json!({"subagent": {"thread_spawn": {"depth": 1}}})
+        ));
+        assert!(!subagent(serde_json::json!("cli")));
+        assert!(!subagent(serde_json::json!("vscode")));
+        assert!(!subagent(serde_json::json!({"other": 1})));
+        assert!(!subagent(serde_json::Value::Null));
     }
 
     #[test]

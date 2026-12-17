@@ -32,7 +32,10 @@ pub(crate) async fn current_agent(
 }
 
 /// `?since=<cursor>&limit=<n>`; both optional, anything else is a 400.
-fn thread_query(query: Option<&str>) -> Result<(ThreadCursor, Option<usize>), StatusCode> {
+/// Shared with the read-only threads of past sessions.
+pub(crate) fn thread_query(
+    query: Option<&str>,
+) -> Result<(ThreadCursor, Option<usize>), StatusCode> {
     let mut since = ThreadCursor(0);
     let mut limit = None;
     for pair in query::pairs(query) {
@@ -61,7 +64,7 @@ pub(crate) async fn thread(
         Ok(found) => found,
         Err(status) => return status.into_response(),
     };
-    let mut page = match ThreadSource::for_agent(id.clone(), &agent) {
+    let mut page = match ThreadSource::for_agent(id.clone(), &agent, state.threads.adapters()) {
         Some(source) => state.threads.page(source, since, limit).await,
         None => state.threads.empty_page(),
     };

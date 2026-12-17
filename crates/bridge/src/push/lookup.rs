@@ -42,6 +42,7 @@ impl<H: Herdr + 'static> PlacementLookup for HerdrLookup<H> {
             Ok(Placement {
                 workspace,
                 name: agent.name.map(|name| name.as_str().to_owned()),
+                workspace_id: agent.workspace_id,
             })
         })
     }
@@ -60,11 +61,17 @@ mod tests {
         let pane = herdr.add_agent("impl-t1", "claude", AgentStatus::Working);
         let lookup = HerdrLookup(Arc::clone(&herdr));
         let pane = protocol::PaneId::new(pane.as_str()).expect("pane");
+        let found = lookup.placement(&pane).await.expect("found");
+        let agent = herdr
+            .agent(&Target::Pane(herdr::PaneId::new(pane.as_str())))
+            .await
+            .expect("agent");
         assert_eq!(
-            lookup.placement(&pane).await.expect("found"),
+            found,
             Placement {
                 workspace: Some("impl-t1".to_owned()),
                 name: Some("impl-t1".to_owned()),
+                workspace_id: agent.workspace_id,
             }
         );
 

@@ -1,6 +1,6 @@
 [package]
 name = "transcripts"
-description = "Locates, tails and normalizes Claude Code and Codex session transcripts into protocol thread items."
+description = "Agent session transcripts as protocol threads: one module per agent kind behind an adapter, over a neutral tail-and-normalize core."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true

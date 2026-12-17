@@ -1,9 +1,9 @@
 //! Client-side navigation over [`AppRoute`].
 //!
-//! The app has four screens and one path parameter, already parsed by
+//! The app has a handful of screens and parameters, already parsed by
 //! [`AppRoute::parse`], so it routes itself instead of using a general
 //! router (whose matching machinery cost about 50 KB of WASM): the current
-//! path lives in a signal that follows the History API, and clicks on
+//! URL lives in a signal that follows the History API, and clicks on
 //! same-origin links become in-app navigations.
 
 use leptos::prelude::*;
@@ -16,9 +16,9 @@ use crate::routes::AppRoute;
 /// with [`use_nav`].
 #[derive(Debug, Clone, Copy)]
 pub struct Nav {
-    /// `location.pathname`.
-    path: RwSignal<String>,
-    /// The screen at that path; `None` for an unknown path.
+    /// `location`'s path, query and fragment.
+    url: RwSignal<String>,
+    /// The screen at that URL; `None` for an unknown path.
     route: Memo<Option<AppRoute>>,
 }
 
@@ -43,6 +43,20 @@ impl Nav {
         self.go_to(&route.href(), history);
     }
 
+    /// Replaces the current entry with `route` without scrolling, for a
+    /// URL that follows what the screen already shows (a search's query).
+    pub fn amend(self, route: &AppRoute) {
+        let Some(Ok(session)) = web_sys::window().map(|w| w.history()) else {
+            return;
+        };
+        if session
+            .replace_state_with_url(&JsValue::NULL, "", Some(&route.href()))
+            .is_ok()
+        {
+            self.sync();
+        }
+    }
+
     /// Goes to `url`, a same-origin path (with any query and fragment),
     /// and scrolls to the top.
     fn go_to(self, url: &str, history: History) {
@@ -65,9 +79,10 @@ impl Nav {
         }
     }
 
-    /// Reads the path back from `location`.
+    /// Reads the URL back from `location`.
     fn sync(self) {
-        self.path.set(current_path());
+        self.url
+            .set(current_url().unwrap_or_else(|| "/".to_owned()));
     }
 }
 
@@ -75,9 +90,9 @@ impl Nav {
 /// Back and Forward, routes clicks on in-app links through it, and provides
 /// it as context. App-lifetime: the listeners are never removed.
 pub fn provide() -> Nav {
-    let path = RwSignal::new(current_path());
-    let route = Memo::new(move |_| path.with(|p| AppRoute::parse(p)));
-    let nav = Nav { path, route };
+    let url = RwSignal::new(current_url().unwrap_or_else(|| "/".to_owned()));
+    let route = Memo::new(move |_| url.with(|u| AppRoute::parse(u)));
+    let nav = Nav { url, route };
     provide_context(nav);
     let _ = window_event_listener(leptos::ev::popstate, move |_| nav.sync());
     let _ = window_event_listener(leptos::ev::click, move |ev| follow_link(nav, &ev));
@@ -99,12 +114,6 @@ fn current_url() -> Option<String> {
     let location = web_sys::window()?.location();
     let (path, search, hash) = (location.pathname(), location.search(), location.hash());
     Some(format!("{}{}{}", path.ok()?, search.ok()?, hash.ok()?))
-}
-
-fn current_path() -> String {
-    web_sys::window()
-        .and_then(|w| w.location().pathname().ok())
-        .unwrap_or_else(|| "/".to_owned())
 }
 
 /// Turns a click on a same-origin link into an in-app navigation: a plain

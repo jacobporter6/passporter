@@ -31,9 +31,13 @@ pub enum Error {
         path: PathBuf,
     },
 
-    /// Neither `CLAUDE_CONFIG_DIR` nor `HOME` is set.
-    #[error("cannot find Claude's config dir: neither CLAUDE_CONFIG_DIR nor HOME is set")]
-    NoConfigDir,
+    /// Neither the agent's config variable (`CLAUDE_CONFIG_DIR`,
+    /// `CODEX_HOME`) nor `HOME` is set.
+    #[error("cannot find the agent's config dir: neither {var} nor HOME is set")]
+    NoConfigDir {
+        /// The variable looked for first, e.g. `CODEX_HOME`.
+        var: &'static str,
+    },
 
     /// The transcript path names something other than a regular file (a
     /// directory, FIFO or device). Symlinks fail earlier, at open.
@@ -61,6 +65,20 @@ impl Error {
             action,
             path: path.into(),
             source,
+        }
+    }
+
+    /// Whether opening a path failed because it names no regular file:
+    /// it is missing, a symlink (refused by `O_NOFOLLOW`) or something
+    /// else, such as a FIFO or a directory.
+    pub(crate) fn is_no_regular_file(&self) -> bool {
+        match self {
+            Self::NotRegular { .. } => true,
+            Self::Io { source, .. } => {
+                source.kind() == io::ErrorKind::NotFound
+                    || source.raw_os_error() == Some(libc::ELOOP)
+            }
+            _ => false,
         }
     }
 }

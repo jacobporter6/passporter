@@ -4,6 +4,8 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::agent::AgentPage;
+use crate::history::HistoryPage;
+use crate::history::view::HistorySessionPage;
 use crate::live::{self, Live};
 use crate::nav::{self, Nav};
 use crate::outbox::OutboxService;
@@ -78,6 +80,8 @@ enum Page {
     Agent,
     Pair,
     Settings,
+    History,
+    HistorySession,
     NotFound,
 }
 
@@ -91,6 +95,8 @@ fn Screens(nav: Nav) -> impl IntoView {
             Some(AppRoute::Agent(_)) => Page::Agent,
             Some(AppRoute::Pair) => Page::Pair,
             Some(AppRoute::Settings) => Page::Settings,
+            Some(AppRoute::History { .. }) => Page::History,
+            Some(AppRoute::HistorySession(..)) => Page::HistorySession,
             None => Page::NotFound,
         })
     });
@@ -99,6 +105,8 @@ fn Screens(nav: Nav) -> impl IntoView {
         Page::Agent => view! { <AgentPage /> }.into_any(),
         Page::Pair => view! { <PairPage /> }.into_any(),
         Page::Settings => view! { <SettingsPage /> }.into_any(),
+        Page::History => view! { <HistoryPage /> }.into_any(),
+        Page::HistorySession => view! { <HistorySessionPage /> }.into_any(),
         Page::NotFound => view! { <NotFound /> }.into_any(),
     }
 }

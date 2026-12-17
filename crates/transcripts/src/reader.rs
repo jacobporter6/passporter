@@ -7,7 +7,7 @@ use protocol::ThreadCursor;
 use crate::error::Result;
 use crate::render::Limits;
 use crate::tail::{LineSink, Tailer};
-use crate::thread::{Format, Scope, Thread, Window};
+use crate::thread::{Thread, Window};
 
 /// Follows one transcript file and keeps its normalized [`Thread`] current.
 ///
@@ -35,12 +35,14 @@ pub struct Refresh {
 }
 
 impl TranscriptReader {
-    /// A reader for the transcript at `path` (which may not exist yet).
+    /// A reader for the transcript at `path` (which may not exist yet),
+    /// feeding `thread` (e.g. [`claude::thread`](crate::claude::thread) or
+    /// [`AgentAdapter::thread`](crate::AgentAdapter::thread)).
     #[must_use]
-    pub fn new(path: impl Into<PathBuf>, scope: Scope) -> Self {
+    pub fn with_thread(path: impl Into<PathBuf>, thread: Thread) -> Self {
         Self {
             tailer: Tailer::new(path),
-            thread: Thread::new(scope),
+            thread,
             reset_unreported: false,
         }
     }
@@ -49,13 +51,6 @@ impl TranscriptReader {
     #[must_use]
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.thread = self.thread.with_limits(limits);
-        self
-    }
-
-    /// Reads the file as `format` (Claude Code by default).
-    #[must_use]
-    pub fn with_format(mut self, format: Format) -> Self {
-        self.thread = self.thread.with_format(format);
         self
     }
 
@@ -136,6 +131,7 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::thread::Scope;
 
     #[test]
     fn a_failed_refresh_loses_no_changes() {
@@ -146,7 +142,7 @@ mod tests {
             "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n",
         )
         .expect("write");
-        let mut reader = TranscriptReader::new(&path, Scope::Main);
+        let mut reader = TranscriptReader::with_thread(&path, crate::claude::thread(Scope::Main));
         // Ingest without draining, as a poll that failed after some lines would.
         let mut sink = Sink {
             thread: &mut reader.thread,

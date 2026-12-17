@@ -7,6 +7,8 @@ sources:
   - crates/web/README.md
   - crates/web/Trunk.toml
   - crates/web/public/sw.js
+  - crates/web/src/history/mod.rs
+  - crates/web/src/agent/end.rs
 ---
 
 # Web app
@@ -29,7 +31,7 @@ just web-serve    # serve on 127.0.0.1:8080 with the production CSP
 flowchart TB
   subgraph page["Page · main WASM"]
     routes["routes · nav<br/>typed route table"]
-    screens["triage · agent<br/>settings · pair"]
+    screens["triage · agent<br/>history view<br/>settings · pair"]
     live["live<br/>stream · agent list"]
     api["api<br/>typed client"]
     outbox["outbox<br/>state machine"]
@@ -60,7 +62,28 @@ flowchart TB
 - **On-demand modules.** Code a screen needs rarely (dictation, pairing,
   the sheets and Settings, the terminal-mode confirm, the push wake) is
   split into separate WASM modules loaded on first use, keeping the main
-  bundle under its budget: 404 KiB gzipped, enforced by `just gate`.
+  bundle under its budget: 428 KiB gzipped, enforced by `just gate`.
+
+## Past sessions and End
+
+- **Search** (`/history?q=`) is a page whose search box and hits are drawn
+  by the extras module (`Surface::History`), so its code stays out of the
+  main bundle. A snippet is split by its marks into plain text spans, never
+  read as Markdown or HTML.
+- **The read-only view** (`/history/:kind/:id#c:cursor`) is in the main
+  app: a static host around `ThreadBody`, the thread renderer the live agent
+  screen uses, opened at a cursor (`start_at`). It has its own thread
+  model, pages older and later as you scroll, and no stream, reply bar or
+  TL;DR.
+- **Resume** sends only the session (`SessionRef`) through the extras
+  module, retrying with the same idempotency key until the bridge decides,
+  then opens the new agent.
+- **End** shows in the agent header when the bridge says so
+  (`agent.can.end`), asks first for a working or blocked agent, and is sent
+  straight to the bridge, never through the outbox.
+- **Capabilities, not kinds.** What an agent offers comes from `Agent.can`:
+  the status line shows for any working agent with `can.thread`, which is
+  how Codex agents got theirs.
 
 ## Security in the browser
 

@@ -348,7 +348,7 @@ pub(crate) async fn list(State(state): State<AppState>, UrlPath(raw): UrlPath<St
         Ok(found) => found,
         Err(status) => return status.into_response(),
     };
-    let list = match ThreadSource::for_agent(id, &agent) {
+    let list = match ThreadSource::for_agent(id, &agent, state.threads.adapters()) {
         Some(source) => candidates(&state.threads, source).await,
         None => CommandList::default(),
     };
@@ -508,7 +508,9 @@ async fn decide_and_run(
         Ok(agent) => agent,
         Err(outcome) => return *outcome,
     };
-    let Some(source) = ThreadSource::for_agent(request.agent.clone(), &agent) else {
+    let Some(source) =
+        ThreadSource::for_agent(request.agent.clone(), &agent, state.threads.adapters())
+    else {
         return stale();
     };
     let Some(candidate) = current(&state.threads, source.clone(), body).await else {
@@ -552,12 +554,13 @@ async fn decide_and_run(
         Ok(again) => again,
         Err(outcome) => return *outcome,
     };
-    let still = match ThreadSource::for_agent(request.agent.clone(), &again) {
-        Some(source) if again.state_change_seq == agent.state_change_seq => {
-            current(&state.threads, source, body).await
-        }
-        _ => None,
-    };
+    let still =
+        match ThreadSource::for_agent(request.agent.clone(), &again, state.threads.adapters()) {
+            Some(source) if again.state_change_seq == agent.state_change_seq => {
+                current(&state.threads, source, body).await
+            }
+            _ => None,
+        };
     if still.as_ref() != Some(&candidate) {
         return stale();
     }

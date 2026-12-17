@@ -6,7 +6,7 @@ use std::path::Path;
 use protocol::ThreadContent;
 use serde_json::Value;
 
-use crate::record::{Hunk, ToolUseResult};
+use crate::claude::record::{Hunk, ToolUseResult};
 
 /// What a running file-editing call will need to render its diff, computed
 /// when the call is seen so the (possibly huge) tool input can be dropped

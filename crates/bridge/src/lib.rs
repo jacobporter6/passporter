@@ -6,8 +6,10 @@
 //! - [`server`]: routes, auth seam, the event stream and static files.
 //! - [`auth`]: device pairing, signed sessions, revocation (design §8).
 //! - [`threads`]: agent threads from Claude transcripts.
+//! - [`history`]: past sessions: the search index and read-only threads.
 //! - [`pending`]: what blocked agents are asking, parsed from the screen.
 //! - [`tldr`]: TL;DRs of long turns, generated eagerly and cached.
+//! - `agents`: per-kind TUI facts (dialog dialect, `@` mentions).
 //! - [`actions`]: `POST /v1/actions` (idempotency, stale guard, policy, audit).
 //! - [`spawn`]: `POST /v1/agents`, new agents from the phone's project allowlist.
 //! - [`runbooks`]: `POST /v1/runbooks/:name/run`, preconfigured operations.
@@ -24,6 +26,7 @@
 //! The wire types live in `crates/protocol`; this crate never redefines them.
 
 pub mod actions;
+mod agents;
 pub mod attachments;
 pub mod audio;
 pub mod auth;
@@ -31,6 +34,7 @@ pub mod commands;
 pub mod config;
 pub mod control;
 pub mod doctor;
+pub mod history;
 mod one_line;
 pub mod pending;
 pub mod push;
@@ -52,10 +56,12 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::connect_info::Connected;
 use axum::serve::{IncomingStream, Listener};
 use herdr::Herdr;
+use protocol::AgentKind;
 
 use crate::actions::{ActionSettings, Actions};
 use crate::attachments::{AttachmentSettings, Attachments};
@@ -64,6 +70,7 @@ use crate::commands::{CommandDeps, CommandSettings, Commands};
 use crate::config::DEFAULT_SPAWN_WORKSPACE;
 use crate::config::{Config, PushConfig};
 use crate::control::{AgentControl, HerdrControl};
+use crate::history::{History, HistorySettings};
 use crate::pending::{PendingSettings, Pendings};
 use crate::push::{
     HerdrLookup, HttpSender, PlacementLookup, Push, PushHosts, PushSettings, VapidKey,
@@ -72,6 +79,7 @@ use crate::registry::{Hub, QuietDone, RegistrySettings};
 use crate::runbooks::{RunbookDeps, RunbookSettings, Runbooks};
 use crate::server::{AppState, Authenticator, ServerSettings, Services};
 use crate::shutdown::Shutdown;
+use crate::spawn::end::reap::{self, ReapSettings, spawn_reaper};
 use crate::spawn::tabs::Tabs;
 use crate::spawn::{SpawnControl, SpawnSettings, Spawner};
 use crate::threads::{ThreadSettings, Threads};
@@ -93,10 +101,16 @@ pub struct Settings {
     pub stream_queue: usize,
     /// Thread readers.
     pub threads: ThreadSettings,
+    /// Past-session search (`[history]`), over the same adapters.
+    pub history: HistorySettings,
     /// The actions endpoint.
     pub actions: ActionSettings,
     /// Starting agents from the phone (`[spawn]`; off without it).
     pub spawn: SpawnSettings,
+    /// How often the idle reaper looks over the agents the phone started
+    /// (60 s). It runs only with `[spawn] reap_after_secs`, which says how
+    /// long an agent must have sat idle or done.
+    pub reap_every: Duration,
     /// Runbooks the phone may run (`[[runbooks]]`; none without them).
     pub runbooks: RunbookSettings,
     /// Terminal mode: commands from the agent's latest message.
@@ -186,11 +200,13 @@ impl Settings {
             .map(Arc::new);
         let mut server = ServerSettings::new(&config.static_dir);
         server.trusted_proxy = config.trusted_proxy;
-        let projects_dir = config.claude_projects_dir.clone().or_else(|| {
-            transcripts::Locator::from_env()
-                .ok()
-                .map(|locator| locator.projects_dir().to_path_buf())
-        });
+        let overrides: Vec<_> = [
+            (AgentKind::Claude, &config.claude_projects_dir),
+            (AgentKind::Codex, &config.codex_sessions_dir),
+        ]
+        .into_iter()
+        .filter_map(|(kind, dir)| Some((kind, dir.clone()?)))
+        .collect();
         let push = match &config.push {
             Some(push) => {
                 let mut settings = PushSettings::new(
@@ -215,16 +231,11 @@ impl Settings {
                 ..RegistrySettings::default()
             },
             stream_queue: DEFAULT_STREAM_QUEUE,
-            threads: ThreadSettings {
-                codex_sessions_dir: config.codex_sessions_dir.clone().or_else(|| {
-                    transcripts::CodexLocator::from_env()
-                        .ok()
-                        .map(|locator| locator.sessions_dir().to_path_buf())
-                }),
-                ..ThreadSettings::new(projects_dir)
-            },
+            threads: ThreadSettings::new(transcripts::Adapters::builtin(&overrides)),
+            history: HistorySettings::new(config.history.clone()),
             actions: ActionSettings::new(&config.audit_log),
             spawn: SpawnSettings::new(config.spawn.clone()),
+            reap_every: reap::DEFAULT_TICK,
             runbooks: RunbookSettings::new(config.runbooks.clone(), &config.state_dir),
             commands: CommandSettings::default(),
             pending: PendingSettings {
@@ -286,6 +297,36 @@ async fn open_attachments(settings: AttachmentSettings) -> Result<Arc<Attachment
         .map_err(|error| Error::Attachments(io::Error::other(error)))?
         .map(Arc::new)
         .map_err(Error::Attachments)
+}
+
+/// The registry's settings, completed from the adapters and `[spawn]` in
+/// force at start, so whatever set them (config or a test) also decides
+/// which agents are listed with `can.thread` and `can.end`.
+fn registry_settings(
+    registry: RegistrySettings,
+    threads: &ThreadSettings,
+    spawn: &SpawnSettings,
+) -> RegistrySettings {
+    RegistrySettings {
+        transcript_kinds: threads.adapters.kinds().collect(),
+        spawn_workspace: spawn.config.as_ref().map(|c| c.workspace.clone()),
+        ..registry
+    }
+}
+
+/// Opens the history index over the threads' adapters and starts its
+/// indexer; `None` for both while `[history]` is off or the index cannot be
+/// opened (logged: the bridge runs on without history).
+async fn start_history(
+    settings: HistorySettings,
+    threads: &ThreadSettings,
+    shutdown: &Shutdown,
+) -> (Option<Arc<History>>, Option<tokio::task::JoinHandle<()>>) {
+    let history = History::open(settings, threads.adapters.clone(), threads.page_limit).await;
+    let indexer = history
+        .as_ref()
+        .map(|history| history.spawn_indexer(shutdown.clone()));
+    (history, indexer)
 }
 
 /// The settings of what the phone starts in herdr.
@@ -367,9 +408,10 @@ where
     let registry = registry::spawn(
         Arc::clone(&herdr),
         Arc::clone(&hub),
-        settings.registry,
+        registry_settings(settings.registry, &settings.threads, &settings.spawn),
         shutdown.clone(),
     );
+    let (history, indexer) = start_history(settings.history, &settings.threads, &shutdown).await;
     let threads = Arc::new(Threads::new(settings.threads, Arc::clone(&hub)));
     let poller = threads.spawn_poller(shutdown.clone());
     let spawn_control: Arc<dyn SpawnControl> = Arc::new(HerdrControl(Arc::clone(&herdr)));
@@ -408,6 +450,7 @@ where
     ));
     let tldr_watcher = tldrs.spawn_watcher(shutdown.clone());
     let actions = Arc::new(Actions::new(&settings.actions));
+    let reap = ReapSettings::new(&settings.spawn, settings.reap_every);
     let Launchers {
         runbooks,
         commands,
@@ -422,6 +465,7 @@ where
         &hub,
         &actions,
     );
+    let reaper = reap.map(|reap| spawn_reaper(reap, &spawner, &control, &hub, &shutdown));
     // Runs a previous bridge started (one may have restarted it) carry on;
     // picked up before serving, so no request can overlap one.
     runbooks.resume().await;
@@ -439,7 +483,8 @@ where
         attachments,
         tldrs,
     };
-    let state = AppState::new(hub, auth, services, settings.server, shutdown.clone());
+    let state =
+        AppState::new(hub, auth, services, settings.server, shutdown.clone()).with_history(history);
     let served = server::serve(listener, state, shutdown).await;
     watching.stop();
     // Background tasks stop on the same signal; abort covers a server failure.
@@ -449,6 +494,8 @@ where
         .chain(dispatcher)
         .chain(forgetter)
         .chain(tldr_watcher)
+        .chain(indexer)
+        .chain(reaper)
     {
         task.abort();
         let _ = task.await;
@@ -458,6 +505,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
@@ -471,6 +520,52 @@ mod tests {
         );
         let v6 = Config::parse("listen = \"[::1]:0\"").expect("parses");
         assert!(Settings::from_config(&v6).is_ok());
+    }
+
+    #[test]
+    fn transcript_dirs_configure_the_adapter_of_their_kind() {
+        let config = Config::parse(
+            "claude_projects_dir = \"/srv/claude/projects\"\n\
+             codex_sessions_dir = \"/srv/codex/sessions\"",
+        )
+        .expect("parses");
+        let settings = Settings::from_config(&config).expect("allowed");
+        let root = |kind| {
+            settings
+                .threads
+                .adapters
+                .get(kind)
+                .map(|adapter| adapter.root().to_owned())
+        };
+        assert_eq!(
+            root(AgentKind::Claude),
+            Some(PathBuf::from("/srv/claude/projects"))
+        );
+        assert_eq!(
+            root(AgentKind::Codex),
+            Some(PathBuf::from("/srv/codex/sessions"))
+        );
+    }
+
+    /// History (search, view, resume) names a session's kind as a
+    /// `SpawnKind`: an adapter kind without one would be indexed yet never
+    /// found (the `AgentAdapter` checklist says so).
+    #[test]
+    fn every_adapter_kind_is_a_spawn_kind() {
+        let config = Config::parse(
+            "claude_projects_dir = \"/srv/claude/projects\"\n\
+             codex_sessions_dir = \"/srv/codex/sessions\"",
+        )
+        .expect("parses");
+        let settings = Settings::from_config(&config).expect("allowed");
+        for kind in settings.threads.adapters.kinds() {
+            assert!(
+                protocol::SpawnKind::ALL
+                    .into_iter()
+                    .any(|spawn| AgentKind::from(spawn) == kind),
+                "{kind:?} has an adapter but no SpawnKind"
+            );
+        }
     }
 
     #[test]

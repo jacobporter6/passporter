@@ -3,8 +3,9 @@
 //! tested on the host.
 
 use protocol::{
-    Action, AgentId, CommandRunRequest, CreateProjectRequest, PaneId, RunbookName,
-    RunbookRunRequest, SpawnRequest, TerminalKeysRequest, ThreadCursor, TurnIndex,
+    Action, AgentId, CommandRunRequest, CreateProjectRequest, EndRequest, HistoryQuery, PaneId,
+    ResumeRequest, RunbookName, RunbookRunRequest, SessionRef, SpawnRequest, TerminalKeysRequest,
+    ThreadCursor, TurnIndex,
 };
 
 use super::auth::BearerToken;
@@ -55,8 +56,9 @@ pub struct HttpRequest {
     pub body: Option<String>,
 }
 
-/// A bridge read endpoint. Each variant knows its path; the response type is
-/// fixed by the matching [`ApiClient`](super::ApiClient) method.
+/// A bridge endpoint: the reads, and the newer writes whose path is not
+/// fixed. Each variant knows its path; the response type is fixed by the
+/// matching [`ApiClient`](super::ApiClient) method.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Endpoint {
     /// `GET /v1/agents`.
@@ -99,6 +101,22 @@ pub enum Endpoint {
     Commands(AgentId),
     /// `GET /v1/terminals/:pane/screen`: a command terminal's last lines.
     TerminalScreen(PaneId),
+    /// `GET /v1/history?q=&kind=&limit=`: search past sessions.
+    History(HistoryQuery),
+    /// `GET /v1/history/:kind/:id/thread`: a past session's thread, paged
+    /// like [`Self::Thread`].
+    HistoryThread {
+        /// The past session.
+        session: SessionRef,
+        /// The resume cursor of the last page.
+        since: Option<ThreadCursor>,
+        /// Page size; the bridge picks one when absent.
+        limit: Option<u32>,
+    },
+    /// `POST /v1/history/resume`: start a past session again.
+    Resume,
+    /// `POST /v1/agents/:id/end`: end an agent the phone started.
+    End(AgentId),
 }
 
 impl Endpoint {
@@ -112,20 +130,7 @@ impl Endpoint {
                 agent,
                 since,
                 limit,
-            } => {
-                let mut query = Vec::new();
-                if let Some(cursor) = since {
-                    query.push(format!("since={}", cursor.0));
-                }
-                if let Some(limit) = limit {
-                    query.push(format!("limit={limit}"));
-                }
-                if query.is_empty() {
-                    format!("/v1/agents/{agent}/thread")
-                } else {
-                    format!("/v1/agents/{agent}/thread?{}", query.join("&"))
-                }
-            }
+            } => thread_path(&format!("/v1/agents/{agent}/thread"), *since, *limit),
             Self::Screen(agent) => format!("/v1/agents/{agent}/screen"),
             Self::Pending(agent) => format!("/v1/agents/{agent}/pending"),
             Self::Suggestions(agent) => format!("/v1/agents/{agent}/suggestions"),
@@ -140,7 +145,46 @@ impl Endpoint {
             Self::Runbooks => "/v1/runbooks".to_owned(),
             Self::Commands(agent) => format!("/v1/agents/{agent}/commands"),
             Self::TerminalScreen(pane) => format!("/v1/terminals/{pane}/screen"),
+            Self::History(query) => {
+                let mut path = format!("/v1/history?q={}", path_segment(query.q.as_str()));
+                if let Some(kind) = query.kind {
+                    path.push_str("&kind=");
+                    path.push_str(kind.as_str());
+                }
+                if let Some(limit) = query.limit {
+                    path.push_str("&limit=");
+                    path.push_str(&limit.to_string());
+                }
+                path
+            }
+            Self::HistoryThread {
+                session,
+                since,
+                limit,
+            } => thread_path(
+                &format!("/v1/history/{}/thread", session.path_segment()),
+                *since,
+                *limit,
+            ),
+            Self::Resume => "/v1/history/resume".to_owned(),
+            Self::End(agent) => format!("/v1/agents/{agent}/end"),
         }
+    }
+}
+
+/// `base` plus the `since` and `limit` query of a thread page.
+fn thread_path(base: &str, since: Option<ThreadCursor>, limit: Option<u32>) -> String {
+    let mut query = Vec::new();
+    if let Some(cursor) = since {
+        query.push(format!("since={}", cursor.0));
+    }
+    if let Some(limit) = limit {
+        query.push(format!("limit={limit}"));
+    }
+    if query.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}?{}", query.join("&"))
     }
 }
 
@@ -198,6 +242,36 @@ pub fn post_project(
     Ok(HttpRequest {
         method: Method::Post,
         path: "/v1/projects".to_owned(),
+        headers: vec![ACCEPT_JSON, CONTENT_JSON],
+        auth,
+        body: Some(serde_json::to_string(request)?),
+    })
+}
+
+/// Builds the `POST /v1/history/resume` that starts the past session
+/// `request` names. The body names the session only.
+pub fn post_resume(
+    request: &ResumeRequest,
+    auth: Option<BearerToken>,
+) -> Result<HttpRequest, serde_json::Error> {
+    Ok(HttpRequest {
+        method: Method::Post,
+        path: Endpoint::Resume.path(),
+        headers: vec![ACCEPT_JSON, CONTENT_JSON],
+        auth,
+        body: Some(serde_json::to_string(request)?),
+    })
+}
+
+/// Builds the `POST /v1/agents/:id/end` that ends `agent`.
+pub fn post_end(
+    agent: &AgentId,
+    request: &EndRequest,
+    auth: Option<BearerToken>,
+) -> Result<HttpRequest, serde_json::Error> {
+    Ok(HttpRequest {
+        method: Method::Post,
+        path: Endpoint::End(agent.clone()).path(),
         headers: vec![ACCEPT_JSON, CONTENT_JSON],
         auth,
         body: Some(serde_json::to_string(request)?),
@@ -452,6 +526,94 @@ mod tests {
         for (endpoint, want) in cases {
             assert_eq!(endpoint.path(), want);
         }
+    }
+
+    #[test]
+    fn history_endpoint_paths() {
+        let cases = [
+            (
+                Endpoint::History(HistoryQuery {
+                    q: protocol::SearchText::new(" flaky & test?#ü ").unwrap(),
+                    kind: Some(protocol::SpawnKind::Codex),
+                    limit: Some(20),
+                }),
+                "/v1/history?q=flaky%20%26%20test%3F%23%C3%BC&kind=codex&limit=20",
+            ),
+            (
+                Endpoint::History(HistoryQuery {
+                    q: protocol::SearchText::new("wasm").unwrap(),
+                    kind: None,
+                    limit: None,
+                }),
+                "/v1/history?q=wasm",
+            ),
+            (
+                Endpoint::HistoryThread {
+                    session: session(),
+                    since: None,
+                    limit: None,
+                },
+                "/v1/history/claude/583dc90c-aa/thread",
+            ),
+            (
+                Endpoint::HistoryThread {
+                    session: session(),
+                    since: Some(ThreadCursor(7)),
+                    limit: Some(100),
+                },
+                "/v1/history/claude/583dc90c-aa/thread?since=7&limit=100",
+            ),
+            (Endpoint::Resume, "/v1/history/resume"),
+            (Endpoint::End(agent()), "/v1/agents/w6:p1~583dc90c/end"),
+        ];
+        for (endpoint, want) in cases {
+            assert_eq!(endpoint.path(), want);
+        }
+    }
+
+    fn session() -> SessionRef {
+        SessionRef::from_segments("claude", "583dc90c-aa").unwrap()
+    }
+
+    #[test]
+    fn history_thread_paths_parse_back_to_the_session() {
+        let path = Endpoint::HistoryThread {
+            session: session(),
+            since: None,
+            limit: None,
+        }
+        .path();
+        let segments: Vec<&str> = path.split('/').collect();
+        assert_eq!(
+            SessionRef::from_segments(segments[3], segments[4]).unwrap(),
+            session()
+        );
+    }
+
+    #[test]
+    fn resume_and_end_post_their_protocol_types() {
+        let key = IdempotencyKey::new("9ca09978-ef89-46fd-9a85-118b84bee7b4").unwrap();
+        let resume = ResumeRequest {
+            idempotency_key: key.clone(),
+            session: session(),
+            created_at: Timestamp::from_unix_millis(5),
+        };
+        let built = post_resume(&resume, None).unwrap();
+        assert_eq!(built.method, Method::Post);
+        assert_eq!(built.path, "/v1/history/resume");
+        let back: ResumeRequest = serde_json::from_str(built.body.as_deref().unwrap()).unwrap();
+        assert_eq!(back, resume);
+
+        let end = EndRequest {
+            idempotency_key: key,
+            expected_seq: Seq(4),
+            confirm: true,
+        };
+        let built = post_end(&agent(), &end, None).unwrap();
+        assert_eq!(built.method, Method::Post);
+        assert_eq!(built.path, "/v1/agents/w6:p1~583dc90c/end");
+        let back: EndRequest = serde_json::from_str(built.body.as_deref().unwrap()).unwrap();
+        assert_eq!(back, end);
     }
 
     #[test]

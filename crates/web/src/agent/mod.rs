@@ -1,4 +1,5 @@
-//! An agent's screen (`/agent/:id`): header, the live status line while it
+//! An agent's screen (`/agent/:id`): header (with End for agents the phone
+//! started), the live status line while it
 //! works, thread (summary-first, with the TL;DR card under the latest
 //! finished turn; or the whole transcript under the card, per the device's
 //! setting) or terminal screen, and the one-thumb reply surface (design
@@ -9,6 +10,7 @@
 //! ([`crate::ui::markdown`]), which builds elements itself.
 
 pub mod choices;
+pub mod end;
 pub mod model;
 pub mod pending;
 pub mod reply;
@@ -22,20 +24,24 @@ pub mod tldr_view;
 
 use leptos::html;
 use leptos::prelude::*;
-use protocol::{Agent, AgentId, AgentScreen, AgentStatus, Seq};
+use leptos::task::spawn_local;
+use protocol::{Agent, AgentId, AgentScreen, AgentStatus, EndRequest, Seq};
 use wasm_bindgen::JsCast;
 use web_sys::Element;
 
 use crate::commands::CommandStrip;
+use crate::idgen::random_key;
 use crate::live::agents::{Segment, neighbours, next_blocked};
 use crate::live::{Conn, use_live};
 use crate::nav::{History, use_nav};
 use crate::routes::AppRoute;
+use crate::session;
 use crate::triage::StatusPill;
 use crate::ui::format::time_in_state;
 use crate::ui::icons::{self, Icon};
 use crate::ui::swipe::{Direction, Move, Swipe, translate_x};
-use crate::ui::{EmptyState, NotFound, use_app};
+use crate::ui::{AppState, EmptyState, NotFound, use_app};
+use end::{Ask, Next, Reread};
 use reply_view::ReplyBar;
 use screen::ScreenView;
 use status::StatusLineBar;
@@ -99,6 +105,8 @@ fn AgentView(id: AgentId) -> impl IntoView {
     });
 
     let gone = move || agent.with(Option::is_none) && live.conn.get() == Conn::Live;
+    // This device ended the agent: its "gone" state says so.
+    let ended = RwSignal::new(false);
     let around = {
         let id = id.clone();
         Memo::new(move |_| live.agents.with(|list| neighbours(list, &id)))
@@ -149,13 +157,18 @@ fn AgentView(id: AgentId) -> impl IntoView {
                 }
             }
         >
-            <AgentHeader id=id.clone() agent=agent />
+            <AgentHeader id=id.clone() agent=agent ended=ended />
             <Show
                 when=move || !gone()
-                fallback=|| view! {
-                    <EmptyState icon=icons::INBOX title="This agent is gone" text="Its pane closed or its session ended.">
-                        <a class="button button-secondary" href=AppRoute::Triage.href()>"Back to agents"</a>
-                    </EmptyState>
+                // Tracks `ended`: the stream can drop the agent before the
+                // bridge's "Ended" answer arrives.
+                fallback=move || move || {
+                    let (title, text) = end::gone_copy(ended.get());
+                    view! {
+                        <EmptyState icon=icons::INBOX title=title text=text>
+                            <a class="button button-secondary" href=AppRoute::Triage.href()>"Back to agents"</a>
+                        </EmptyState>
+                    }
                 }
             >
                 <StatusLineBar id=id.clone() agent=agent />
@@ -203,7 +216,7 @@ fn AgentView(id: AgentId) -> impl IntoView {
 }
 
 #[component]
-fn AgentHeader(id: AgentId, agent: Memo<Option<Agent>>) -> impl IntoView {
+fn AgentHeader(id: AgentId, agent: Memo<Option<Agent>>, ended: RwSignal<bool>) -> impl IntoView {
     let app = use_app();
     let live = use_live();
     let fallback_title = id.pane().to_string();
@@ -225,6 +238,9 @@ fn AgentHeader(id: AgentId, agent: Memo<Option<Agent>>) -> impl IntoView {
         let id = id.clone();
         Memo::new(move |_| live.agents.with(|list| next_blocked(list, Some(&id))))
     };
+    let ending = EndFlow::new(id, agent, ended);
+    let can_end =
+        move || agent.with(|a| a.as_ref().is_some_and(|a| end::shows(a.can, ended.get())));
     view! {
         <header class="agent-header">
             <a class="back-link" href=AppRoute::Triage.href() aria-label="Back to agents">
@@ -240,6 +256,16 @@ fn AgentHeader(id: AgentId, agent: Memo<Option<Agent>>) -> impl IntoView {
                     {move || place().map(|p| view! { <span class="agent-header-place">{p}</span> })}
                 </p>
             </div>
+            <Show when=can_end>
+                <button
+                    type="button"
+                    class="button button-secondary button-small"
+                    disabled=move || ending.state.with(|s| *s == EndUi::Sending)
+                    on:click=move |_| ending.tap()
+                >
+                    "End"
+                </button>
+            </Show>
             {move || next.get().map(|next| view! {
                 <a class="next-blocked" href=AppRoute::Agent(next).href() aria-label="Next blocked agent">
                     <Icon paths=icons::NEXT />
@@ -247,6 +273,178 @@ fn AgentHeader(id: AgentId, agent: Memo<Option<Agent>>) -> impl IntoView {
                 </a>
             })}
         </header>
+        <EndPanel ending=ending />
+    }
+}
+
+/// Where the End control is: idle, asking, sending, or showing an answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EndUi {
+    /// Nothing open.
+    Idle,
+    /// The confirm is open; confirming ends the agent as it was at `seq`.
+    Asking { ask: Ask, seq: Seq },
+    /// A request is in flight.
+    Sending,
+    /// No answer: trying again resends `request` (same key).
+    Retry {
+        request: EndRequest,
+        message: String,
+    },
+    /// A final answer that ended nothing (or is unclear).
+    Shown(String),
+}
+
+/// The End control's state and actions, shared by the header button and
+/// the panel under the header.
+#[derive(Debug, Clone, Copy)]
+struct EndFlow {
+    app: AppState,
+    id: StoredValue<AgentId>,
+    agent: Memo<Option<Agent>>,
+    ended: RwSignal<bool>,
+    state: RwSignal<EndUi>,
+}
+
+impl EndFlow {
+    fn new(id: AgentId, agent: Memo<Option<Agent>>, ended: RwSignal<bool>) -> Self {
+        Self {
+            app: use_app(),
+            id: StoredValue::new(id),
+            agent,
+            ended,
+            state: RwSignal::new(EndUi::Idle),
+        }
+    }
+
+    /// The header's End was tapped: ask first if the agent is busy,
+    /// otherwise send at once.
+    fn tap(self) {
+        if self.state.with_untracked(|s| *s == EndUi::Sending) {
+            return;
+        }
+        let Some((status, seq)) = self
+            .agent
+            .with_untracked(|a| a.as_ref().map(|a| (a.status, a.seq)))
+        else {
+            return;
+        };
+        match end::first_step(status) {
+            Some(ask) => self.state.set(EndUi::Asking { ask, seq }),
+            None => self.send_new(seq, false),
+        }
+    }
+
+    /// The user confirmed the open question.
+    fn confirm(self) {
+        if let EndUi::Asking { seq, .. } = self.state.get_untracked() {
+            self.send_new(seq, true);
+        }
+    }
+
+    /// Sends a new request (a fresh key) for the agent as it was at `seq`.
+    fn send_new(self, expected_seq: Seq, confirm: bool) {
+        let Some(idempotency_key) = random_key() else {
+            self.state.set(EndUi::Shown(
+                "This browser can't make a request id. Nothing was ended.".into(),
+            ));
+            return;
+        };
+        self.send(EndRequest {
+            idempotency_key,
+            expected_seq,
+            confirm,
+        });
+    }
+
+    /// Sends `request` straight to the bridge, never through the outbox:
+    /// an end must not fire late.
+    fn send(self, request: EndRequest) {
+        self.state.set(EndUi::Sending);
+        let app = self.app;
+        let id = self.id.get_value();
+        spawn_local(async move {
+            let api = session::api(app);
+            let next = end::next(api.end(&id, &request).await);
+            let state = match next {
+                Next::Ended => {
+                    let _ = self.ended.try_set(true);
+                    EndUi::Idle
+                }
+                Next::Ask(ask) => {
+                    let seq = self.latest_seq().unwrap_or(request.expected_seq);
+                    EndUi::Asking { ask, seq }
+                }
+                Next::Refresh => {
+                    let fresh = api
+                        .agents()
+                        .await
+                        .map(|list| list.into_iter().find(|a| a.id == id).map(|a| a.seq));
+                    match end::after_refresh(&fresh) {
+                        Reread::Ask(seq) => EndUi::Asking {
+                            ask: Ask::Stale,
+                            seq,
+                        },
+                        Reread::Show(text) => EndUi::Shown(text.to_owned()),
+                    }
+                }
+                Next::Retry(message) => EndUi::Retry { request, message },
+                Next::Show(message) => EndUi::Shown(message),
+            };
+            let _ = self.state.try_set(state);
+        });
+    }
+
+    /// The agent's seq as this device last heard it.
+    fn latest_seq(self) -> Option<Seq> {
+        self.agent
+            .try_with_untracked(|a| a.as_ref().map(|a| a.seq))
+            .flatten()
+    }
+}
+
+/// The End confirm (mirroring Interrupt's), or the answer that ended
+/// nothing, under the header.
+#[component]
+fn EndPanel(ending: EndFlow) -> impl IntoView {
+    let state = ending.state;
+    let close = move |_| state.set(EndUi::Idle);
+    move || {
+        match state.get() {
+        EndUi::Idle | EndUi::Sending => ().into_any(),
+        EndUi::Asking { ask, .. } => view! {
+            <div class="confirm" role="alertdialog" aria-label="End the agent?">
+                <p class="confirm-text">{ask.text()}</p>
+                <div class="confirm-actions">
+                    <button type="button" class="button button-secondary" on:click=close>"Cancel"</button>
+                    <button type="button" class="button button-danger" on:click=move |_| ending.confirm()>"End"</button>
+                </div>
+            </div>
+        }
+        .into_any(),
+        EndUi::Retry { request, message } => {
+            let request = StoredValue::new(request);
+            view! {
+                <div class="confirm" role="alert">
+                    <p class="confirm-text">{message}</p>
+                    <div class="confirm-actions">
+                        <button type="button" class="button button-secondary" on:click=close>"Cancel"</button>
+                        <button type="button" class="button button-danger" on:click=move |_| ending.send(request.get_value())>"Try again"</button>
+                    </div>
+                </div>
+            }
+            .into_any()
+        }
+        EndUi::Shown(message) => view! {
+            <div class="confirm" role="alert">
+                <p class="confirm-text">{message}</p>
+                <div class="confirm-actions">
+                    <button type="button" class="button button-secondary" on:click=close>"OK"</button>
+                </div>
+            </div>
+        }
+        .into_any(),
+    }
     }
 }
 
