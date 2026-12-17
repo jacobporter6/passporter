@@ -15,6 +15,8 @@ use bridge::Settings;
 use bridge::actions::ActionSettings;
 use bridge::attachments::AttachmentSettings;
 use bridge::audio::{AudioSettings, Recognized, TranscribeFuture, Transcriber};
+use bridge::config::HistoryConfig;
+use bridge::history::HistorySettings;
 use bridge::pending::PendingSettings;
 use bridge::registry::RegistrySettings;
 use bridge::runbooks::RunbookSettings;
@@ -361,6 +363,11 @@ pub(crate) fn settings(static_dir: &Path) -> Settings {
         },
         stream_queue: 64,
         threads,
+        // Off: a test turns it on with `enable_history`.
+        history: HistorySettings::new(HistoryConfig {
+            enabled: false,
+            ..history_config(&static_dir.with_file_name("history.sqlite"))
+        }),
         actions: ActionSettings::new(static_dir.with_file_name("audit.jsonl")),
         spawn: SpawnSettings {
             shell: ShellWait {
@@ -398,6 +405,26 @@ pub(crate) fn settings(static_dir: &Path) -> Settings {
         insecure_http: false,
         tls: None,
     }
+}
+
+/// `[history]` on, indexing into `index`, its first sync at once.
+fn history_config(index: &Path) -> HistoryConfig {
+    HistoryConfig {
+        enabled: true,
+        index: index.to_path_buf(),
+        reindex_every: Duration::from_secs(3600),
+        resume: true,
+        resume_outside_projects: false,
+    }
+}
+
+/// Turns history on in `settings`, with its index at `index` and the first
+/// sync right after start.
+pub(crate) fn enable_history(settings: &mut Settings, index: &Path) {
+    settings.history = HistorySettings {
+        first_sync_after: Duration::ZERO,
+        ..HistorySettings::new(history_config(index))
+    };
 }
 
 /// Content of a file planted next to (outside) the static dir.

@@ -38,9 +38,12 @@ percent-encoding = "2.3.2"
 protocol.workspace = true
 qrcode = { version = "0.14.1", default-features = false }
 ring = "0.17.14"
+# Only for doctor's FTS5 probe: the bundled SQLite the history index uses.
+rusqlite.workspace = true
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
+session_index.workspace = true
 sha2 = "0.11.1"
 # TL;DRs: the Summarizer trait, cache and hardened `claude -p` (design §6.4).
 summarize.workspace = true
