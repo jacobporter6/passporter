@@ -622,6 +622,14 @@ fn new_tab(state: &mut State, ws: &str, label: &str, params: &Value) -> (Value, 
     )
 }
 
+/// The session an `agent.start` resumes: the id after `--resume` in its
+/// args.
+fn resumed(params: &Value) -> Option<String> {
+    let args = params["args"].as_array()?;
+    let at = args.iter().position(|a| a == "--resume")?;
+    args.get(at + 1)?.as_str().map(str::to_owned)
+}
+
 fn start(shared: &Shared, state: &mut State, params: &Value) -> Reply {
     let pane = params["pane_id"].as_str().unwrap_or_default().to_owned();
     let Some(at) = state.shells.iter().position(|(p, _)| *p == pane) else {
@@ -640,7 +648,11 @@ fn start(shared: &Shared, state: &mut State, params: &Value) -> Reply {
         } else {
             Status::Idle
         },
-        session: Some(format!("0e2e0000-0000-4000-8000-0000000{n:05}")),
+        // Claude Code resumed with `--resume <id>` goes on in that
+        // session, and herdr reports it; a new agent gets a fresh one.
+        session: Some(
+            resumed(params).unwrap_or_else(|| format!("0e2e0000-0000-4000-8000-0000000{n:05}")),
+        ),
         cwd: cwd.clone(),
         screen: if state.start_blocked {
             "Do you trust the files in this folder?\n  1. Yes, proceed\n  2. No, exit\n".to_owned()

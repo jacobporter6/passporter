@@ -32,8 +32,9 @@ pub mod whisper;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::herdr::{FakeAgent, Kind, Status};
 
@@ -123,6 +124,24 @@ pub const USER_DONE: &str = "Soil sensor integration";
 pub const CODEX: &str = "codex-hello";
 /// [`CODEX`]'s pane.
 pub const CODEX_PANE: &str = "w6:p9";
+
+/// [`World::long_threads`]: a finished agent whose thread is long enough
+/// to scroll through many screens (and more than one page of items).
+pub const LONG: &str = "sweep-errors";
+/// [`LONG`]'s pane.
+pub const LONG_PANE: &str = "w2:p5";
+/// Turns in each long transcript.
+pub const LONG_TURNS: u32 = 60;
+/// What [`LONG`] said last.
+pub const LONG_LAST: &str = "The sweep is finished: every module reports typed errors now.";
+/// [`World::long_threads`]: a long past session no agent runs, in the
+/// spawn project, so it can be searched for and resumed.
+pub const PAST_SESSION: &str = "0e2e0000-0000-4000-8000-0000000000c1";
+/// A word only [`PAST_SESSION`]'s third turn uses: a search for it hits
+/// that turn, far above the session's end.
+pub const PAST_WORD: &str = "zeppelin";
+/// What [`PAST_SESSION`] said last.
+pub const PAST_LAST: &str = "The audit is finished: every handler logs its failures now.";
 
 /// A stand-in for `claude -p` (the bridge's `[tldr] claude`): answers each
 /// structured request by its schema, so the bridge's TL;DRs, headlines and
@@ -352,6 +371,40 @@ impl World {
         Ok(world)
     }
 
+    /// The everyday world plus long threads: [`LONG`] (finished, its
+    /// transcript [`LONG_TURNS`] turns of prose and tool calls, ending
+    /// with [`LONG_LAST`]) and [`PAST_SESSION`], a past session as long,
+    /// in the spawn project, that no agent runs (ending with
+    /// [`PAST_LAST`], with [`PAST_WORD`] in its third turn).
+    pub fn long_threads(root: &Path) -> std::io::Result<Self> {
+        let mut world = Self::create(root)?;
+        let repos = root.join("repos");
+        let long = FakeAgent::claude(
+            LONG_PANE,
+            LONG,
+            Status::Done,
+            "0e2e0000-0000-4000-8000-0000000000c0",
+            repos.join("sweep"),
+        );
+        world.claude_transcript(&long, &long_transcript(&long, LONG_LAST, None))?;
+        // Only its transcript: no agent runs it.
+        let past = FakeAgent::claude(
+            "w9:p9",
+            "past",
+            Status::Done,
+            PAST_SESSION,
+            repos.join(SPAWN_PROJECT),
+        );
+        world.claude_transcript(&past, &long_transcript(&past, PAST_LAST, Some(PAST_WORD)))?;
+        // Written a day ago: the index leaves files still being written.
+        std::fs::File::options()
+            .write(true)
+            .open(world.transcript_file(&past))?
+            .set_modified(SystemTime::now() - Duration::from_hours(24))?;
+        world.agents.push(long);
+        Ok(world)
+    }
+
     /// The workspaces as [`herdr::FakeHerdr::serve`] takes them.
     #[must_use]
     pub fn workspace_labels(&self) -> Vec<(&str, &str)> {
@@ -401,14 +454,14 @@ impl World {
         session: &str,
         prompt: &str,
         reply: &str,
-        ago: std::time::Duration,
+        ago: Duration,
     ) -> std::io::Result<()> {
         let agent = FakeAgent::claude("", "", Status::Done, session, cwd);
         self.claude_transcript(&agent, &simple_transcript(&agent, prompt, reply))?;
         std::fs::File::options()
             .write(true)
             .open(self.transcript_file(&agent))?
-            .set_modified(std::time::SystemTime::now() - ago)
+            .set_modified(SystemTime::now() - ago)
     }
 }
 
@@ -420,6 +473,108 @@ fn realistic_transcript(agent: &FakeAgent) -> String {
             REALISTIC_SESSION,
             agent.session.as_deref().unwrap_or(REALISTIC_SESSION),
         )
+}
+
+/// [`LONG_TURNS`] turns in Claude Code's transcript shape, each a prompt,
+/// a remark, a `Bash` call and its result, and a reply of a few
+/// paragraphs; the last reply is `last`. `word`, if any, is in the third
+/// turn's prompt only.
+fn long_transcript(agent: &FakeAgent, last: &str, word: Option<&str>) -> String {
+    let mut lines = Vec::new();
+    let mut parent: Option<String> = None;
+    let mut n = 0_u32;
+    let mut record = |kind: &str, (key, body): (&str, Value), extra: Option<(&str, Value)>| {
+        n += 1;
+        let uuid = format!("00000000-0000-4000-8000-{n:012x}");
+        let (minute, second) = (n / 60, n % 60);
+        let mut line = json!({
+            "parentUuid": parent,
+            "isSidechain": false,
+            "userType": "external",
+            "entrypoint": "cli",
+            "cwd": agent.cwd,
+            "sessionId": agent.session,
+            "version": "2.1.317",
+            "gitBranch": "main",
+            "type": kind,
+            "uuid": uuid,
+            "timestamp": format!(
+                "2026-11-07T{:02}:{:02}:{second:02}.000Z",
+                9 + minute / 60,
+                minute % 60
+            ),
+        });
+        line[key] = body;
+        if let Some((key, value)) = extra {
+            line[key] = value;
+        }
+        lines.push(line.to_string());
+        parent = Some(uuid);
+    };
+    let said = |id: String, content: Value, stop: &str| {
+        json!({
+            "model": "claude-opus-5-5", "id": id, "type": "message", "role": "assistant",
+            "content": content, "stop_reason": stop, "stop_sequence": null,
+        })
+    };
+    for turn in 1..=LONG_TURNS {
+        let topic = match word {
+            Some(word) if turn == 3 => format!(" (the {word} module)"),
+            _ => String::new(),
+        };
+        let prompt = format!(
+            "Step {turn}: go through module {turn}{topic} and replace stringly errors with typed ones."
+        );
+        record(
+            "user",
+            ("message", json!({"role": "user", "content": prompt})),
+            Some(("origin", json!({"kind": "human"}))),
+        );
+        let remark = json!([{"type": "text", "text": format!("Looking at module {turn} first.")}]);
+        record(
+            "assistant",
+            ("message", said(format!("msg_{turn}a"), remark, "tool_use")),
+            Some(("requestId", json!(format!("req_{turn}a")))),
+        );
+        let tool = format!("toolu_{turn:04}");
+        let call = json!([{
+            "type": "tool_use", "id": tool, "name": "Bash",
+            "input": {"command": format!("rg -n 'Error' src/m{turn}"), "description": "Find error uses"},
+            "caller": {"type": "direct"},
+        }]);
+        record(
+            "assistant",
+            ("message", said(format!("msg_{turn}b"), call, "tool_use")),
+            Some(("requestId", json!(format!("req_{turn}b")))),
+        );
+        let result = json!([{
+            "tool_use_id": tool, "type": "tool_result",
+            "content": format!("src/m{turn}/mod.rs:12:pub struct M{turn}Error(String);"),
+        }]);
+        record(
+            "user",
+            ("message", json!({"role": "user", "content": result})),
+            None,
+        );
+        let reply = if turn == LONG_TURNS {
+            last.to_owned()
+        } else {
+            format!(
+                "Module {turn} now returns `M{turn}Error`, an enum with a variant per failure.\n\n\
+                 Each caller matches on the variants instead of parsing the message, and the \
+                 tests cover every variant.\n\n\
+                 Next I'll move on to module {} unless you want changes here first.",
+                turn + 1
+            )
+        };
+        let reply = json!([{"type": "text", "text": reply}]);
+        record(
+            "assistant",
+            ("message", said(format!("msg_{turn}c"), reply, "end_turn")),
+            Some(("requestId", json!(format!("req_{turn}c")))),
+        );
+    }
+    lines.join("\n") + "\n"
 }
 
 /// One user turn and one assistant reply, in Claude Code's transcript shape.
