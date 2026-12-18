@@ -24,6 +24,7 @@ use crate::routes::AppRoute;
 use crate::session::{self, Credential};
 use crate::ui::format;
 use crate::ui::icons::{self, Icon};
+use crate::ui::reactive::depend;
 use crate::version::{APP_BUILT, APP_SHA, Freshness, app_built, bridge_label, built_ago};
 
 thread_local! {
@@ -146,7 +147,7 @@ impl AuthView {
 fn forget_confirmation(forget: Memo<Option<ForgetView>>) -> RwSignal<bool> {
     let open = RwSignal::new(false);
     Effect::watch(
-        move || forget.track(),
+        move || depend(&forget),
         move |(), _, _| open.set(false),
         false,
     );
@@ -228,7 +229,7 @@ fn NotificationsGroup(snapshot: ReadSignal<Snapshot>) -> impl IntoView {
             if !loaded.get() {
                 return;
             }
-            paired.track();
+            depend(&paired);
             if matches!(
                 push.get_untracked(),
                 PushState::Enabling | PushState::Disabling

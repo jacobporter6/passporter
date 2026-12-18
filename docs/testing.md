@@ -62,6 +62,7 @@ with the token stored where the form stores it.
 | Test | Covers |
 |---|---|
 | `smoke::phone_smoke` | token connect; triage segments and blocked card's ask; a session-less agent's thread matched by folder; summary-first thread with asides (report, task notifications, `!` command), a queued prompt, no injected text; Summarise; chips through leaving and returning (failed and hung re-reads, ticking screen, chips never vanish); versions; new agent; runbook; no sideways scroll at 360 px |
+| `smoke::phone_resume_a_running_session` | Resume on a past session a running agent has open opens that agent: no error, nothing started |
 | `smoke::phone_secure` | suggested reply (double tap sends once); dictation through the dock mic, send on tap; photo attachment; terminal mode with a decoy |
 | `reality::agents_as_herdr_reports_them` | unnamed and session-less agents, the swarm's agent listed; status line on tap and on the card; live status changes move cards |
 | `reality::a_codex_agent` | Codex thread from its rollout; approval chips with Codex risk rules; approve sends its key |

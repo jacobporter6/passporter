@@ -252,7 +252,7 @@ fn ResumeButton(session: SessionRef, said: RwSignal<Option<Said>>) -> impl IntoV
         spawn_local(async move {
             let shown = match exports.call("extras_resume", &args).await {
                 Ok(answer) => Said::from_js(&answer),
-                Err(_) => Some(Said::plain(
+                Err(_) => Some(Said::new(
                     "Resume didn't load. Check the connection and try again.".to_owned(),
                 )),
             };

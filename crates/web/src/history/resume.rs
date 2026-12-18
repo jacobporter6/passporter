@@ -5,6 +5,9 @@
 //! what the button does next. That much is free of the DOM, so it is
 //! tested on the host.
 //!
+//! A session a running agent has already is not an error: Resume opens
+//! that agent, as it opens one it started.
+//!
 //! [`run`] sends it, in the extras module only: the search's hits call it
 //! there, and the read-only view through the module's `extras_resume`
 //! export ([`run_named`]), so the request and the answer's parsing stay
@@ -13,12 +16,11 @@
 use core::cell::RefCell;
 use core::pin::Pin;
 
-use js_sys::Array;
 use protocol::{
     AgentId, IdempotencyKey, ResumeRequest, SessionId, SessionRef, SpawnRefusal, SpawnResult,
     Timestamp,
 };
-use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen::JsValue;
 
 use crate::api::ApiError;
 use crate::extras::Ask;
@@ -68,8 +70,10 @@ impl Attempt {
 pub enum Next {
     /// The session runs again: open its agent.
     Open(Opened),
-    /// A running agent has the session already: say so, and link to that
-    /// agent when the live list has it ([`live_agent`]).
+    /// A running agent has the session already: open it, found in the
+    /// live list by its session ([`live_agent`]), or show the message when
+    /// no listed agent names the session (not listed yet, or matched to
+    /// its transcript by folder, so its id has no session).
     Live(String),
     /// Nothing decided: show the message; Resume again repeats the request.
     Retry(String),
@@ -117,7 +121,11 @@ fn refused(reason: SpawnRefusal, message: String) -> Next {
     let copy = match reason {
         SpawnRefusal::UnknownSession => "The bridge can't find this session's transcript any more.",
         SpawnRefusal::SessionLive => {
-            return Next::Live("This session is already open in a running agent.".to_owned());
+            return Next::Live(
+                "An agent is running this session already, but the app can't tell which. \
+                 Look for it among your agents."
+                    .to_owned(),
+            );
         }
         SpawnRefusal::OutsideProjects => {
             "This session ran outside your projects, and the bridge only resumes sessions in them."
@@ -151,7 +159,7 @@ fn refused(reason: SpawnRefusal, message: String) -> Next {
 }
 
 /// The running agent that has session `session`, among `agents`: what an
-/// "already open" refusal links to.
+/// "already open" refusal opens.
 #[must_use]
 pub fn live_agent<'a>(
     session: &SessionId,
@@ -163,42 +171,31 @@ pub fn live_agent<'a>(
         .cloned()
 }
 
-/// What a Resume that opened no agent says.
+/// What a Resume that opened no agent says: why not.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Said {
     /// The message.
     pub text: String,
-    /// The running agent that has the session already, when the agent list
-    /// has it: the message links to it.
-    pub agent: Option<AgentId>,
 }
 
 impl Said {
-    /// A message without a link.
+    /// Says `text`.
     #[must_use]
-    pub const fn plain(text: String) -> Self {
-        Self { text, agent: None }
+    pub const fn new(text: String) -> Self {
+        Self { text }
     }
 
-    /// As it crosses the module boundary: `[text, agent id or undefined]`.
+    /// As it crosses the module boundary: the text.
     #[must_use]
     pub fn to_js(&self) -> JsValue {
-        let agent = self
-            .agent
-            .as_ref()
-            .map_or(JsValue::UNDEFINED, |id| id.to_string().into());
-        Array::of2(&self.text.as_str().into(), &agent).into()
+        self.text.as_str().into()
     }
 
     /// What [`Self::to_js`] made; `None` for anything else (`undefined`:
     /// the agent opened).
     #[must_use]
     pub fn from_js(value: &JsValue) -> Option<Self> {
-        let parts = value.dyn_ref::<Array>()?;
-        Some(Self {
-            text: parts.get(0).as_string()?,
-            agent: parts.get(1).as_string().and_then(|id| id.parse().ok()),
-        })
+        value.as_string().map(Self::new)
     }
 }
 
@@ -208,9 +205,9 @@ thread_local! {
 }
 
 /// Resumes `session` (in the extras module): sends the request (the same
-/// one again after no answer) and, if an agent starts, has the page open it
-/// and returns once it has (`None`); else what to say. Boxed, so the
-/// search and the export share one copy of it.
+/// one again after no answer) and, if an agent starts or has the session
+/// already, has the page open it and returns once it has (`None`); else
+/// what to say. Boxed, so the search and the export share one copy of it.
 pub fn run(session: SessionRef) -> Pin<Box<dyn Future<Output = Option<Said>>>> {
     Box::pin(resume(session))
 }
@@ -218,7 +215,7 @@ pub fn run(session: SessionRef) -> Pin<Box<dyn Future<Output = Option<Said>>>> {
 /// [`run`]'s body.
 async fn resume(session: SessionRef) -> Option<Said> {
     let Some(request) = ATTEMPT.with_borrow_mut(|a| a.request(&session, random_key, now())) else {
-        return Some(Said::plain(
+        return Some(Said::new(
             "This browser can't make a request id.".to_owned(),
         ));
     };
@@ -228,9 +225,7 @@ async fn resume(session: SessionRef) -> Option<Said> {
     }
     match next {
         Next::Open(opened) => {
-            if let Ok(json) = serde_json::to_string(&opened) {
-                let _ = mount::ask_later(Ask::OpenAgent, &json.into(), &JsValue::UNDEFINED).await;
-            }
+            open(&opened).await;
             None
         }
         Next::Live(text) => {
@@ -238,9 +233,27 @@ async fn resume(session: SessionRef) -> Option<Said> {
             let agent = mount::ask(Ask::LiveAgent, &id, &JsValue::UNDEFINED)
                 .as_string()
                 .and_then(|id| id.parse().ok());
-            Some(Said { text, agent })
+            match agent {
+                Some(agent) => {
+                    open(&Opened {
+                        agent,
+                        note: None,
+                        draft: None,
+                    })
+                    .await;
+                    None
+                }
+                None => Some(Said::new(text)),
+            }
         }
-        Next::Retry(text) | Next::Show(text) => Some(Said::plain(text)),
+        Next::Retry(text) | Next::Show(text) => Some(Said::new(text)),
+    }
+}
+
+/// Has the page open `opened`'s agent, returning once it has.
+async fn open(opened: &Opened) {
+    if let Ok(json) = serde_json::to_string(opened) {
+        let _ = mount::ask_later(Ask::OpenAgent, &json.into(), &JsValue::UNDEFINED).await;
     }
 }
 
@@ -250,7 +263,7 @@ async fn resume(session: SessionRef) -> Option<Said> {
 pub async fn run_named(kind: &str, id: &str) -> JsValue {
     let said = match SessionRef::from_segments(kind, id) {
         Ok(session) => run(session).await,
-        Err(_) => Some(Said::plain("That isn't a session to resume.".to_owned())),
+        Err(_) => Some(Said::new("That isn't a session to resume.".to_owned())),
     };
     said.map_or(JsValue::UNDEFINED, |said| said.to_js())
 }
@@ -376,7 +389,7 @@ mod tests {
         }
         let live = refused(SpawnRefusal::SessionLive, "");
         assert!(matches!(live, Next::Live(_)) && live.is_final());
-        assert!(shown(&live).contains("already open"));
+        assert!(shown(&live).contains("running this session already"));
         let limited = refused(SpawnRefusal::RateLimited, "");
         assert!(matches!(limited, Next::Retry(_)) && !limited.is_final());
         assert!(shown(&limited).contains("Wait a minute"));
@@ -410,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn already_open_links_to_the_agent_with_that_session() {
+    fn already_open_opens_the_agent_with_that_session() {
         let ids: Vec<AgentId> = ["w1:p1", "w1:p2~s2", "w2:p3~s1"]
             .iter()
             .map(|s| s.parse().unwrap())

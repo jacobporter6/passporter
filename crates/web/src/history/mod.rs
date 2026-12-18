@@ -68,16 +68,11 @@ pub fn HistoryButton(shown: Signal<bool>) -> impl IntoView {
     }
 }
 
-/// What a Resume that opened no agent said, with a link to the agent that
-/// has the session when it is already open.
+/// What a Resume that opened no agent said.
 fn resume_note(said: Said) -> impl IntoView {
-    let link = said
-        .agent
-        .map(|id| view! { " " <a href=AppRoute::Agent(id).href()>"Open it"</a> });
     view! {
         <p class="history-note history-failed" role="alert">
             {said.text}
-            {link}
         </p>
     }
 }

@@ -17,6 +17,7 @@ use web_sys::VisibilityState;
 use crate::session;
 use crate::ui::AppState;
 use crate::ui::follow::FollowBottom;
+use crate::ui::reactive::depend;
 
 /// Poll interval while the agent is active.
 const POLL: Duration = Duration::from_secs(2);
@@ -82,8 +83,8 @@ pub fn screen_feed(
     {
         let fetch = fetch.clone();
         Effect::new(move |_| {
-            status.track();
-            listed_seq.track();
+            depend(&status);
+            depend(&listed_seq);
             fetch();
         });
     }
