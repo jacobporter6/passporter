@@ -228,7 +228,7 @@ async fn current(control: &dyn AgentControl, id: &AgentId) -> Result<herdr::Agen
 /// The agent's placement as herdr has it now: its live name and
 /// workspace, with the workspace label the hub knows only while the
 /// workspace is the same one (unknown otherwise, which fails closed).
-fn fresh_placement(known: Placement, agent: &herdr::Agent) -> Placement {
+pub(super) fn fresh_placement(known: Placement, agent: &herdr::Agent) -> Placement {
     Placement {
         workspace: known
             .workspace

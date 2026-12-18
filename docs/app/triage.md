@@ -37,7 +37,9 @@ filled surface.
 
 Each card shows:
 
-- the agent's name, or its terminal title when herdr has no name;
+- the agent's name, or its terminal title when herdr has no name; for an
+  agent the phone started, its tab's label (which you can
+  [rename](new-agents.md#renaming-an-agent));
 - an **unread dot** for a finished turn you have not opened yet;
 - the **time in state** ("4m", "2h 5m");
 - one line: what a blocked agent is asking, a working agent's **status

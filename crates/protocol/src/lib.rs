@@ -30,6 +30,8 @@
 //! - [`spawn`]: starting a new agent, `GET /v1/projects` and `POST /v1/agents`;
 //!   creating a project, `POST /v1/projects`.
 //! - [`end`]: ending an agent the phone started, `POST /v1/agents/:id/end`.
+//! - [`rename`]: renaming an agent the phone started,
+//!   `POST /v1/agents/:id/rename`.
 //! - [`history`]: past sessions, `GET /v1/history`, reading one and
 //!   resuming it, `POST /v1/history/resume`.
 //! - [`runbook`]: preconfigured operations, `GET /v1/runbooks` and
@@ -66,6 +68,7 @@ mod loose;
 pub mod pending;
 pub mod policy;
 pub mod push;
+pub mod rename;
 pub mod result;
 pub mod runbook;
 pub mod screen;
@@ -126,6 +129,7 @@ pub use push::{
     MAX_NOTICES, NativeRegister, NativeRegistration, Notice, NoticeState, PushEndpoint, PushKey,
     PushMessage, PushPayload, PushSubscriptions,
 };
+pub use rename::{RenameRefusal, RenameRequest, RenameResult};
 pub use result::{ActionResult, RefusalReason};
 pub use runbook::{
     MAX_RUN_LINES, MAX_RUNBOOK_NAME_CHARS, RunState, Runbook, RunbookList, RunbookName,

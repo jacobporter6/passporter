@@ -39,7 +39,7 @@
 //! the same key; the route's own timeout lies beyond that.
 //!
 //! `POST /v1/agents/{id}/end` closes the tab of an agent started here
-//! ([`end`]). `POST /v1/history/resume` starts an indexed past session
+//! ([`end`]); `POST /v1/agents/{id}/rename` relabels it ([`rename`]). `POST /v1/history/resume` starts an indexed past session
 //! again in a spawn tab ([`resume`]), the same way.
 
 mod audit;
@@ -47,6 +47,7 @@ pub mod control;
 pub(crate) mod end;
 mod launch;
 pub(crate) mod projects;
+mod rename;
 mod resume;
 pub(crate) mod tabs;
 
@@ -268,7 +269,8 @@ impl Spawner {
 }
 
 /// The routes for agents in a spawn tab: starting one (`POST /v1/agents`),
-/// ending one (`POST /v1/agents/{id}/end`) and resuming a past session
+/// ending one (`POST /v1/agents/{id}/end`), renaming one
+/// (`POST /v1/agents/{id}/rename`) and resuming a past session
 /// (`POST /v1/history/resume`), all waiting on herdr: the
 /// server gives them their own timeout ([`SpawnSettings::route_timeout`])
 /// and authentication.
@@ -276,6 +278,7 @@ pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/agents", axum::routing::post(post))
         .route("/agents/{id}/end", axum::routing::post(end::post))
+        .route("/agents/{id}/rename", axum::routing::post(rename::post))
         .route("/history/resume", axum::routing::post(resume::post))
 }
 

@@ -6,7 +6,9 @@
 //! what the bridge asks while it serves read-only traffic (`agent.list`,
 //! `agent.get`, `agent.read`, `events.subscribe`) and what starting a new
 //! agent from the phone takes (`workspace.list`, `workspace.create`,
-//! `tab.create`, `agent.start`, `agent.wait`, `agent.prompt`, `tab.close`).
+//! `tab.create`, `agent.start`, `agent.wait`, `agent.prompt`, `tab.close`),
+//! with the tabs it made: `tab.get` and `tab.rename` (the bridge titles
+//! its own agents with their tab's label, and renames them by it).
 //! A started agent is announced on every subscription with
 //! `pane_agent_detected`, as herdr does; a prompted one goes `working`.
 //! For runbooks it plays a tab's shell: a line typed into a fresh pane
@@ -124,12 +126,12 @@ impl FakeAgent {
 
 /// herdr's agent JSON for `agent`, as `agent list` and `agent get` give
 /// it: no `name` for an unnamed agent, no `agent_session` without one.
-fn info(agent: &FakeAgent, seq: u64) -> Value {
+fn info(state: &State, agent: &FakeAgent, seq: u64) -> Value {
     let workspace = agent.workspace();
     let mut info = json!({
         "terminal_id": format!("term_{}", agent.pane.replace(':', "_")),
         "pane_id": agent.pane,
-        "tab_id": format!("{workspace}:t1"),
+        "tab_id": tab_of(state, agent),
         "workspace_id": workspace,
         "agent": agent.kind.wire(),
         "agent_status": agent.status.wire(),
@@ -205,6 +207,8 @@ struct State {
     /// The agents, each with its `state_change_seq`.
     agents: Vec<(FakeAgent, u64)>,
     workspaces: Vec<Made>,
+    /// The tabs the fake made (a fixture agent's is `<workspace>:t1`).
+    tabs: Vec<Made>,
     keyed: Vec<Keyed>,
     /// Methods whose next call fails, with herdr's error code.
     faults: Vec<(String, &'static str)>,
@@ -338,6 +342,31 @@ impl FakeHerdr {
     pub fn typed(&self) -> Vec<(String, String)> {
         self.shared.lock().typed.clone()
     }
+
+    /// The label of the tab the agent in `pane` runs in, if the fake made
+    /// that tab.
+    #[must_use]
+    pub fn tab_label(&self, pane: &str) -> Option<String> {
+        let state = self.shared.lock();
+        let (agent, _) = state.agents.iter().find(|(a, _)| a.pane == pane)?;
+        let tab = tab_of(&state, agent);
+        state
+            .tabs
+            .iter()
+            .find(|t| t.id == tab)
+            .map(|t| t.label.clone())
+    }
+}
+
+/// The tab of `agent`'s pane: the one the fake made it in, else its
+/// workspace's first.
+fn tab_of(state: &State, agent: &FakeAgent) -> String {
+    state
+        .panes
+        .iter()
+        .find(|p| p["pane_id"] == agent.pane.as_str())
+        .and_then(|p| p["tab_id"].as_str())
+        .map_or_else(|| format!("{}:t1", agent.workspace()), str::to_owned)
 }
 
 impl Drop for FakeHerdr {
@@ -426,10 +455,10 @@ fn answer(shared: &Arc<Shared>, method: &str, params: &Value) -> Reply {
     match method {
         "agent.list" => Ok(json!({
             "type": "agent_list",
-            "agents": state.agents.iter().map(|(a, seq)| info(a, *seq)).collect::<Vec<_>>(),
+            "agents": state.agents.iter().map(|(a, seq)| info(&state, a, *seq)).collect::<Vec<_>>(),
         })),
         "agent.get" | "agent.wait" => find(&state)
-            .map(|(agent, seq)| json!({"type": "agent_info", "agent": info(&agent, seq)}))
+            .map(|(agent, seq)| json!({"type": "agent_info", "agent": info(&state, &agent, seq)}))
             .ok_or("agent_not_found"),
         "agent.send_keys" => send_keys(&mut state, target, params),
         "agent.read" => find(&state)
@@ -476,6 +505,20 @@ fn answer(shared: &Arc<Shared>, method: &str, params: &Value) -> Reply {
             let label = params["label"].as_str().unwrap_or_default().to_owned();
             let (tab, pane) = new_tab(&mut state, &ws, &label, params);
             Ok(json!({"type": "tab_created", "tab": tab, "root_pane": pane}))
+        }
+        "tab.get" => tab_info(&state, params),
+        "tab.rename" => {
+            let id = params["tab_id"].as_str().unwrap_or_default();
+            let tab = state
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == id)
+                .ok_or("tab_not_found")?;
+            params["label"]
+                .as_str()
+                .unwrap_or_default()
+                .clone_into(&mut tab.label);
+            tab_info(&state, params)
         }
         "tab.close" => Ok(json!({"type": "ok"})),
         "pane.send_text" => type_line(shared, &mut state, params),
@@ -524,6 +567,22 @@ fn send_keys(state: &mut State, target: &str, params: &Value) -> Reply {
     Ok(json!({"type": "ok"}))
 }
 
+/// `tab_info` for the tab `params["tab_id"]` names, as `tab.get` gives it.
+fn tab_info(state: &State, params: &Value) -> Reply {
+    let id = params["tab_id"].as_str().unwrap_or_default();
+    let tab = state
+        .tabs
+        .iter()
+        .find(|t| t.id == id)
+        .ok_or("tab_not_found")?;
+    let panes = state.panes.iter().filter(|p| p["tab_id"] == id).count();
+    Ok(json!({"type": "tab_info", "tab": {
+        "tab_id": tab.id, "workspace_id": id.split(':').next().unwrap_or_default(),
+        "label": tab.label, "number": 1, "focused": false, "pane_count": panes,
+        "agent_status": "unknown",
+    }}))
+}
+
 fn fresh(state: &mut State) -> u32 {
     state.next += 1;
     state.next
@@ -550,6 +609,10 @@ fn new_tab(state: &mut State, ws: &str, label: &str, params: &Value) -> (Value, 
         "focused": false, "revision": 0,
     });
     state.panes.push(root.clone());
+    state.tabs.push(Made {
+        id: tab.clone(),
+        label: label.to_owned(),
+    });
     (
         json!({
             "tab_id": tab, "workspace_id": ws, "label": label, "number": 1,
@@ -598,7 +661,7 @@ fn start(shared: &Shared, state: &mut State, params: &Value) -> Reply {
             .unwrap_or_default(),
         cwd,
     });
-    let info = info(&agent, 1);
+    let info = info(state, &agent, 1);
     state.agents.push((agent, 1));
     let _ = shared.events.send(json!({
         "event": "pane_agent_detected",
@@ -664,5 +727,5 @@ fn prompt(shared: &Shared, state: &mut State, target: &str, params: &Value) -> R
         .iter()
         .find(|(a, _)| a.pane == target)
         .ok_or("agent_not_found")?;
-    Ok(json!({"type": "agent_prompted", "agent": info(agent, *seq)}))
+    Ok(json!({"type": "agent_prompted", "agent": info(state, agent, *seq)}))
 }

@@ -1,6 +1,6 @@
 //! The extras WASM: the app's rarely used surfaces (the "New agent" and
 //! Runbooks sheets, the Settings groups, the link confirm, the search of
-//! past sessions), with its own Leptos runtime.
+//! past sessions, an agent's rename field), with its own Leptos runtime.
 //!
 //! trunk builds this binary as an ES module (`data-type="worker"` with
 //! `data-bindgen-target="web"` in `index.html`): `extras.js` and

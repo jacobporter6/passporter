@@ -40,6 +40,7 @@ use protocol::{
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
+use super::driver::RefreshQueue;
 use super::mapping::ask;
 
 /// Whether `a` and `b` are the same dialog: equal but for the screen tail,
@@ -76,6 +77,8 @@ pub struct Placement {
 pub struct Hub {
     state: Mutex<State>,
     events: broadcast::Sender<AgentEvent>,
+    /// Panes the registry driver should re-read ([`Hub::reread`]).
+    rereads: Arc<RefreshQueue>,
 }
 
 #[derive(Debug, Default)]
@@ -130,7 +133,21 @@ impl Hub {
         Self {
             state: Mutex::new(State::default()),
             events,
+            rereads: Arc::default(),
         }
+    }
+
+    /// Asks the registry to re-read the agent in `pane` from herdr now,
+    /// rather than at its next status change or resync: for a change
+    /// herdr sends no event for, such as its tab's new label. The hub
+    /// itself stays the driver's to write.
+    pub(crate) fn reread(&self, pane: &herdr::PaneId) {
+        self.rereads.request(pane);
+    }
+
+    /// The queue behind [`Hub::reread`], which the driver drains.
+    pub(super) fn rereads(&self) -> Arc<RefreshQueue> {
+        Arc::clone(&self.rereads)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

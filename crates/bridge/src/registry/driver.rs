@@ -51,6 +51,12 @@
 //! renamed in herdr shows on the phone at the agent's next status change or
 //! resync, and after a bridge restart. A tab that cannot be read, or whose
 //! label is blank, leaves the usual title ([`mapping::to_protocol`]).
+//!
+//! An agent whose tab was read is listed with `can.rename`: the phone
+//! renames it by relabelling that tab (`crate::spawn::rename`), then asks
+//! for the agent to be re-read at once ([`Hub::reread`]), so the new title
+//! does not wait for a status change. Any other agent keeps the title it
+//! reports, and is not offered a rename.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -117,12 +123,15 @@ pub fn spawn<H>(
 where
     H: Herdr + 'static,
 {
+    // Shared with the hub, so a route that changed an agent in herdr (a
+    // rename) can have it re-read at once.
+    let requests = hub.rereads();
     let driver = Driver {
         herdr,
         hub,
         settings,
         watchers: HashMap::new(),
-        requests: Arc::new(RefreshQueue::default()),
+        requests,
         retries: HashMap::new(),
         repos: RepoCache::default(),
         cwds: HashMap::new(),
@@ -147,14 +156,14 @@ fn lifecycle() -> [Subscription; 6] {
 
 /// Panes waiting to be re-read, deduplicated.
 #[derive(Debug, Default)]
-struct RefreshQueue {
+pub(super) struct RefreshQueue {
     pending: Mutex<HashSet<PaneId>>,
     ready: Notify,
 }
 
 impl RefreshQueue {
     /// Asks for `pane` to be re-read; a no-op if it already is pending.
-    fn request(&self, pane: &PaneId) {
+    pub(super) fn request(&self, pane: &PaneId) {
         let added = self
             .pending
             .lock()
@@ -557,6 +566,7 @@ impl<H: Herdr + 'static> Driver<H> {
         let placement = self.placement(agent);
         mapped.quiet_done = self.settings.quiet_done.is_quiet(&placement);
         mapped.can.end = tab.can_end;
+        mapped.can.rename = tab.label.is_some();
         if let Some(title) = tab.label.as_deref().and_then(mapping::tab_title) {
             mapped.title = title;
         }
@@ -770,6 +780,15 @@ mod tests {
         // `start_in` labels every tab `t`; only the bridge's agent takes it.
         until_titled(&hub, &spawned, "t").await;
         until_titled(&hub, &lookalike, &elsewhere).await;
+        // Only the bridge's agent may be renamed (through its tab).
+        let can_rename = |pane: &PaneId| {
+            hub.agents()
+                .into_iter()
+                .find(|agent| agent.id.pane().as_str() == pane.as_str())
+                .is_some_and(|agent| agent.can.rename)
+        };
+        assert!(can_rename(&spawned));
+        assert!(!can_rename(&lookalike));
 
         // Renamed in herdr (the bridge follows no rename event): shown from
         // the agent's next read.
@@ -788,6 +807,11 @@ mod tests {
         herdr.rename_tab(&tab, " ").await.expect("renamed");
         herdr.set_status(&spawned, herdr::AgentStatus::Idle);
         until_titled(&hub, &spawned, SPAWNED).await;
+        // Renamed from the phone: the route asks for a re-read, which
+        // needs no status change.
+        herdr.rename_tab(&tab, "Login bug").await.expect("renamed");
+        hub.reread(&spawned);
+        until_titled(&hub, &spawned, "Login bug").await;
         trigger.trigger();
         task.await.expect("stopped");
     }

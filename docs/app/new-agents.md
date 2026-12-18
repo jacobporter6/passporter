@@ -32,7 +32,8 @@ bridge config has a `[spawn]` table.
 The name labels the agent's tab in herdr, and the phone lists the agent
 under its tab's label. Without a name the tab is labelled with the project.
 Renaming the tab in herdr renames the agent on the phone too, at its next
-status change or within half a minute.
+status change or within half a minute; renaming it on the phone
+([below](#renaming-an-agent)) relabels the same tab.
 
 If the agent asks something before it is ready (Claude's folder-trust
 dialog, say), the first prompt is not sent and the phone says so. Trust the
@@ -62,6 +63,24 @@ Every end is in the audit log before the tab closes.
 With `reap_after_secs` set, the bridge also ends its own agents once they
 have sat idle or done for that long
 ([History index and idle agents](../operations/history.md#ending-idle-agents-spawn-reap_after_secs)).
+
+## Renaming an agent
+
+An agent the phone started (here, or by resuming a past session) has a
+pencil in its header. Tap it: a field opens with the agent's name, selected
+so you can type over it. **Save** (or Enter) renames it; **Cancel** (or
+Escape) leaves it. The rule for names is the one above: one line of up to
+40 characters.
+
+A rename relabels the agent's tab in herdr, so it is the same as renaming
+the tab there: the new name shows on the agent's screen and in the list at
+once, in herdr's tab bar, and after a bridge restart. It is sent straight
+to the bridge, never queued, and is safe to retry when the bridge does not
+answer. Every rename is in the audit log before the tab is relabelled.
+
+Agents you started yourself show no pencil: their title is their herdr
+name or terminal title, not their tab, and their tabs are yours. Rename
+those in herdr.
 
 ## What happens on the dev machine
 

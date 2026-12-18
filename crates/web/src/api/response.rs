@@ -7,7 +7,8 @@
 //! retrying with the same key.
 
 use protocol::{
-    ActionResult, CommandResult, CreateProjectResult, EndResult, RunbookResult, SpawnResult, Tldr,
+    ActionResult, CommandResult, CreateProjectResult, EndResult, RenameResult, RunbookResult,
+    SpawnResult, Tldr,
 };
 use serde::de::DeserializeOwned;
 
@@ -279,6 +280,13 @@ pub fn command_outcome(response: &HttpResponse) -> Result<CommandResult, ApiErro
 /// as [`spawn_outcome`] (a retry with the same key never closes twice).
 pub fn end_outcome(response: &HttpResponse) -> Result<EndResult, ApiError> {
     decided_outcome(response, EndResult::Unknown)
+}
+
+/// Interprets the response to `POST /v1/agents/:id/rename`, by the same
+/// rules as [`spawn_outcome`] (a rename sets the label outright, so a retry
+/// is safe).
+pub fn rename_outcome(response: &HttpResponse) -> Result<RenameResult, ApiError> {
+    decided_outcome(response, RenameResult::Unknown)
 }
 
 /// A known result at any status, `unknown` for an unreadable 2xx, else an

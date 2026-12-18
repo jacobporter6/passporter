@@ -13,6 +13,8 @@
 //!   terminal module ([`Surface::module`]), loaded the same way.
 //! - [`Surface::History`]: the query the search opened with; never sent
 //!   again.
+//! - [`Surface::Rename`]: [`crate::agent::rename::feed`], the agent and
+//!   its title when the field opened; never sent again.
 
 use core::cell::RefCell;
 use std::thread::LocalKey;
@@ -57,7 +59,8 @@ fn module_of(surface: Surface) -> &'static LocalKey<LazyModule> {
         | Surface::Runbooks
         | Surface::Settings
         | Surface::Link
-        | Surface::History => &EXTRAS,
+        | Surface::History
+        | Surface::Rename => &EXTRAS,
     }
 }
 

@@ -117,6 +117,8 @@ pub const TERMINAL: Paths = &["M4 7l5 5-5 5", "M12 17h8"];
 pub const CLOSE: Paths = &["M6 6l12 12", "M18 6L6 18"];
 /// A document with a folded corner: an attached file.
 pub const FILE: Paths = &["M7 3h7l4 4v14H7z", "M14 3v4h4"];
+/// A pencil: rename.
+pub const PENCIL: Paths = &["M4 20h4L19 9l-4-4L4 16z", "M13.5 6.5l4 4"];
 
 /// Renders an icon. Decorative: the surrounding control carries the label.
 #[component]

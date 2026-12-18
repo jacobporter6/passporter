@@ -4,8 +4,8 @@
 
 use protocol::{
     Action, AgentId, CommandRunRequest, CreateProjectRequest, EndRequest, HistoryQuery, PaneId,
-    ResumeRequest, RunbookName, RunbookRunRequest, SessionRef, SpawnRequest, TerminalKeysRequest,
-    ThreadCursor, TurnIndex,
+    RenameRequest, ResumeRequest, RunbookName, RunbookRunRequest, SessionRef, SpawnRequest,
+    TerminalKeysRequest, ThreadCursor, TurnIndex,
 };
 
 use super::auth::BearerToken;
@@ -117,6 +117,8 @@ pub enum Endpoint {
     Resume,
     /// `POST /v1/agents/:id/end`: end an agent the phone started.
     End(AgentId),
+    /// `POST /v1/agents/:id/rename`: rename an agent the phone started.
+    Rename(AgentId),
 }
 
 impl Endpoint {
@@ -168,6 +170,7 @@ impl Endpoint {
             ),
             Self::Resume => "/v1/history/resume".to_owned(),
             Self::End(agent) => format!("/v1/agents/{agent}/end"),
+            Self::Rename(agent) => format!("/v1/agents/{agent}/rename"),
         }
     }
 }
@@ -272,6 +275,21 @@ pub fn post_end(
     Ok(HttpRequest {
         method: Method::Post,
         path: Endpoint::End(agent.clone()).path(),
+        headers: vec![ACCEPT_JSON, CONTENT_JSON],
+        auth,
+        body: Some(serde_json::to_string(request)?),
+    })
+}
+
+/// Builds the `POST /v1/agents/:id/rename` that renames `agent`.
+pub fn post_rename(
+    agent: &AgentId,
+    request: &RenameRequest,
+    auth: Option<BearerToken>,
+) -> Result<HttpRequest, serde_json::Error> {
+    Ok(HttpRequest {
+        method: Method::Post,
+        path: Endpoint::Rename(agent.clone()).path(),
         headers: vec![ACCEPT_JSON, CONTENT_JSON],
         auth,
         body: Some(serde_json::to_string(request)?),
@@ -565,6 +583,10 @@ mod tests {
             ),
             (Endpoint::Resume, "/v1/history/resume"),
             (Endpoint::End(agent()), "/v1/agents/w6:p1~583dc90c/end"),
+            (
+                Endpoint::Rename(agent()),
+                "/v1/agents/w6:p1~583dc90c/rename",
+            ),
         ];
         for (endpoint, want) in cases {
             assert_eq!(endpoint.path(), want);
