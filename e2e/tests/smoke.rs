@@ -1086,6 +1086,53 @@ async fn phone_scrolled_header_respects_the_safe_area() {
     rig.assert_no_problems();
 }
 
+/// Back tapped while the thread is still laying out (a long message
+/// measures itself on the next animation frame) leaves cleanly: work the
+/// screen scheduled finds it gone and does nothing.
+///
+/// The card is opened, and Back tapped, in one script: as soon as a long
+/// message is on the page, a few microtasks later (its measuring is
+/// queued by then) and before the next frame. Then two frames pass, so
+/// anything queued has run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chromium and a web build: run `just e2e`"]
+async fn phone_back_before_the_thread_settles() {
+    let Some(rig) = Rig::start(RigSpec::default()).await else {
+        return;
+    };
+    let page = rig.page().await;
+    let bridge = &rig.bridge;
+    connect(&page, bridge).await;
+    segment_shows(&page, bridge, "done", DONE).await;
+    let left = page
+        .eval(&format!(
+            "new Promise((resolve, reject) => {{ \
+               const frame = () => new Promise(r => requestAnimationFrame(r)); \
+               const leave = async () => {{ \
+                 for (let i = 0; i < 20; i++) await Promise.resolve(); \
+                 const back = document.querySelector('.agent-header .back-link'); \
+                 if (!back) return reject(new Error('no Back on the agent screen')); \
+                 back.click(); \
+                 await frame(); await frame(); \
+                 resolve(location.pathname); \
+               }}; \
+               const seen = () => document.querySelector('.msg-assistant .msg-more') !== null; \
+               const watch = new MutationObserver(() => {{ if (seen()) {{ watch.disconnect(); leave(); }} }}); \
+               watch.observe(document.body, {{ childList: true, subtree: true }}); \
+               const title = [...document.querySelectorAll('.agent-card .agent-title')].find(e => e.textContent === {}); \
+               const card = title?.closest('.agent-card'); \
+               if (!card) {{ watch.disconnect(); return reject(new Error('no card')); }} \
+               card.click(); \
+               setTimeout(() => {{ watch.disconnect(); reject(new Error('no long message within 10 s')); }}, 10000); \
+             }})",
+            js(DONE)
+        ))
+        .await
+        .expect("opens the agent and leaves as its thread lays out");
+    assert_eq!(left, serde_json::json!("/"), "Back returns to triage");
+    rig.assert_no_problems();
+}
+
 /// Resume on a past session that a running agent has open (the finished
 /// agent's) opens that agent, as a resume that started one would: no
 /// error, and nothing started.

@@ -66,6 +66,7 @@ with the token stored where the form stores it.
 | `smoke::phone_resume_a_running_session` | Resume on a past session a running agent has open opens that agent: no error, nothing started |
 | `smoke::phone_secure` | suggested reply (double tap sends once); dictation through the dock mic, send on tap; photo attachment; terminal mode with a decoy |
 | `smoke::phone_renames_an_agent` | a new agent titled by its tab (the project); the pencil's field holds the current name; Save relabels the herdr tab and the new title shows on the screen and in the list |
+| `smoke::phone_back_before_the_thread_settles` | Back tapped while the thread lays out (a long message still to measure) leaves cleanly: nothing scheduled by the agent screen touches it once gone |
 | `reality::agents_as_herdr_reports_them` | unnamed and session-less agents, the swarm's agent listed; status line on tap and on the card; live status changes move cards |
 | `reality::a_codex_agent` | Codex thread from its rollout; approval chips with Codex risk rules; approve sends its key |
 | `reality::chips_and_keypad_answer_a_dialog` | elevated chip locked and explained; Yes sends its key; keypad on the screen view |
