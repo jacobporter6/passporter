@@ -99,7 +99,9 @@ pub(crate) fn ThreadBody(
     ui: BodyUi,
     at_end: Signal<bool>,
     #[prop(optional)] tldr: Option<TldrSlot>,
-    #[prop(optional)] start_at: Option<ThreadCursor>,
+    /// Where the view opens, if not at its end.
+    #[prop(optional_no_strip)]
+    start_at: Option<ThreadCursor>,
     /// The search hit the view is open at, if it is open at one.
     #[prop(optional_no_strip)]
     hit: Option<ThreadCursor>,

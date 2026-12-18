@@ -75,6 +75,10 @@ with the token stored where the form stores it.
 | `reality::past_sessions_are_found_most_recent_first` | past-session search: one word lists the most recent first (an older, shorter match included); the words side by side, in order, rank above the rest |
 | `reality::a_newer_bridge_offers_a_reload` | the update banner after a bridge deploy |
 | `reality::the_notification_names_only_the_users_agents` | a push delivered to the real service worker: the notification names blocked and done user agents, never the swarm's |
+| `threads::a_live_thread_opens_at_its_latest_message` | a long thread (more than a page of items, `World::long_threads`) opens scrolled to its latest message, and again when opened a second time after reading from the top |
+| `threads::a_resumed_session_opens_at_its_latest_message` | Resume on a search hit opens the new agent at the session's latest message |
+| `threads::a_past_session_opens_at_its_latest_message` | a past session opened read-only without a hit loads to its end and opens there |
+| `threads::a_search_hit_opens_at_the_match` | a search hit opens the past session at the matching item, far above the end |
 | `reality::a_push_whose_reason_is_gone_does_not_alert` | a push after the blocked agent was answered and the done one read: one silent notification that closes itself, never "all caught up"; a later empty push leaves a showing alert in place, silently |
 
 Every test also fails on console errors, uncaught exceptions and browser

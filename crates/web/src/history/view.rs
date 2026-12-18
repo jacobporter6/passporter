@@ -2,12 +2,15 @@
 //! static host around [`ThreadBody`] with a thread model of its own.
 //!
 //! It never touches the live threads ([`crate::live::Live::threads`]),
-//! follows no stream, and has no reply bar and no TL;DR. It opens at the
-//! cursor (a search hit; the first item without one) with a page from a
-//! little before it ([`first_since`]), then fetches older pages as the
-//! user scrolls up ([`older_page`]) and later ones as they scroll down (or
-//! at once, while the page is too short to scroll);
-//! everything held is shown. A page that fails to load says so where it
+//! follows no stream, and has no reply bar and no TL;DR. Opened at a
+//! cursor (a search hit), it fetches a page from a little before it
+//! ([`first_since`]), then older pages as the user scrolls up
+//! ([`older_page`]) and later ones as they scroll down (or at once, while
+//! the page is too short to scroll); everything held is shown. Opened
+//! without one, it lands at the session's latest message, as the live
+//! thread does: it fetches every page from the first and follows the end
+//! until the user scrolls, showing the newest items with "Show earlier"
+//! for the rest. A page that fails to load says so where it
 //! would have gone, with a Retry for just that page. A page in a new
 //! numbering (the bridge read the session afresh) has what is held read
 //! again in it ([`reload`]), so the user keeps their place. "From the
@@ -27,7 +30,7 @@ use crate::extras::page::Exports;
 use crate::nav::use_nav;
 use crate::routes::AppRoute;
 use crate::session;
-use crate::ui::follow::FollowBottom;
+use crate::ui::follow::{FollowBottom, scroll_to_bottom};
 use crate::ui::{AppState, NotFound, PageHeader, use_app};
 
 /// Items fetched before the cursor a view opens at, for context.
@@ -114,8 +117,9 @@ impl Failed {
 /// Where the view's fetching is.
 #[derive(Debug, Clone, Copy)]
 struct Paging {
-    /// Where the body opens: the hit, or the first item.
-    start: RwSignal<ThreadCursor>,
+    /// Where the body opens: the hit, or the first item ("From the
+    /// start"); `None` at the latest message.
+    start: RwSignal<Option<ThreadCursor>>,
     /// The lowest `since` fetched from: everything after it is held.
     base: RwSignal<ThreadCursor>,
     /// Where the next later page starts, while the bridge has more.
@@ -127,6 +131,9 @@ struct Paging {
     failed: RwSignal<Option<Failed>>,
     /// Bumped when the view opens again: an older load's pages are dropped.
     opening: StoredValue<u32>,
+    /// Whether the user reads at the end, which a page laid out there
+    /// keeps them at.
+    follow: FollowBottom,
 }
 
 #[component]
@@ -134,10 +141,18 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
     let app = use_app();
     let model = RwSignal::new(ThreadModel::default());
     let hit = cursor;
-    let cursor = cursor.unwrap_or_default();
+    // Opened at the hit: the body's newest turn moves along only once the
+    // user reads at the end, and nothing pulls the page there. Opened
+    // without one: at the end, kept there as its pages load.
+    let follow = if hit.is_some() {
+        FollowBottom::from_above()
+    } else {
+        FollowBottom::new()
+    };
     let paging = Paging {
+        follow,
         start: RwSignal::new(cursor),
-        base: RwSignal::new(first_since(cursor)),
+        base: RwSignal::new(first_since(cursor.unwrap_or_default())),
         next: RwSignal::new(None),
         loading: RwSignal::new(false),
         failed: RwSignal::new(None),
@@ -162,7 +177,7 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
     let from_start = {
         let session = session.clone();
         move |_| {
-            start.set(ThreadCursor(0));
+            start.set(Some(ThreadCursor(0)));
             open(app, &session, model, paging);
         }
     };
@@ -180,9 +195,6 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
     let loading =
         Signal::derive(move || !done(paging.loading.get(), paging.failed.with(Option::is_some)));
     let model = Signal::from(model);
-    // Opened at the hit: the body's newest turn moves along only once the
-    // user reads at the end. Nothing streams in, so nothing is followed.
-    let follow = FollowBottom::from_above();
     let at_end = Signal::derive(move || follow.at_end());
     // Keyed by where it opens: "From the start" draws it afresh.
     let body = move || {
@@ -212,7 +224,7 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
                 <button
                     type="button"
                     class="button button-secondary button-small"
-                    disabled=move || start.get() == ThreadCursor(0)
+                    disabled=move || start.get() == Some(ThreadCursor(0))
                     on:click=from_start
                 >
                     "From the start"
@@ -378,15 +390,15 @@ fn page_on(
 /// The search hit a view opened at `hit` (the route's cursor) and now at
 /// `start` is open at: none once "From the start" has moved it, or when
 /// it was opened without one.
-fn hit_at(hit: Option<ThreadCursor>, start: ThreadCursor) -> Option<ThreadCursor> {
-    hit.filter(|hit| *hit == start)
+fn hit_at(hit: Option<ThreadCursor>, start: Option<ThreadCursor>) -> Option<ThreadCursor> {
+    hit.filter(|hit| Some(*hit) == start)
 }
 
 /// Opens the view at its start: drops what is held, then fetches the
 /// page from just before it.
 fn open(app: AppState, session: &SessionRef, model: RwSignal<ThreadModel>, paging: Paging) {
     paging.opening.update_value(|n| *n = n.wrapping_add(1));
-    let base = first_since(paging.start.get_untracked());
+    let base = first_since(paging.start.get_untracked().unwrap_or_default());
     model.set(ThreadModel::default());
     paging.base.set(base);
     paging.next.set(None);
@@ -477,10 +489,18 @@ fn load(
                     Way::Later => _ = paging.next.try_set(more.then_some(resume)),
                 }
                 // Once the new rows are laid out: a page that does not
-                // fill the window fires no scroll event, so fetch on here.
+                // fill the window fires no scroll event, so fetch on here;
+                // a view opened at the end fetches on to it.
                 request_animation_frame(move || {
                     if current() && paging.loading.try_set(false).is_none() {
-                        page_on(app, &session, model, paging, true);
+                        if paging.start.get_untracked().is_none() {
+                            if paging.follow.at_end() {
+                                scroll_to_bottom();
+                            }
+                            load_later(app, session, model, paging);
+                        } else {
+                            page_on(app, &session, model, paging, true);
+                        }
                     }
                 });
             }
@@ -733,10 +753,11 @@ mod tests {
 
     #[test]
     fn a_hit_is_only_where_the_view_opened_at_one() {
-        let at = ThreadCursor;
-        assert_eq!(hit_at(Some(at(120)), at(120)), Some(at(120)));
-        assert_eq!(hit_at(Some(at(120)), at(0)), None, "from the start");
-        assert_eq!(hit_at(None, at(0)), None, "opened without one");
+        let at = |n| Some(ThreadCursor(n));
+        assert_eq!(hit_at(at(120), at(120)), at(120));
+        assert_eq!(hit_at(at(120), at(0)), None, "from the start");
+        assert_eq!(hit_at(None, None), None, "opened without one, at the end");
+        assert_eq!(hit_at(None, at(0)), None, "and then from the start");
     }
 
     #[test]
