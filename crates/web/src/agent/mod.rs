@@ -39,6 +39,7 @@ use crate::session;
 use crate::triage::StatusPill;
 use crate::ui::format::time_in_state;
 use crate::ui::icons::{self, Icon};
+use crate::ui::reactive::depend;
 use crate::ui::swipe::{Direction, Move, Swipe, translate_x};
 use crate::ui::{AppState, EmptyState, NotFound, use_app};
 use end::{Ask, Next, Reread};
@@ -793,9 +794,9 @@ fn keep_scrollers_marked(
             .with(|t| t.get(&id).map(|m| (m.len(), m.resume())))
     });
     Effect::new(move |_| {
-        panel.track();
-        screen.track();
-        thread.track();
+        depend(&panel);
+        depend(&screen);
+        depend(&thread);
         marks.schedule();
     });
     let resize = window_event_listener(leptos::ev::resize, move |_| marks.schedule());

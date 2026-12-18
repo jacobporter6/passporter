@@ -18,6 +18,7 @@ use crate::extras::{Ask, Surface};
 use crate::idgen::random_key;
 use crate::ui::format::now;
 use crate::ui::icons::{self, Icon};
+use crate::ui::reactive::depend;
 
 thread_local! {
     /// The last run request, until the bridge decides it: kept for the
@@ -122,7 +123,7 @@ fn Sheet(state: State) -> impl IntoView {
     // been missed while disconnected (the stream forgets its runs then).
     let resyncs = Memo::new(move |_| state.feed.with(|feed| feed.resyncs));
     Effect::new(move |_| {
-        resyncs.track();
+        depend(&resyncs);
         state.refresh();
     });
 

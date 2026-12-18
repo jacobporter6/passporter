@@ -31,6 +31,8 @@ mod body;
 mod group;
 mod rows;
 
+use std::collections::HashMap;
+
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use protocol::{Agent, AgentId, AgentStatus, Seq, ThreadCursor};
@@ -44,6 +46,7 @@ use crate::session;
 use crate::ui::AppState;
 use crate::ui::follow::{FollowBottom, Missed, scroll_to_bottom};
 use crate::ui::icons::{self, Icon};
+use crate::ui::reactive::depend;
 use crate::ui::use_app;
 
 /// Items per page request.
@@ -105,25 +108,7 @@ pub fn ThreadView(
 
     keep_synced(live, id.clone(), sync.clone());
 
-    // The body reads this agent's model from a memo. `live.threads` holds
-    // every agent's thread and notifies on any change, so the memo tracks
-    // only this thread's revision: another agent's event costs a lookup,
-    // and this one's a copy of the thread, compared by revision alone.
-    let model = {
-        let id = id.clone();
-        let rev = Memo::new({
-            let id = id.clone();
-            move |_| live.threads.with(|t| t.get(&id).map(ThreadModel::rev))
-        });
-        Memo::new_with_compare(
-            move |_| {
-                rev.track();
-                live.threads
-                    .with_untracked(|t| t.get(&id).cloned().unwrap_or_default())
-            },
-            |old, new| old.map(ThreadModel::rev) != new.map(ThreadModel::rev),
-        )
-    };
+    let model = thread_memo(live.threads, id.clone());
     let empty = Memo::new(move |_| model.with(ThreadModel::is_empty));
     let inferred = Memo::new(move |_| model.with(ThreadModel::inferred));
     let follow = FollowBottom::noting(ui.missed);
@@ -164,6 +149,25 @@ pub fn ThreadView(
             })}
         </div>
     }
+}
+
+/// Agent `id`'s thread out of `threads`, as a memo. `threads` holds every
+/// agent's thread and notifies on any change, so the memo tracks only this
+/// thread's revision: another agent's event costs a lookup, and this one's
+/// a copy of the thread, compared by revision alone.
+fn thread_memo(threads: RwSignal<HashMap<AgentId, ThreadModel>>, id: AgentId) -> Memo<ThreadModel> {
+    let rev = Memo::new({
+        let id = id.clone();
+        move |_| threads.with(|t| t.get(&id).map(ThreadModel::rev))
+    });
+    Memo::new_with_compare(
+        move |_| {
+            // Read, not just tracked (see `crate::ui::reactive`).
+            depend(&rev);
+            threads.with_untracked(|t| t.get(&id).cloned().unwrap_or_default())
+        },
+        |old, new| old.map(ThreadModel::rev) != new.map(ThreadModel::rev),
+    )
 }
 
 /// What lays the thread out, from the agent's list entry: whether it works
@@ -304,9 +308,53 @@ fn arrived(previous: &Option<(ThreadCursor, u64)>, current: &Option<(ThreadCurso
 
 #[cfg(test)]
 mod tests {
-    use protocol::ThreadCursor;
+    use std::collections::HashMap;
 
-    use super::arrived;
+    use leptos::prelude::*;
+    use protocol::{
+        AgentId, ThreadContent, ThreadCursor, ThreadEpoch, ThreadItem, ThreadPage, TurnIndex,
+    };
+
+    use super::{ThreadModel, arrived, thread_memo};
+
+    #[test]
+    fn the_thread_memo_follows_a_page_applied_after_its_first_read() {
+        let a: AgentId = "w1:p1".parse().expect("id");
+        let b: AgentId = "w1:p2".parse().expect("id");
+        let threads = RwSignal::new(HashMap::from([
+            (a.clone(), ThreadModel::default()),
+            (b.clone(), ThreadModel::default()),
+        ]));
+        let model = thread_memo(threads, a.clone());
+        assert!(model.with(ThreadModel::is_empty), "nothing fetched yet");
+
+        let page = ThreadPage {
+            epoch: ThreadEpoch("e".to_owned()),
+            items: vec![ThreadItem {
+                cursor: ThreadCursor(1),
+                turn: TurnIndex(1),
+                rev: 1,
+                at: None,
+                content: ThreadContent::User {
+                    text: "hello".into(),
+                },
+            }],
+            resume_cursor: ThreadCursor(1),
+            truncated_before: None,
+            has_more: false,
+            headlines: Vec::new(),
+            inferred: false,
+        };
+        threads.update(|t| {
+            t.get_mut(&a).expect("held").apply_page(page.clone(), None);
+        });
+        assert_eq!(model.with(ThreadModel::len), 1, "the page shows");
+
+        threads.update(|t| {
+            t.get_mut(&b).expect("held").apply_page(page, None);
+        });
+        assert_eq!(model.with(ThreadModel::len), 1, "another thread's page");
+    }
 
     #[test]
     fn only_a_moving_end_is_news() {

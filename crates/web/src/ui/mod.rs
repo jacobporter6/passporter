@@ -5,6 +5,7 @@ pub mod follow;
 pub mod format;
 pub mod icons;
 pub mod markdown;
+pub mod reactive;
 pub mod swipe;
 
 use core::time::Duration;

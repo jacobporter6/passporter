@@ -276,14 +276,12 @@ fn headed_rows(
     // Laid out apart from the TL;DR choices: a Summarise tap only adds or
     // drops a card.
     let laid = Memo::new(move |_| {
-        headlines_rev.track();
+        let rev = headlines_rev.get();
         let items = items.get();
         let mut plan = plan();
         plan.live = plan.live.and(items.last().map(|item| item.turn));
         let rows = group(items);
-        let lines = model.with_untracked(|m| {
-            lay_out(rows, (m.headlines(), headlines_rev.get_untracked()), plan)
-        });
+        let lines = model.with_untracked(|m| lay_out(rows, (m.headlines(), rev), plan));
         (lines, plan.live)
     });
     move || laid.with(|(lines, live)| asked.with(|asked| with_summaries(lines, asked, *live)))
@@ -326,6 +324,10 @@ impl RowCtx {
     }
 
     /// Whether the user opened `turn` (tracked).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a Trigger has no value to read: tracking it is all it offers"
+    )]
     fn is_opened(self, turn: TurnIndex) -> bool {
         self.turns.track();
         self.folds.with_value(|f| f.opened.contains(&turn))

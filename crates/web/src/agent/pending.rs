@@ -24,6 +24,7 @@ use crate::api::{ApiClient, TimedFetch};
 use crate::live::Live;
 use crate::session::SessionToken;
 use crate::ui::AppState;
+use crate::ui::reactive::depend;
 
 /// How long after a failed read it is retried.
 const RETRY: core::time::Duration = core::time::Duration::from_secs(3);
@@ -71,7 +72,7 @@ pub fn pending_feed(
     let flight = StoredValue::new(Flight::default());
     Effect::new(move |_| {
         let generation = generation.get();
-        listed_seq.track();
+        depend(&listed_seq);
         let blocked = status.get() == Some(AgentStatus::Blocked);
         // A seq change only matters while something is (or may be) asked.
         let wanted =

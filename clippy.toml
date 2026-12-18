@@ -1,3 +1,9 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-print-in-tests = true
+
+# A memo that is only tracked never runs, so it never notifies: depend on
+# reactive values with `ui::reactive::depend` instead (crates/web).
+disallowed-methods = [
+    { path = "reactive_graph::traits::Track::track", reason = "a memo only tracked never runs or notifies; use crate::ui::reactive::depend", allow-invalid = true },
+]
