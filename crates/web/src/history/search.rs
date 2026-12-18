@@ -4,8 +4,9 @@
 //! is a plain link to the session, opened at the matching item. While the
 //! bridge says it is still indexing, the same words are searched again
 //! every [`RECHECK_MS`], the hits staying in place. Each hit has a Resume
-//! button ([`super::resume`]): the page opens the agent it starts, or the
-//! note under the hit says why not.
+//! button ([`super::resume`]): the page opens the agent it starts (or the
+//! running one that has the session already), or the note under the hit
+//! says why not.
 
 use core::cell::Cell;
 use std::rc::Rc;
@@ -405,7 +406,7 @@ mod tests {
     fn a_resume_outcome_outlives_the_rows() {
         let s1 = hit("s1").session;
         let s2 = hit("s2").session;
-        let said = (s1.clone(), Said::plain("already open".to_owned()));
+        let said = (s1.clone(), Said::new("already open".to_owned()));
         assert_eq!(
             said_for(Some(&said), &s1),
             Some(said.1.clone()),
