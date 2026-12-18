@@ -30,6 +30,7 @@ use crate::api::ApiError;
 use crate::extras::Surface;
 use crate::extras::page::Extra;
 use crate::session;
+use crate::ui::reactive::depend;
 use crate::ui::{AppState, use_app};
 
 /// What the confirm is fed: the agent, whether it is at its prompt, and
@@ -279,8 +280,8 @@ pub fn commands_feed(
     let list = RwSignal::new(CommandList::default());
     let round = StoredValue::new(0_u64);
     Effect::new(move |_| {
-        status.track();
-        listed_seq.track();
+        depend(&status);
+        depend(&listed_seq);
         let current = round
             .try_update_value(|r| {
                 *r = r.wrapping_add(1);

@@ -46,6 +46,7 @@ use crate::session;
 use crate::ui::AppState;
 use crate::ui::follow::{FollowBottom, Missed, scroll_to_bottom};
 use crate::ui::icons::{self, Icon};
+use crate::ui::reactive::depend;
 use crate::ui::use_app;
 
 /// Items per page request.
@@ -161,10 +162,8 @@ fn thread_memo(threads: RwSignal<HashMap<AgentId, ThreadModel>>, id: AgentId) ->
     });
     Memo::new_with_compare(
         move |_| {
-            // Read, not just tracked: a memo runs (and subscribes to
-            // `threads`) only once read, so one only ever tracked would
-            // never hear of a change.
-            rev.get();
+            // Read, not just tracked (see `crate::ui::reactive`).
+            depend(&rev);
             threads.with_untracked(|t| t.get(&id).cloned().unwrap_or_default())
         },
         |old, new| old.map(ThreadModel::rev) != new.map(ThreadModel::rev),
