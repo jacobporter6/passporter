@@ -31,9 +31,11 @@ use protocol::{Agent, AgentId, AgentScreen, AgentStatus, EndRequest, Seq};
 use wasm_bindgen::JsCast;
 use web_sys::Element;
 
+use crate::api::ThreadOf;
 use crate::commands::CommandStrip;
 use crate::extras::Surface;
 use crate::extras::page::Extra;
+use crate::find::{FindButton, find_bar};
 use crate::idgen::random_key;
 use crate::live::agents::{Segment, neighbours, next_blocked};
 use crate::live::{Conn, use_live};
@@ -144,6 +146,12 @@ fn AgentView(id: AgentId) -> impl IntoView {
     // What arrived out of view, and fold choices: kept across panel switches.
     let thread_ui = ThreadUi::new();
     keep_scrollers_marked(marks, id.clone(), panel, screen);
+    // The find is in the thread: opening it shows the thread.
+    Effect::new(move |_| {
+        if thread_ui.finding.get() {
+            panel.set(Panel::Thread);
+        }
+    });
 
     // The whole page listens, so a swipe can also start in the header or
     // the tabs; only the panel moves. A click that ends a drag is the
@@ -186,6 +194,7 @@ fn AgentView(id: AgentId) -> impl IntoView {
                 <div class="panel-row">
                     <PagerButton direction=Direction::Previous around=around segment=segment go=go />
                     <PanelTabs panel=panel />
+                    <FindButton open=thread_ui.finding />
                     <PagerButton direction=Direction::Next around=around segment=segment go=go />
                 </div>
                 <div
@@ -209,6 +218,10 @@ fn AgentView(id: AgentId) -> impl IntoView {
                 // The reply bar and "jump to latest" stick to the bottom together.
                 <div class="reply-dock">
                     <JumpToLatest missed=thread_ui.missed />
+                    {
+                        let of = ThreadOf::Agent(id.clone());
+                        move || (thread_ui.finding.get() && panel.get() == Panel::Thread).then(|| find_bar(&of, "", thread_ui.finder, thread_ui.finding))
+                    }
                     <CommandStrip id=id.clone() status=status listed_seq=listed_seq />
                     <ReplyBar id=id.clone() status=status seq=seq key_seq=key_seq listed_seq=listed_seq pending=pending panel=panel title=Signal::derive(move || agent.with(|a| a.as_ref().map(|a| a.title.clone()).unwrap_or_default())) />
                 </div>

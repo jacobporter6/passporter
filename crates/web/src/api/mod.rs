@@ -19,18 +19,18 @@ use core::future::Future;
 
 use protocol::{
     Action, Agent, AgentId, AgentScreen, BridgeVersion, CommandList, CommandResult,
-    CommandRunRequest, CreateProjectRequest, CreateProjectResult, EndRequest, EndResult,
+    CommandRunRequest, CreateProjectRequest, CreateProjectResult, EndRequest, EndResult, FindQuery,
     HistoryHits, HistoryQuery, PaneId, PendingInput, PushKey, PushSubscriptions, RenameRequest,
     RenameResult, ResumeRequest, RunbookList, RunbookName, RunbookResult, RunbookRunRequest,
     SessionRef, SpawnOptions, SpawnRequest, SpawnResult, TerminalKeysRequest, TerminalScreen,
-    ThreadCursor, ThreadPage, TurnIndex,
+    ThreadCursor, ThreadMatches, ThreadPage, TurnIndex,
 };
 use serde::de::DeserializeOwned;
 
 pub use auth::{BearerToken, MemoryToken, TokenSource, Unpaired, parse_pasted_token};
 pub use fetch::{FetchTransport, TimedFetch};
 pub(crate) use fetch::{RawRequest, fetch_raw};
-pub use request::{Endpoint, HttpRequest, Method};
+pub use request::{Endpoint, HttpRequest, Method, ThreadOf};
 pub use response::{
     ActionOutcome, ApiError, HttpResponse, StatusRefresh, SuggestionsRead, TldrRead,
 };
@@ -193,6 +193,13 @@ impl<T: Transport, A: TokenSource> ApiClient<T, A> {
             limit,
         })
         .await
+    }
+
+    /// The items of `of`'s thread that hold `query`'s words:
+    /// `GET /v1/agents/:id/thread/find?q=` or
+    /// `GET /v1/history/:kind/:id/find?q=`.
+    pub async fn find(&self, of: ThreadOf, query: FindQuery) -> Result<ThreadMatches, ApiError> {
+        self.read(&Endpoint::Find(of, query)).await
     }
 
     /// `POST /v1/history/resume`: starts a past session again. Answered

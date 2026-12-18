@@ -7,7 +7,8 @@
 //!   page opened with; it reports what the user searched for
 //!   ([`crate::extras::Ask::Searched`]) so the URL keeps it for Back.
 //! - [`view`](mod@view): one past session, read-only, at
-//!   `/history/:kind/:id#c:cursor`, in the app itself.
+//!   `/history/:kind/:id?q=`, in the app itself, with the find in it
+//!   ([`crate::find`]) open on `q`, a hit's words.
 //! - [`resume`]: starting a past session again, from that view or a hit:
 //!   the request, its retries and what each answer means (host-tested).
 //!

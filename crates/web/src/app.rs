@@ -96,7 +96,7 @@ fn Screens(nav: Nav) -> impl IntoView {
             Some(AppRoute::Pair) => Page::Pair,
             Some(AppRoute::Settings) => Page::Settings,
             Some(AppRoute::History { .. }) => Page::History,
-            Some(AppRoute::HistorySession(..)) => Page::HistorySession,
+            Some(AppRoute::HistorySession { .. }) => Page::HistorySession,
             None => Page::NotFound,
         })
     });

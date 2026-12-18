@@ -62,7 +62,7 @@ flowchart TB
 - **On-demand modules.** Code a screen needs rarely (dictation, pairing,
   the sheets and Settings, the terminal-mode confirm, the push wake) is
   split into separate WASM modules loaded on first use, keeping the main
-  bundle under its budget: 430 KiB gzipped, enforced by `just gate`.
+  bundle under its budget: 432 KiB gzipped, enforced by `just gate`.
 
 ## Past sessions and End
 
@@ -70,11 +70,22 @@ flowchart TB
   by the extras module (`Surface::History`), so its code stays out of the
   main bundle. A snippet is split by its marks into plain text spans, never
   read as Markdown or HTML.
-- **The read-only view** (`/history/:kind/:id#c:cursor`) is in the main
+- **The read-only view** (`/history/:kind/:id?q=`) is in the main
   app: a static host around `ThreadBody`, the thread renderer the live agent
-  screen uses, opened at a cursor (`start_at`). It has its own thread
-  model, pages older and later as you scroll, and no stream, reply bar or
-  TL;DR.
+  screen uses. It opens at the latest message (or, for an old `#c<cursor>`
+  link, at that item, `start_at`), has its own thread model, and no stream,
+  reply bar or TL;DR. A search hit links to it with the words searched in
+  `q`, which open its find bar.
+- **Find in a chat** (`crate::find`) is drawn by the extras module
+  (`Surface::Find`) above the reply bar or at the foot of a past session.
+  The bridge finds (`GET …/thread/find?q=`, `GET
+  /v1/history/:kind/:id/find?q=`): it holds the whole thread, the phone may
+  not. The bar steps through the cursors it answers, newest first, asking
+  the page to reveal each (`Ask::Reveal`): `ThreadBody` widens its window
+  to the item, opens its turn and message and scrolls to it, and a past
+  session fetches the rest of itself first. The bar then marks the words
+  with the CSS Custom Highlight API over the row's text nodes, never by
+  changing its HTML.
 - **Resume** sends only the session (`SessionRef`) through the extras
   module, retrying with the same idempotency key until the bridge decides,
   then opens the new agent.

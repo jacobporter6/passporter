@@ -1,5 +1,5 @@
-//! `GET /v1/history` and `GET /v1/history/{kind}/{id}/thread`. Both answer
-//! 404 while history is off.
+//! `GET /v1/history`, `GET /v1/history/{kind}/{id}/thread` and
+//! `GET /v1/history/{kind}/{id}/find`. All answer 404 while history is off.
 
 use std::sync::Arc;
 
@@ -8,9 +8,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use percent_encoding::percent_decode_str;
-use protocol::{HistoryQuery, SessionRef};
-use serde_json::{Map, Value};
+use protocol::{FindQuery, FindWords, HistoryQuery, SessionRef};
 
 use super::{History, SearchError};
 use crate::server::{AppState, query, thread_query};
@@ -20,6 +18,7 @@ pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/history", get(search))
         .route("/history/{kind}/{id}/thread", get(thread))
+        .route("/history/{kind}/{id}/find", get(find))
 }
 
 /// The history service, or 404 while it is off.
@@ -31,23 +30,7 @@ fn history(state: &AppState) -> Result<Arc<History>, StatusCode> {
 /// other key, a repeated key or a malformed value is a 400. Values are
 /// percent-decoded (`+` is a space).
 fn search_query(raw: Option<&str>) -> Result<HistoryQuery, StatusCode> {
-    let mut wire = Map::new();
-    for pair in query::pairs(raw) {
-        let (key, value) = pair?;
-        let value = percent_decode_str(&value.replace('+', " "))
-            .decode_utf8()
-            .map_err(|_| StatusCode::BAD_REQUEST)?
-            .into_owned();
-        let value = match key {
-            "q" | "kind" => Value::String(value),
-            "limit" => Value::from(value.parse::<u16>().map_err(|_| StatusCode::BAD_REQUEST)?),
-            _ => return Err(StatusCode::BAD_REQUEST),
-        };
-        if wire.insert(key.to_owned(), value).is_some() {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-    }
-    serde_json::from_value(Value::Object(wire)).map_err(|_| StatusCode::BAD_REQUEST)
+    query::strict(raw, &["limit"])
 }
 
 /// The past sessions matching the query, ranked as
@@ -98,6 +81,36 @@ async fn thread(
     };
     match tokio::task::spawn_blocking(move || history.page(&session, since, limit)).await {
         Ok(Some(page)) => Json(page).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => {
+            tracing::error!(%error, "history read task failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// The items of a past session's thread that hold the query's words,
+/// as [`protocol::ThreadMatches`] (the find in the read-only view). 400
+/// for a malformed kind, id or query, 404 for a session that is not
+/// indexed (or whose transcript its adapter does not own).
+async fn find(
+    State(state): State<AppState>,
+    Path((kind, id)): Path<(String, String)>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let history = match history(&state) {
+        Ok(history) => history,
+        Err(status) => return status.into_response(),
+    };
+    let Ok(session) = SessionRef::from_segments(&kind, &id) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let words = match query::strict::<FindQuery>(raw.as_deref(), &[]) {
+        Ok(query) => FindWords::new(query.q.as_str()),
+        Err(status) => return status.into_response(),
+    };
+    match tokio::task::spawn_blocking(move || history.find(&session, &words)).await {
+        Ok(Some(matches)) => Json(matches).into_response(),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => {
             tracing::error!(%error, "history read task failed");

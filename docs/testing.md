@@ -79,7 +79,9 @@ with the token stored where the form stores it.
 | `threads::a_live_thread_opens_at_its_latest_message` | a long thread (more than a page of items, `World::long_threads`) opens scrolled to its latest message, and again when opened a second time after reading from the top |
 | `threads::a_resumed_session_opens_at_its_latest_message` | Resume on a search hit opens the new agent at the session's latest message |
 | `threads::a_past_session_opens_at_its_latest_message` | a past session opened read-only without a hit loads to its end and opens there |
-| `threads::a_search_hit_opens_at_the_match` | a search hit opens the past session at the matching item, far above the end |
+| `threads::a_search_hit_opens_at_the_latest_message_ready_to_find` | a search hit opens the past session at its latest message with `?q=` and the find bar holding the words, not stepped; one tap on "older" reveals the match, far above the window shown at first, with the word marked |
+| `threads::find_reveals_a_match_the_view_has_not_loaded` | the find bar closes and opens again; in a past session opened "From the start" (its first page only), a step to a match beyond it loads the rest and reveals it |
+| `threads::find_steps_through_a_live_thread_newest_first` | the find in a live agent's thread: "2 matches", the newest first ("1 of 2"), then one far above the window shown at first ("2 of 2"), and back |
 | `reality::a_push_whose_reason_is_gone_does_not_alert` | a push after the blocked agent was answered and the done one read: one silent notification that closes itself, never "all caught up"; a later empty push leaves a showing alert in place, silently |
 
 Every test also fails on console errors, uncaught exceptions and browser

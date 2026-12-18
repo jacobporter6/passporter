@@ -57,10 +57,13 @@ pub(super) struct Fold {
     pub(super) folds: StoredValue<FoldMemory>,
     /// Rows of this turn and later start open.
     pub(super) open_turn: Memo<Option<TurnIndex>>,
+    /// The item the view is at (opened at, or found): it starts open too.
+    pub(super) target: Memo<Option<ThreadCursor>>,
 }
 
 /// A foldable row's open state: the user's choice once made (kept for the
-/// agent screen's life), else open from the open turn on.
+/// agent screen's life), else open from the open turn on, or while the
+/// view is at it.
 #[derive(Debug, Clone, Copy)]
 struct FoldState {
     fold: Fold,
@@ -79,10 +82,12 @@ impl FoldState {
     /// Whether the row is open (tracked).
     fn is_open(self) -> bool {
         self.choice.get().unwrap_or_else(|| {
-            self.fold
-                .open_turn
-                .get()
-                .is_some_and(|from| self.fold.turn >= from)
+            self.fold.target.get() == Some(self.fold.cursor)
+                || self
+                    .fold
+                    .open_turn
+                    .get()
+                    .is_some_and(|from| self.fold.turn >= from)
         })
     }
 

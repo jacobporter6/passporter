@@ -268,6 +268,7 @@ fn router(state: AppState) -> Router {
         .route("/agents/{id}/car-reply", post(crate::actions::car::post))
         .route("/actions", post(crate::actions::post))
         .route("/agents/{id}/thread", get(views::thread))
+        .route("/agents/{id}/thread/find", get(views::find))
         .route("/agents/{id}/screen", get(views::screen))
         .route("/agents/{id}/suggestions", get(suggestions::suggestions))
         .route("/agents/{id}/status", post(status::refresh))

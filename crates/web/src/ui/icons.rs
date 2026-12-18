@@ -31,6 +31,10 @@ pub const SLIDERS: Paths = &[
 pub const BACK: Paths = &["M15 18l-6-6 6-6"];
 /// Chevron pointing right: drill in.
 pub const CHEVRON: Paths = &["M9 6l6 6-6 6"];
+/// Chevron pointing up: an older match.
+pub const CHEVRON_UP: Paths = &["M6 15l6-6 6 6"];
+/// Chevron pointing down: a newer match.
+pub const CHEVRON_DOWN: Paths = &["M6 9l6 6 6-6"];
 /// QR code.
 pub const QR: Paths = &[
     "M4 4h6v6H4z",

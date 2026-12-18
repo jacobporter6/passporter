@@ -1,9 +1,9 @@
-//! One past session, read-only, at `/history/:kind/:id#c:cursor`: a
+//! One past session, read-only, at `/history/:kind/:id?q=#c:cursor`: a
 //! static host around [`ThreadBody`] with a thread model of its own.
 //!
 //! It never touches the live threads ([`crate::live::Live::threads`]),
 //! follows no stream, and has no reply bar and no TL;DR. Opened at a
-//! cursor (a search hit), it fetches a page from a little before it
+//! cursor (a `#c` link), it fetches a page from a little before it
 //! ([`first_since`]), then older pages as the user scrolls up
 //! ([`older_page`]) and later ones as they scroll down (or at once, while
 //! the page is too short to scroll); everything held is shown. Opened
@@ -14,8 +14,15 @@
 //! would have gone, with a Retry for just that page. A page in a new
 //! numbering (the bridge read the session afresh) has what is held read
 //! again in it ([`reload`]), so the user keeps their place. "From the
-//! start" opens it again at the first item. Resume starts the session again ([`super::resume`], through
-//! the extras module) and opens its agent.
+//! start" opens it again at the first item, paging as the user scrolls.
+//! Resume starts the session again ([`super::resume`], through the extras
+//! module) and opens its agent.
+//!
+//! The magnifier opens the find in the session ([`crate::find`]); opened
+//! from a search hit (`?q=`) it is open already, holding the hit's words,
+//! with the page still at the latest message. Once the find steps, the
+//! view fetches the whole session (older pages first, [`load_rest`]), so
+//! any match can be revealed ([`find_whole`]).
 
 use js_sys::Array;
 use leptos::prelude::*;
@@ -26,7 +33,9 @@ use super::resume::Said;
 use super::resume_note;
 use crate::agent::model::ThreadModel;
 use crate::agent::thread::{BodyUi, Layout, ThreadBody};
+use crate::api::ThreadOf;
 use crate::extras::page::Exports;
+use crate::find::{FindButton, Finder, find_bar};
 use crate::nav::use_nav;
 use crate::routes::AppRoute;
 use crate::session;
@@ -69,8 +78,8 @@ pub fn older_page(base: ThreadCursor) -> Option<(ThreadCursor, u32)> {
 pub fn HistorySessionPage() -> impl IntoView {
     let route = use_nav().route();
     move || match route.get() {
-        Some(AppRoute::HistorySession(session, cursor)) => {
-            view! { <SessionView session=session cursor=cursor /> }.into_any()
+        Some(AppRoute::HistorySession { session, at, q }) => {
+            view! { <SessionView session=session cursor=at q=q /> }.into_any()
         }
         _ => view! { <NotFound /> }.into_any(),
     }
@@ -134,10 +143,14 @@ struct Paging {
     /// Whether the user reads at the end, which a page laid out there
     /// keeps them at.
     follow: FollowBottom,
+    /// Every page is fetched, not only those the user scrolls to: opened
+    /// at the latest message, or once the find has stepped (since the
+    /// view last opened "From the start").
+    whole: RwSignal<bool>,
 }
 
 #[component]
-fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoView {
+fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>, q: String) -> impl IntoView {
     let app = use_app();
     let model = RwSignal::new(ThreadModel::default());
     let hit = cursor;
@@ -157,6 +170,7 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
         loading: RwSignal::new(false),
         failed: RwSignal::new(None),
         opening: StoredValue::new(0),
+        whole: RwSignal::new(cursor.is_none()),
     };
     // Back to the search it came from, with its words. Tracked: the
     // previous route is set once the navigation has settled.
@@ -169,6 +183,9 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
 
     let start = paging.start;
     open(app, &session, model, paging);
+    let finder = Finder::new();
+    let finding = RwSignal::new(!q.is_empty());
+    find_whole(app, &session, model, paging, finder);
     let on_scroll = window_event_listener(leptos::ev::scroll, {
         let session = session.clone();
         move |_| page_on(app, &session, model, paging, false)
@@ -178,6 +195,8 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
         let session = session.clone();
         move |_| {
             start.set(Some(ThreadCursor(0)));
+            // Pages as the user scrolls, until the find steps.
+            paging.whole.set(false);
             open(app, &session, model, paging);
         }
     };
@@ -201,10 +220,11 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
         let at = start.get();
         let hit = hit_at(hit, at);
         view! {
-            <ThreadBody model=model layout=layout ui=ui at_end=at_end start_at=at hit=hit loading=loading />
+            <ThreadBody model=model layout=layout ui=ui at_end=at_end start_at=at hit=hit loading=loading finder=finder />
         }
     };
     let said = RwSignal::new(None::<Said>);
+    let of = ThreadOf::Session(session.clone());
     let note = move || {
         if paging.failed.with(Option::is_some) {
             return None;
@@ -220,6 +240,7 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
     view! {
         <section class="page page-history-session">
             <PageHeader title=title subtitle=subtitle back=back>
+                <FindButton open=finding />
                 <ResumeButton session=session said=said />
                 <button
                     type="button"
@@ -240,6 +261,9 @@ fn SessionView(session: SessionRef, cursor: Option<ThreadCursor>) -> impl IntoVi
                 {body}
                 {move || failed_at(Edge::Bottom)}
             </div>
+            {move || finding.get().then(|| {
+                find_bar(&of, &q, finder, finding)
+            })}
         </section>
     }
 }
@@ -282,6 +306,30 @@ fn ResumeButton(session: SessionRef, said: RwSignal<Option<Said>>) -> impl IntoV
             {move || if busy.get() { "Resuming…" } else { "Resume" }}
         </button>
     }
+}
+
+/// Keeps `finder` told whether the view holds all it will (the whole
+/// session, or a fetch failed and waits for its Retry), and has the view
+/// fetch the whole session once the find steps.
+fn find_whole(
+    app: AppState,
+    session: &SessionRef,
+    model: RwSignal<ThreadModel>,
+    paging: Paging,
+    finder: Finder,
+) {
+    let session = session.clone();
+    Effect::new(move |_| {
+        let held = paging.base.get().0 == 0 && paging.next.with(Option::is_none);
+        let complete = paging.failed.with(Option::is_some) || (held && !paging.loading.get());
+        if finder.complete.get_untracked() != complete {
+            finder.complete.set(complete);
+        }
+        if finder.at().is_some() && !paging.whole.get_untracked() {
+            paging.whole.set(true);
+            load_rest(app, session.clone(), model, paging);
+        }
+    });
 }
 
 /// The failed fetch's error at `edge`, if it failed there, with a Retry
@@ -427,6 +475,16 @@ fn load_older(app: AppState, session: SessionRef, model: RwSignal<ThreadModel>, 
     }
 }
 
+/// Fetches the next page of the whole session: the one before what is
+/// held, then (once the start is held) the one after it.
+fn load_rest(app: AppState, session: SessionRef, model: RwSignal<ThreadModel>, paging: Paging) {
+    if older_page(paging.base.get_untracked()).is_some() {
+        load_older(app, session, model, paging);
+    } else {
+        load_later(app, session, model, paging);
+    }
+}
+
 /// Fetches the page after what is held, unless the end is held.
 fn load_later(app: AppState, session: SessionRef, model: RwSignal<ThreadModel>, paging: Paging) {
     if let Some(since) = paging.next.get_untracked().filter(|_| idle(paging)) {
@@ -490,14 +548,14 @@ fn load(
                 }
                 // Once the new rows are laid out: a page that does not
                 // fill the window fires no scroll event, so fetch on here;
-                // a view opened at the end fetches on to it.
+                // a view opened at the end (or finding) fetches on to it.
                 request_animation_frame(move || {
                     if current() && paging.loading.try_set(false).is_none() {
-                        if paging.start.get_untracked().is_none() {
-                            if paging.follow.at_end() {
-                                scroll_to_bottom();
-                            }
-                            load_later(app, session, model, paging);
+                        if paging.start.get_untracked().is_none() && paging.follow.at_end() {
+                            scroll_to_bottom();
+                        }
+                        if paging.whole.get_untracked() {
+                            load_rest(app, session, model, paging);
                         } else {
                             page_on(app, &session, model, paging, true);
                         }
@@ -567,7 +625,11 @@ fn reload(
                 }
                 request_animation_frame(move || {
                     if current() && paging.loading.try_set(false).is_none() {
-                        page_on(app, &session, model, paging, false);
+                        if paging.whole.get_untracked() {
+                            load_rest(app, session, model, paging);
+                        } else {
+                            page_on(app, &session, model, paging, false);
+                        }
                     }
                 });
                 return;

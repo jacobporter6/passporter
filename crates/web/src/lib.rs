@@ -44,6 +44,7 @@ pub mod app;
 pub mod attach;
 pub mod commands;
 pub mod extras;
+pub mod find;
 pub mod history;
 pub mod idgen;
 pub mod lazy;

@@ -3787,6 +3787,20 @@ details[open] > .tool-summary::before {
   font-weight: var(--weight-medium);
 }
 
+/* Resume, find and "From the start" wrap under the title on a narrow
+   phone rather than squeezing it. */
+.page-history-session .page-header {
+  flex-wrap: wrap;
+}
+
+.page-history-session .page-titles {
+  flex-basis: 10rem;
+}
+
+.page-history-session .page-actions {
+  margin-inline-start: auto;
+}
+
 .page-history-session .page-subtitle {
   overflow: hidden;
   font-family: var(--font-mono);
@@ -3796,4 +3810,89 @@ details[open] > .tool-summary::before {
 
 .history-thread > .button[hidden] {
   display: none;
+}
+
+/* ---------- Find in a chat ---------- */
+
+/* Above the dock: on the agent screen inside the reply dock, over the
+   reply bar; on a past session, sticky at the foot of the page. */
+.find-dock {
+  margin-bottom: var(--space-2);
+}
+
+.page-history-session > .find-dock {
+  position: sticky;
+  bottom: calc(var(--viewport-bottom-inset) + var(--dock-h) + var(--safe-b) + var(--space-2));
+  z-index: 3;
+  margin: var(--space-3) 0 0;
+}
+
+.find-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1);
+  border: 1px solid var(--c-hairline-strong);
+  border-radius: var(--radius-pill);
+  background: var(--c-surface-2);
+  box-shadow: var(--shadow-1);
+}
+
+.find-input {
+  min-height: 40px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+}
+
+/* The bar's own close button clears and closes; no second "×". */
+.find-input::-webkit-search-cancel-button {
+  appearance: none;
+}
+
+/* The bar shows the focus, not the box inside it. */
+.find-input:focus-visible {
+  outline: none;
+}
+
+.find-bar:has(.find-input:focus-visible) {
+  border-color: var(--c-text-2);
+}
+
+.find-count {
+  flex: none;
+  max-width: 40%;
+  overflow: hidden;
+  color: var(--c-text-3);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.find-failed {
+  color: var(--c-danger);
+}
+
+.find-bar .icon-button {
+  width: 40px;
+  height: 40px;
+}
+
+.find-bar .icon-button:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.find-button[aria-pressed="true"] {
+  background: var(--c-surface-3);
+  color: var(--c-text);
+}
+
+/* The found words: a range highlight over the text, never markup. */
+::highlight(find-match) {
+  background-color: color-mix(in srgb, var(--c-working) 35%, transparent);
+  color: var(--c-text);
+  text-decoration: underline 2px var(--c-working);
+  text-underline-offset: 3px;
 }

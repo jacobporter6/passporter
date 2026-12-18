@@ -1,5 +1,5 @@
-//! `GET /v1/agents/:id/thread` (synthetic transcripts) and
-//! `GET /v1/agents/:id/screen`.
+//! `GET /v1/agents/:id/thread` and `GET /v1/agents/:id/thread/find`
+//! (synthetic transcripts), and `GET /v1/agents/:id/screen`.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -8,7 +8,10 @@ use std::sync::Arc;
 use transcripts::claude::ClaudeAdapter;
 
 use herdr::{AgentSession, AgentStatus, PaneId};
-use protocol::{AgentEvent, AgentScreen, MAX_SCREEN_LINES, Seq, ThreadContent, ThreadPage};
+use protocol::{
+    AgentEvent, AgentScreen, MAX_SCREEN_LINES, Seq, ThreadContent, ThreadCursor, ThreadMatches,
+    ThreadPage,
+};
 use serde_json::json;
 
 use crate::agents::start_agent;
@@ -141,6 +144,63 @@ async fn thread_pages_follow_the_transcript() {
     f.bridge.stop().await.expect("clean stop");
 }
 
+async fn find(bridge: &Bridge, id: &str, q: &str) -> ThreadMatches {
+    let response = bridge
+        .get_authed(&format!("/v1/agents/{id}/thread/find?q={q}"))
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    serde_json::from_str(&response.body).expect("matches")
+}
+
+#[tokio::test]
+async fn find_lists_the_messages_that_hold_every_word() {
+    let f = claude_fixture().await;
+    append(
+        &f.transcript,
+        &(user("deploy the Zeppelin build") + &assistant("the zeppelin deployment is done")),
+    );
+    let first = page(&f.bridge, &f.id, "").await;
+    let cursor = |text: &str| {
+        first
+            .items
+            .iter()
+            .find(|item| texts(std::slice::from_ref(item))[0].ends_with(text))
+            .map(|item| item.cursor)
+            .expect("on the page")
+    };
+    let both = vec![
+        cursor("deploy the Zeppelin build"),
+        cursor("the zeppelin deployment is done"),
+    ];
+    assert_eq!(find(&f.bridge, &f.id, "zeppelin").await.cursors, both);
+    assert_eq!(find(&f.bridge, &f.id, "DEPLOY%20zepp").await.cursors, both);
+    assert_eq!(
+        find(&f.bridge, &f.id, "build+zeppelin").await.cursors,
+        both[..1],
+        "every word, in any order"
+    );
+    assert_eq!(
+        find(&f.bridge, &f.id, "eploy").await,
+        ThreadMatches::default()
+    );
+
+    // Read up to date, numbered as the pages are.
+    append(&f.transcript, &assistant("one more zeppelin"));
+    let later = find(&f.bridge, &f.id, "zeppelin").await;
+    assert_eq!(later.cursors.len(), 3);
+    assert!(later.cursors[2] > ThreadCursor(both[1].0));
+    for bad in ["", "?q=", "?q=x&since=1", "?q=a%0Ab", "?q=x&q=y"] {
+        let path = format!("/v1/agents/{}/thread/find{bad}", f.id);
+        assert_eq!(f.bridge.get_authed(&path).await.status, 400, "{bad}");
+    }
+    let missing = f
+        .bridge
+        .get_authed("/v1/agents/w99:p9/thread/find?q=x")
+        .await;
+    assert_eq!(missing.status, 404);
+    f.bridge.stop().await.expect("clean stop");
+}
+
 #[tokio::test]
 async fn new_thread_items_are_pushed_on_the_stream() {
     let f = claude_fixture().await;
@@ -190,6 +250,8 @@ async fn threads_without_a_transcript_are_empty_and_unknown_agents_404() {
         .expect("codex agent");
     let empty = page(&f.bridge, &codex.id.to_string(), "").await;
     assert_eq!(empty.items, []);
+    let none = find(&f.bridge, &codex.id.to_string(), "hello").await;
+    assert_eq!(none, ThreadMatches::default());
 
     let gone = format!("{}~00000000-0000-4000-8000-000000000000", f.pane);
     let path = format!("/v1/agents/{gone}/thread");

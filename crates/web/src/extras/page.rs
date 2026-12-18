@@ -15,6 +15,8 @@
 //!   again.
 //! - [`Surface::Rename`]: [`crate::agent::rename::feed`], the agent and
 //!   its title when the field opened; never sent again.
+//! - [`Surface::Find`]: whose thread, then the words to open with, a line
+//!   each ([`crate::find::find_bar`]); never sent again.
 
 use core::cell::RefCell;
 use std::thread::LocalKey;
@@ -60,7 +62,8 @@ fn module_of(surface: Surface) -> &'static LocalKey<LazyModule> {
         | Surface::Settings
         | Surface::Link
         | Surface::History
-        | Surface::Rename => &EXTRAS,
+        | Surface::Rename
+        | Surface::Find => &EXTRAS,
     }
 }
 
@@ -325,6 +328,7 @@ fn answer(ctx: &Ctx, ask: Ask, a: JsValue, b: JsValue) -> JsValue {
                     .with_untracked(|all| live_agent(&session, all.iter().map(|a| &a.id)))
             })
             .map_or(JsValue::UNDEFINED, |id| id.to_string().into()),
+        Ask::Reveal => crate::find::reveal(&text),
         Ask::OpenAgent
         | Ask::Forget
         | Ask::ClearSnapshots

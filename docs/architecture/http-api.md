@@ -36,10 +36,12 @@ version.
 | POST | `/v1/agents/:id/commands/run` | session | Terminal mode: commands an agent asks the user to run, and the terminals those runs open. |
 | POST | `/v1/agents/:id/end` | session | Ending an agent the phone started: `POST /v1/agents/{id}/end` (protocol `end`) closes its herdr tab. |
 | GET | `/v1/agents/:id/pending` | session | What the agent is asking now: a `protocol::PendingInput` parsed from its screen while herdr reports it `blocked` (read fresh on every request), else `null`. |
+| POST | `/v1/agents/:id/rename` | session | Renaming an agent the phone started: `POST /v1/agents/{id}/rename` (protocol `rename`) relabels its herdr tab. |
 | GET | `/v1/agents/:id/screen` | session | The agent's terminal tail for the keypad fallback: the visible viewport while it works, else the last `MAX_SCREEN_LINES` lines of recent output (where a dialog's question may have scrolled off the viewport). |
 | POST | `/v1/agents/:id/status` | session | Remake a working agent's status line now (a tap on it; design §6.1, §6.4). |
 | GET | `/v1/agents/:id/suggestions` | session | Short replies to a question at the end of an idle or done agent's last finished turn, offered as chips (a tap sends one; never sent without a tap). |
 | GET | `/v1/agents/:id/thread` | session | The agent's thread after `since`, with its session's recent turn headlines. |
+| GET | `/v1/agents/:id/thread/find` | session | The items of the agent's thread that hold the query's words, as `protocol::ThreadMatches` (the find in the thread). |
 | GET | `/v1/agents/:id/tldr` | session | Without `turn`, the latest finished turn's TL;DR, which only a long turn has. |
 | POST | `/v1/attachments` | session | Attachments (design §5, protocol `attachment`): `POST /v1/attachments` stores one photo or file for the device that sent it, and a prompt naming it gets a line pointing the agent at the file. |
 | POST | `/v1/audio` | session | With a JSON `NewUpload` declares a clip: `201` and its `UploadStatus` (`200` if the phone's own `audioId` was declared before, so a lost reply is harmless; a clip whose transcription failed is queued again). |
@@ -49,7 +51,8 @@ version.
 | POST | `/v1/auth/challenge` | **public** | A single-use challenge for a paired device to sign. |
 | POST | `/v1/auth/pair` | **public** | Registers a device: its P-256 public key, with the one-time code `passporter pair` shows (single use, 5 minutes). |
 | POST | `/v1/auth/session` | **public** | Exchanges a signed challenge for a 15-minute session token. |
-| GET | `/v1/history` | session | The past sessions matching the query, one hit each: the words side by side first, then the most recent. |
+| GET | `/v1/history` | session | The past sessions matching the query, ranked as `protocol::HistoryHits::hits` says, one hit each. |
+| GET | `/v1/history/:kind/:id/find` | session | The items of a past session's thread that hold the query's words, as `protocol::ThreadMatches` (the find in the read-only view). |
 | GET | `/v1/history/:kind/:id/thread` | session | A page of a past session's thread, read-only. |
 | POST | `/v1/history/resume` | session | Start an indexed past session again, in a new spawn tab in the folder it ran in. |
 | GET | `/v1/projects` | session | The projects and kinds this device may start, and whether it may make a project; all empty when spawning is off. |
@@ -67,5 +70,5 @@ version.
 | GET | `/v1/terminals/:pane/screen` | session | The last lines of a terminal this device's run opened, while its pane still runs that terminal. |
 | GET | `/v1/version` | **public** | The bridge's build. |
 
-38 routes. Each description is the first sentence that the handler's doc comment, or its
+41 routes. Each description is the first sentence that the handler's doc comment, or its
 module's, gives for the route.

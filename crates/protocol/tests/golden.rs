@@ -17,14 +17,14 @@ use protocol::{
     Action, ActionKind, ActionResult, Agent, AgentCaps, AgentEvent, AgentId, AgentKind,
     AgentStatus, AllowedKey, AttachmentId, Attachments, AudioId, CarRefusal, ChoosePayload,
     Confidence, CreateProjectRequest, CreateProjectResult, EndRefusal, EndRequest, EndResult,
-    FeedbackText, HistoryHit, HistoryHits, HistoryQuery, IdempotencyKey, InterruptPayload,
-    KeySequence, KeysPayload, OptionId, Origin, PendingId, PendingInput, PendingKind,
-    PendingOption, PendingOptions, PendingSource, ProjectName, ProjectTemplate, PromptPayload,
-    PromptText, RefusalReason, RenameRefusal, RenameRequest, RenameResult, ResumeRequest, Risk,
-    ScreenTail, SearchText, Seq, SessionId, SessionName, SessionRef, SpawnKind, SpawnOptions,
-    SpawnRefusal, SpawnRequest, SpawnResult, StatusLine, StepUpReason, ThreadContent, ThreadCursor,
-    ThreadEpoch, ThreadItem, ThreadPage, Timestamp, Tldr, ToolStatus, Transcript, TurnHeadline,
-    TurnIndex,
+    FeedbackText, FindQuery, HistoryHit, HistoryHits, HistoryQuery, IdempotencyKey,
+    InterruptPayload, KeySequence, KeysPayload, OptionId, Origin, PendingId, PendingInput,
+    PendingKind, PendingOption, PendingOptions, PendingSource, ProjectName, ProjectTemplate,
+    PromptPayload, PromptText, RefusalReason, RenameRefusal, RenameRequest, RenameResult,
+    ResumeRequest, Risk, ScreenTail, SearchText, Seq, SessionId, SessionName, SessionRef,
+    SpawnKind, SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult, StatusLine, StepUpReason,
+    ThreadContent, ThreadCursor, ThreadEpoch, ThreadItem, ThreadMatches, ThreadPage, Timestamp,
+    Tldr, ToolStatus, Transcript, TurnHeadline, TurnIndex,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -815,6 +815,40 @@ fn history_inbound_refuses_unknown_fields_and_outbound_tolerates_new_variants() 
         "a hit of a kind this app predates is skipped"
     );
     assert_eq!(hits.hits[0].session.kind, SpawnKind::Codex);
+}
+
+#[test]
+fn golden_find() {
+    let queries = vec![FindQuery {
+        q: SearchText::new("flaky stream test").unwrap(),
+    }];
+    check(
+        "find_query.json",
+        include_str!("golden/find_query.json"),
+        &queries,
+    );
+    let matches = vec![
+        ThreadMatches {
+            cursors: vec![ThreadCursor(12), ThreadCursor(140), ThreadCursor(812)],
+            more: false,
+        },
+        ThreadMatches {
+            cursors: vec![ThreadCursor(3)],
+            more: true,
+        },
+        ThreadMatches::default(),
+    ];
+    check(
+        "thread_matches.json",
+        include_str!("golden/thread_matches.json"),
+        &matches,
+    );
+}
+
+#[test]
+fn find_inbound_refuses_unknown_fields() {
+    let query = serde_json::json!({ "q": "x", "since": 4 });
+    assert!(serde_json::from_value::<FindQuery>(query).is_err());
 }
 
 #[test]

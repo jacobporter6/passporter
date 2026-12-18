@@ -3,8 +3,8 @@
 //!
 //! The "New agent" sheet, the Runbooks sheet (with the voice-runbook
 //! confirm), the Settings groups, the link confirm, the search of past
-//! sessions and an agent's rename field are compiled into one on-demand module, with its own Leptos
-//! runtime, rather than the app, whose WASM has no room for views opened a
+//! sessions, an agent's rename field and the find in a chat are compiled
+//! into one on-demand module, with its own Leptos runtime, rather than the app, whose WASM has no room for views opened a
 //! few times a day ([`crate::lazy`]). One module for all of them costs one
 //! runtime, not one each.
 //! `extras.js` and `extras_bg.wasm` are in the shell cache, like the rest
@@ -24,7 +24,7 @@
 //!
 //! Each surface's code lives with its feature: [`crate::spawn`],
 //! [`crate::runbooks`], [`crate::settings`], [`crate::ui::markdown`],
-//! [`crate::history`] and [`crate::agent`].
+//! [`crate::history`], [`crate::agent`] and [`crate::find`].
 
 pub mod mount;
 pub mod page;
@@ -48,11 +48,13 @@ pub enum Surface {
     History,
     /// An agent's rename field ([`crate::agent::rename`]).
     Rename,
+    /// The find in a chat ([`crate::find`]).
+    Find,
 }
 
 impl Surface {
     /// Every surface.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::NewAgent,
         Self::Runbooks,
         Self::Settings,
@@ -60,6 +62,7 @@ impl Surface {
         Self::Command,
         Self::History,
         Self::Rename,
+        Self::Find,
     ];
 
     /// The name the surface crosses the module boundary by.
@@ -73,6 +76,7 @@ impl Surface {
             Self::Command => "command",
             Self::History => "history",
             Self::Rename => "rename",
+            Self::Find => "find",
         }
     }
 
@@ -89,7 +93,8 @@ impl Surface {
             | Self::Settings
             | Self::Link
             | Self::History
-            | Self::Rename => "extras",
+            | Self::Rename
+            | Self::Find => "extras",
         }
     }
 
@@ -109,7 +114,10 @@ impl Surface {
     /// filling it: where its loading spinner goes.
     #[must_use]
     pub const fn floats(self) -> bool {
-        !matches!(self, Self::Settings | Self::History | Self::Rename)
+        !matches!(
+            self,
+            Self::Settings | Self::History | Self::Rename | Self::Find
+        )
     }
 
     /// What the user calls it, for "… didn't load".
@@ -123,6 +131,7 @@ impl Surface {
             Self::Command => "The command",
             Self::History => "Search",
             Self::Rename => "Rename",
+            Self::Find => "Find",
         }
     }
 }
@@ -178,11 +187,15 @@ pub enum Ask {
     /// The running agent that has the session with id `a`, when the agent
     /// list has it: its id (a string), or `undefined`.
     LiveAgent,
+    /// Reveals the thread item with cursor `a` (its number as text) for
+    /// the find bar ([`crate::find::reveal`]). A promise of whether it
+    /// was: its row is then `[data-target]`, opened and scrolled to.
+    Reveal,
 }
 
 impl Ask {
     /// Every ask.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Token,
         Self::Unauthorized,
         Self::Toast,
@@ -200,6 +213,7 @@ impl Ask {
         Self::SetPref,
         Self::Searched,
         Self::LiveAgent,
+        Self::Reveal,
     ];
 
     /// The name it crosses the module boundary by.
@@ -223,6 +237,7 @@ impl Ask {
             Self::SetPref => "set-pref",
             Self::Searched => "searched",
             Self::LiveAgent => "live-agent",
+            Self::Reveal => "reveal",
         }
     }
 
