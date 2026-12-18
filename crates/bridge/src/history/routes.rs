@@ -50,7 +50,8 @@ fn search_query(raw: Option<&str>) -> Result<HistoryQuery, StatusCode> {
     serde_json::from_value(Value::Object(wire)).map_err(|_| StatusCode::BAD_REQUEST)
 }
 
-/// The past sessions matching the query, best first, one hit each.
+/// The past sessions matching the query, ranked as
+/// [`protocol::HistoryHits::hits`] says, one hit each.
 /// Answers 503 for a search that a newer one replaced or that ran out of
 /// time.
 async fn search(State(state): State<AppState>, RawQuery(raw): RawQuery) -> Response {

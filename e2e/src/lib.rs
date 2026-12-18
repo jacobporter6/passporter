@@ -387,6 +387,29 @@ impl World {
         }
         std::fs::write(file, jsonl)
     }
+
+    /// Writes a past Claude session that no agent runs: `session` in
+    /// `cwd`, saying `prompt` then `reply`, its transcript last written
+    /// `ago` (the history index leaves files written in the last minute
+    /// for a later sync).
+    ///
+    /// # Errors
+    /// If a folder or the file can't be written.
+    pub fn past_session(
+        &self,
+        cwd: PathBuf,
+        session: &str,
+        prompt: &str,
+        reply: &str,
+        ago: std::time::Duration,
+    ) -> std::io::Result<()> {
+        let agent = FakeAgent::claude("", "", Status::Done, session, cwd);
+        self.claude_transcript(&agent, &simple_transcript(&agent, prompt, reply))?;
+        std::fs::File::options()
+            .write(true)
+            .open(self.transcript_file(&agent))?
+            .set_modified(std::time::SystemTime::now() - ago)
+    }
 }
 
 /// [`REALISTIC`], moved to `agent`'s folder and session.

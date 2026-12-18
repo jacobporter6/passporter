@@ -480,7 +480,9 @@ Risks:     anything it flagged or skipped (failing tests, TODOs, assumptions)
 
 - **Search.** The triage screen's magnifier searches every past Claude Code
   and Codex session (user and assistant text, not tool output), one hit per
-  session, best match first, newest on a tie. Words are matched literally,
+  session. Sessions with the words side by side, in order, come first,
+  then those with them anywhere in one message; the most recent first
+  within each (so one word is newest first). Words are matched literally,
   the last as a prefix. A hit names the project by its folder's name only.
 - **Read-only view.** `/history/:kind/:id#c:cursor` opens a past session at
   the matching item, in a static host around the same thread body the live

@@ -19,7 +19,9 @@ const SNIPPET_TOKENS: u8 = 32;
 /// What marks a cut in a snippet.
 const ELLIPSIS: char = '…';
 
-/// One session that matched, at its best-matching message.
+/// One session that matched, at its best-matching message: one with the
+/// words side by side, in order, when it has one, else the best by bm25,
+/// then the newest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
     /// The kind of agent that ran it.
@@ -47,20 +49,36 @@ pub struct Hit {
     pub more: u32,
 }
 
-/// The best message per session: ranked by bm25 (lower is better), ties
-/// going to the newest; sessions likewise, then by the newest transcript.
+/// The matching sessions, one row each at its best message, at most `?4`:
+/// `?1` is [`Query::all`], `?2` [`Query::phrase`] (null for one word),
+/// `?3` a kind's herdr name or null.
+///
+/// Sessions rank in two tiers, then by recency: first those with a message
+/// holding the words in order, side by side (the phrase), then those with
+/// all the words somewhere in one message; within a tier, the most
+/// recently written transcript first. One word is its own phrase, so a
+/// one-word search ranks by recency alone. A session's hit is a phrase
+/// match when it has one, then its best by bm25 (lower is better), then
+/// its newest.
+///
+/// The phrase matches are looked up once, as a set (they are a subset of
+/// `?1`'s), and only for two words or more.
 const BEST: &str = "
-WITH matched AS MATERIALIZED (
+WITH phrased AS MATERIALIZED (
+    SELECT rowid AS item FROM items_fts WHERE items_fts MATCH ?2
+),
+matched AS MATERIALIZED (
     SELECT items.rowid AS item, items.session AS session, items.at AS at,
-           items.cursor AS cursor, bm25(items_fts) AS score
+           items.cursor AS cursor, bm25(items_fts) AS score,
+           (?2 IS NULL OR items.rowid IN (SELECT item FROM phrased)) AS phrase
     FROM items_fts
     JOIN items ON items.rowid = items_fts.rowid
     JOIN sessions ON sessions.rowid = items.session
-    WHERE items_fts MATCH ?1 AND (?2 IS NULL OR sessions.kind = ?2)
+    WHERE items_fts MATCH ?1 AND (?3 IS NULL OR sessions.kind = ?3)
 ),
 ranked AS (
-    SELECT item, session, score,
-           row_number() OVER (PARTITION BY session ORDER BY score, at DESC, cursor DESC) AS place,
+    SELECT item, session, phrase,
+           row_number() OVER (PARTITION BY session ORDER BY phrase DESC, score, at DESC, cursor DESC) AS place,
            count(*) OVER (PARTITION BY session) AS matches
     FROM matched
 )
@@ -69,8 +87,8 @@ FROM ranked r
 JOIN items i ON i.rowid = r.item
 JOIN sessions s ON s.rowid = r.session
 WHERE r.place = 1
-ORDER BY r.score, s.updated DESC, s.rowid DESC
-LIMIT ?3
+ORDER BY r.phrase DESC, s.updated DESC, s.rowid DESC
+LIMIT ?4
 ";
 
 /// The text around the matches in one message, matches between the mark
@@ -101,7 +119,12 @@ pub(crate) fn search(
     let mut best = conn.prepare_cached(BEST).map_err(err)?;
     let rows = best
         .query_map(
-            (&query, kind, int(u64::try_from(limit).unwrap_or(u64::MAX))),
+            (
+                &query.all,
+                &query.phrase,
+                kind,
+                int(u64::try_from(limit).unwrap_or(u64::MAX)),
+            ),
             |row| {
                 Ok((
                     Row {
@@ -127,7 +150,7 @@ pub(crate) fn search(
         let raw: String = snippet
             .query_row(
                 (
-                    &query,
+                    &query.all,
                     MARK_OPEN.to_string(),
                     MARK_CLOSE.to_string(),
                     ELLIPSIS.to_string(),
@@ -180,11 +203,24 @@ impl Row {
     }
 }
 
-/// The FTS5 query for the user's `text`: every whitespace-separated word
-/// as a quoted string (inner quotes doubled), all required, the last as a
-/// prefix. Words with no letter or digit are left out: the tokenizer would
-/// find nothing in them. `None` when no word is left.
-pub(crate) fn match_expression(text: &str) -> Option<String> {
+/// The FTS5 queries for the user's words.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Query {
+    /// Every word, in any order: what a message must hold to match.
+    pub all: String,
+    /// The words in order, side by side: a message holding them ranks its
+    /// session first ([`BEST`]). `None` for one word, which every match
+    /// holds.
+    pub phrase: Option<String>,
+}
+
+/// The FTS5 queries for the user's `text`: every whitespace-separated word
+/// as a quoted string (inner quotes doubled), the last as a prefix; all
+/// required ([`Query::all`]), or all in order as one phrase
+/// ([`Query::phrase`], for two words or more). Words with no letter or
+/// digit are left out: the tokenizer would find nothing in them. `None`
+/// when no word is left.
+pub(crate) fn match_expression(text: &str) -> Option<Query> {
     let words: Vec<String> = text
         .split_whitespace()
         .map(|word| word.replace([MARK_OPEN, MARK_CLOSE], ""))
@@ -199,7 +235,10 @@ pub(crate) fn match_expression(text: &str) -> Option<String> {
             format!("\"{}\"{star}", word.replace('"', "\"\""))
         })
         .collect();
-    Some(quoted.join(" "))
+    Some(Query {
+        all: quoted.join(" "),
+        phrase: (last > 0).then(|| quoted.join(" + ")),
+    })
 }
 
 /// A snippet as plain text, at most [`MAX_SNIPPET_CHARS`], with the ranges
@@ -248,12 +287,21 @@ mod tests {
     #[test]
     fn words_are_quoted_and_the_last_is_a_prefix() {
         assert_eq!(
-            match_expression("  flaky \"te\"st  mod:x ").as_deref(),
-            Some(r#""flaky" """te""st" "mod:x"*"#)
+            match_expression("  flaky \"te\"st  mod:x "),
+            Some(Query {
+                all: r#""flaky" """te""st" "mod:x"*"#.to_owned(),
+                phrase: Some(r#""flaky" + """te""st" + "mod:x"*"#.to_owned()),
+            })
         );
         assert_eq!(match_expression("- * \" ()"), None);
         assert_eq!(match_expression(""), None);
-        assert_eq!(match_expression("a -").as_deref(), Some(r#""a"*"#));
+        assert_eq!(
+            match_expression("a -"),
+            Some(Query {
+                all: r#""a"*"#.to_owned(),
+                phrase: None,
+            })
+        );
     }
 
     #[test]
