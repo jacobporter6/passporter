@@ -13,6 +13,7 @@
 //!   file and terminal mode.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use e2e::app::{
     RECORDING, RUNBOOK, RUNBOOK_ARGV, Rig, RigSpec, card_titles, click, click_last, connect,
@@ -404,6 +405,52 @@ async fn keyboard_layout(page: &Page<'_>, bridge: &Bridge, field: &str, button: 
         "the viewport inset clears when the keyboard closes",
     )
     .await;
+}
+
+/// [`phone_resume_a_running_session`]'s steps, from triage.
+async fn resume_a_live_session(page: &Page<'_>, bridge: &Bridge, herdr: &FakeHerdr) {
+    expect(
+        page,
+        bridge,
+        "location.pathname === '/' && !!document.querySelector('.history-button:not([hidden])')",
+        "triage offers the search",
+    )
+    .await;
+    click(page, ".history-button").await;
+    expect(
+        page,
+        bridge,
+        "location.pathname === '/history' && !!document.querySelector('.history-input')",
+        "the search opens",
+    )
+    .await;
+    page.eval("document.querySelector('.history-input').focus()")
+        .await
+        .expect("focus");
+    page.insert_text("release notes").await.expect("types");
+    let hit = "[...document.querySelectorAll('.history-results li')] \
+                 .find(li => li.querySelector('.history-snippet')?.textContent.toLowerCase().includes('release notes'))";
+    expect(
+        page,
+        bridge,
+        &format!("!!{hit}?.querySelector('button:not([disabled])')"),
+        "the finished agent's session is found",
+    )
+    .await;
+    page.eval(&format!("{hit}.querySelector('button').click()"))
+        .await
+        .expect("taps Resume");
+    expect(
+        page,
+        bridge,
+        &format!(
+            "location.pathname.startsWith({}) && !document.querySelector('.history-failed')",
+            js(&format!("/agent/{DONE_PANE}"))
+        ),
+        "Resume opens the agent that has the session",
+    )
+    .await;
+    assert!(herdr.started().is_empty(), "nothing was started");
 }
 
 /// Starts a new agent from triage: the `+` beside the segments opens the
@@ -1037,4 +1084,34 @@ async fn phone_scrolled_header_respects_the_safe_area() {
     )
     .await;
     rig.assert_no_problems();
+}
+
+/// Resume on a past session that a running agent has open (the finished
+/// agent's) opens that agent, as a resume that started one would: no
+/// error, and nothing started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chromium and a web build: run `just e2e`"]
+async fn phone_resume_a_running_session() {
+    let Some(rig) = Rig::start_with(RigSpec::default(), |root| {
+        let world = World::create(root)?;
+        // An idle agent last wrote its transcript a while ago; the index
+        // leaves a file written in the last minute for later.
+        if let Some(done) = world.agents.iter().find(|a| a.pane == DONE_PANE) {
+            std::fs::File::options()
+                .write(true)
+                .open(world.transcript_file(done))?
+                .set_modified(SystemTime::now() - Duration::from_secs(3_600))?;
+        }
+        Ok(world)
+    })
+    .await
+    else {
+        return;
+    };
+    let page = rig.page().await;
+    let bridge = &rig.bridge;
+    connect(&page, bridge).await;
+    resume_a_live_session(&page, bridge, &rig.herdr).await;
+    // The bridge's refusal, which Chromium logs as a failed load.
+    rig.assert_no_problems_but(&["409 (Conflict)"]);
 }
