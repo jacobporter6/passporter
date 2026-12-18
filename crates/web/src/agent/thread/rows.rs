@@ -226,10 +226,11 @@ fn LongMessage(text: String, links: LinkPrompt, fold: Fold) -> impl IntoView {
     let state = FoldState::new(fold);
     let fits = RwSignal::new(false);
     let body = NodeRef::<html::Div>::new();
-    // Tracks nothing: runs once, after mount.
+    // Tracks nothing: runs once, after mount. The frame may come after the
+    // message is gone (the user left the agent): then it does nothing.
     Effect::new(move |_| {
         request_animation_frame(move || {
-            let Some(el) = body.get_untracked() else {
+            let Some(el) = body.try_get_untracked().flatten() else {
                 return;
             };
             // Hidden behind its turn's toggle: nothing to measure, so it
