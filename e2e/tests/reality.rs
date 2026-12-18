@@ -4,6 +4,8 @@
 //! Each test reproduces a way a fake that was tidier than reality once
 //! let a bug reach the phone; each runs on its own bridge and browser.
 
+use std::time::Duration;
+
 use e2e::app::{
     RECORDING, Rig, RigSpec, card_titles, click, click_text, comes_true, connect_secure, expect,
     fits_narrow, js, open_card, prompt_reaches_bridge, prompts_executed, segment_lists,
@@ -12,7 +14,7 @@ use e2e::app::{
 use e2e::herdr::{Keyed, Status};
 use e2e::{
     BLOCKED, BLOCKED_PANE, CODEX, DICTATED, DONE, DONE_PANE, DONE_REPLY, NO_SESSION,
-    NO_SESSION_REPLY, STATUS_LINE, SWARM, USER_DONE, WORKING, WORKING_PANE,
+    NO_SESSION_REPLY, STATUS_LINE, SWARM, USER_DONE, WORKING, WORKING_PANE, World,
 };
 use serde_json::{Value, json};
 
@@ -638,6 +640,100 @@ async fn dictations_queue_while_one_is_on_its_way() {
     )
     .await;
     assert_eq!(rig.whisper.served(), 2, "both takes were transcribed");
+    rig.assert_no_problems();
+}
+
+/// The projects of the search's hits, top to bottom, once the bridge is
+/// done indexing and they are `want`; fails with the page otherwise.
+async fn search_lists(
+    page: &e2e::cdp::Page<'_>,
+    bridge: &e2e::bridge::Bridge,
+    q: &str,
+    want: &[&str],
+) {
+    page.eval(&format!(
+        "{{
+            const box = document.querySelector('.history-input');
+            box.value = {};
+            box.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        }}",
+        js(q)
+    ))
+    .await
+    .expect("types the words");
+    expect(
+        page,
+        bridge,
+        &format!(
+            "!document.querySelector('.history-note .spinner') \
+             && JSON.stringify([...document.querySelectorAll('.history-hit .history-project')].map(e => e.textContent)) === {}",
+            js(&serde_json::to_string(want).expect("json"))
+        ),
+        &format!("{q:?} lists {want:?}"),
+    )
+    .await;
+}
+
+/// Past sessions found by a search are listed most recent first, an older
+/// session whose message is shorter (which full-text relevance alone puts
+/// first) included; a session holding the words side by side, in order,
+/// still comes before the rest. Reported from the phone: hits came oldest
+/// first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chromium and a web build: run `just e2e`"]
+async fn past_sessions_are_found_most_recent_first() {
+    let Some(rig) = Rig::start_with(RigSpec::default(), |root| {
+        let world = World::create(root)?;
+        let repos = root.join("repos");
+        let past = [
+            (
+                "orchard",
+                "0e2e0000-0000-4000-8000-0000000000c1",
+                "Fix the flaky test.",
+                72,
+            ),
+            (
+                "quarry",
+                "0e2e0000-0000-4000-8000-0000000000c2",
+                "Why is the build slow? One retry loop in the runner is flaky.",
+                48,
+            ),
+            (
+                "harbor",
+                "0e2e0000-0000-4000-8000-0000000000c3",
+                "The test on the runner is flaky again since the last merge; can you look?",
+                1,
+            ),
+        ];
+        for (folder, session, prompt, hours) in past {
+            world.past_session(
+                repos.join(folder),
+                session,
+                prompt,
+                "Looking into it.",
+                Duration::from_hours(hours),
+            )?;
+        }
+        Ok(world)
+    })
+    .await
+    else {
+        return;
+    };
+    let page = rig.page().await;
+    let bridge = &rig.bridge;
+    connect_secure(&page, &rig).await;
+    click(&page, ".history-button").await;
+    expect(
+        &page,
+        bridge,
+        "location.pathname === '/history' && !!document.querySelector('.history-input')",
+        "the search",
+    )
+    .await;
+    search_lists(&page, bridge, "flaky", &["harbor", "quarry", "orchard"]).await;
+    search_lists(&page, bridge, "flaky test", &["orchard", "harbor"]).await;
+    fits_narrow(&page, bridge, "past sessions").await;
     rig.assert_no_problems();
 }
 

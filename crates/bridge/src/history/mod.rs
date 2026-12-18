@@ -276,8 +276,9 @@ impl History {
         SyncState::from_u8(self.sync_state.load(Ordering::Acquire)) == SyncState::Pending
     }
 
-    /// The sessions matching `query`, best first. A search that a newer
-    /// one replaces while it waits, or that runs out of
+    /// The sessions matching `query`, ranked as [`HistoryHits::hits`]
+    /// says. A search that a newer one replaces while it waits, or that
+    /// runs out of
     /// [`HistorySettings::search_time`], is stopped; so is one whose
     /// caller goes away (e.g. its request timed out).
     pub(crate) async fn search(

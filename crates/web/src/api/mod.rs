@@ -160,7 +160,7 @@ impl<T: Transport, A: TokenSource> ApiClient<T, A> {
     }
 
     /// `GET /v1/history?q=&kind=&limit=`: past sessions matching `query`,
-    /// best first.
+    /// ranked as [`HistoryHits::hits`] says.
     pub async fn history(&self, query: HistoryQuery) -> Result<HistoryHits, ApiError> {
         self.read(&Endpoint::History(query)).await
     }

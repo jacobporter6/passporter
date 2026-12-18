@@ -25,7 +25,9 @@ starts it again in a new tab.
    matches as a prefix (`deplo` finds *deploy*).
 3. Each hit shows the agent kind, the project (the name of the folder the
    session ran in), how long ago it was written, and the best matching
-   line with the words marked. One hit per session, best match first.
+   line with the words marked. One hit per session: those with your
+   words side by side, in order, come first, then those with them
+   anywhere in one message; the most recent first within each.
 
 Search covers what you and the agent wrote, not tool output. Words are
 matched as words: quotes, `AND`, `*` and the like are just text. Right

@@ -72,9 +72,11 @@ impl Index {
     }
 
     /// The sessions whose messages contain every word of `text` (the last
-    /// one as a prefix), best match first, at most `limit`; only those of
-    /// `kind` when given. Every word is matched literally: query syntax in
-    /// `text` has no effect.
+    /// one as a prefix), at most `limit`; only those of `kind` when given.
+    /// Sessions with a message holding the words side by side, in order,
+    /// come first, then the rest; the most recently written first within
+    /// each. Every word is matched literally: query syntax in `text` has
+    /// no effect.
     pub fn search(&self, text: &str, kind: Option<AgentKind>, limit: usize) -> Result<Vec<Hit>> {
         search::search(&self.conn, text, kind, limit)
     }

@@ -49,7 +49,7 @@ version.
 | POST | `/v1/auth/challenge` | **public** | A single-use challenge for a paired device to sign. |
 | POST | `/v1/auth/pair` | **public** | Registers a device: its P-256 public key, with the one-time code `passporter pair` shows (single use, 5 minutes). |
 | POST | `/v1/auth/session` | **public** | Exchanges a signed challenge for a 15-minute session token. |
-| GET | `/v1/history` | session | The past sessions matching the query, best first, one hit each. |
+| GET | `/v1/history` | session | The past sessions matching the query, one hit each: the words side by side first, then the most recent. |
 | GET | `/v1/history/:kind/:id/thread` | session | A page of a past session's thread, read-only. |
 | POST | `/v1/history/resume` | session | Start an indexed past session again, in a new spawn tab in the folder it ran in. |
 | GET | `/v1/projects` | session | The projects and kinds this device may start, and whether it may make a project; all empty when spawning is off. |

@@ -168,7 +168,9 @@ impl TryFrom<HistoryQueryWire> for HistoryQuery {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryHits {
-    /// The best-matching sessions, best first, one hit each.
+    /// The matching sessions, one hit each: those with a message holding
+    /// the words side by side, in order, first, then the rest; most
+    /// recently written first within each.
     #[serde(default, deserialize_with = "crate::tolerant::skip_invalid")]
     pub hits: Vec<HistoryHit>,
     /// The bridge is still indexing, so older sessions may be missing.

@@ -70,6 +70,7 @@ with the token stored where the form stores it.
 | `reality::the_outbox_offline_and_stale` | a prompt waits offline and sends once; a stale one becomes a decision, never sent silently; send anyway |
 | `reality::settings_and_dictation_review` | Settings switches persist; full transcripts; review mode's transcript card, Use, Send |
 | `reality::a_long_dictation_keeps_the_screen_on` | a take holds a screen wake lock until it is sent; the screen going off mid-take keeps and uploads what was said, takes the lock again on return while the clip is on its way, and shows it on its card with why it stopped |
+| `reality::past_sessions_are_found_most_recent_first` | past-session search: one word lists the most recent first (an older, shorter match included); the words side by side, in order, rank above the rest |
 | `reality::a_newer_bridge_offers_a_reload` | the update banner after a bridge deploy |
 | `reality::the_notification_names_only_the_users_agents` | a push delivered to the real service worker: the notification names blocked and done user agents, never the swarm's |
 | `reality::a_push_whose_reason_is_gone_does_not_alert` | a push after the blocked agent was answered and the done one read: one silent notification that closes itself, never "all caught up"; a later empty push leaves a showing alert in place, silently |

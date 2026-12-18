@@ -406,19 +406,21 @@ fn query_syntax_is_literal() {
 #[test]
 fn hits_rank_and_mark() {
     let fx = Fixture::new();
-    fx.claude_session(
+    let phrase = fx.claude_session(
         CLAUDE_ID,
         "the flaky test",
         "flaky flaky flaky: the flaky test is flaky",
     );
-    fx.claude_session(
+    let newer = fx.claude_session(
         CLAUDE_OTHER,
         "unrelated words",
-        "one flaky mention among many words here",
+        "one flaky mention, a test among many words here",
     );
+    age(&phrase, Duration::from_hours(2));
+    age(&newer, Duration::from_hours(1));
     let mut index = fx.open();
     sync(&mut index, &fx.adapters());
-    let hits = index.search("flaky", None, 10).expect("search");
+    let hits = index.search("flaky tes", None, 10).expect("search");
     assert_eq!(hits.len(), 2, "one per session");
     assert_eq!(hits[0].id.as_str(), CLAUDE_ID);
     assert_eq!(hits[0].more, 1);
@@ -435,7 +437,7 @@ fn hits_rank_and_mark() {
                 .collect()
         })
         .collect();
-    assert_eq!(marked, ["flaky"]);
+    assert_eq!(marked, ["flaky", "test"]);
     assert!(!hit.snippet.contains('\u{E000}'));
     assert_eq!(index.search("flaky", None, 1).expect("search").len(), 1);
 }
@@ -1011,4 +1013,67 @@ fn equal_matches_across_sessions_go_newest_first() {
             (AgentKind::Claude, CLAUDE_ID.into())
         ]
     );
+}
+
+#[test]
+fn a_newer_session_ranks_above_an_older_one_that_matches_as_well() {
+    let fx = Fixture::new();
+    // The older one's match is a short message, which bm25 alone ranks
+    // first.
+    let older = fx.claude_session(CLAUDE_ID, "flaky", "a");
+    let newer = fx.claude_session(
+        CLAUDE_OTHER,
+        "the build failed again because one test was flaky on the runner today",
+        "a",
+    );
+    age(&older, Duration::from_hours(48));
+    age(&newer, Duration::from_hours(1));
+    let mut index = fx.open();
+    assert_eq!(sync(&mut index, &fx.adapters()).indexed, 2);
+    assert_eq!(
+        ids(&index, "flaky", None),
+        [
+            (AgentKind::Claude, CLAUDE_OTHER.into()),
+            (AgentKind::Claude, CLAUDE_ID.into())
+        ]
+    );
+}
+
+#[test]
+fn the_words_in_order_rank_first_then_the_newest() {
+    let fx = Fixture::new();
+    let phrase = fx.claude_session(CLAUDE_ID, "a", "fix the flaky test in the runner");
+    let scattered = fx.claude_session(CLAUDE_OTHER, "test is flaky", "a");
+    let codex = fx.codex_session("flaky, then a test", "a");
+    age(&phrase, Duration::from_hours(72));
+    age(&scattered, Duration::from_hours(48));
+    age(&codex, Duration::from_hours(1));
+    let mut index = fx.open();
+    assert_eq!(sync(&mut index, &fx.adapters()).indexed, 3);
+    assert_eq!(
+        ids(&index, "flaky te", None),
+        [
+            (AgentKind::Claude, CLAUDE_ID.into()),
+            (AgentKind::Codex, CODEX_ID.into()),
+            (AgentKind::Claude, CLAUDE_OTHER.into())
+        ],
+        "the words in order (the last a prefix) first, then the newest"
+    );
+}
+
+#[test]
+fn a_sessions_hit_is_a_message_with_the_words_in_order() {
+    let fx = Fixture::new();
+    // The user's message is shorter, so bm25 alone would pick it.
+    let path = fx.claude_session(
+        CLAUDE_ID,
+        "test flaky",
+        "so the flaky test fails only when the runner is under load",
+    );
+    let mut index = fx.open();
+    sync(&mut index, &fx.adapters());
+    let hits = index.search("flaky test", None, 10).expect("search");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].more, 1);
+    assert_eq!(hits[0].cursor, cursors(&fx, path, "runner")[0]);
 }
