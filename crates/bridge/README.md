@@ -13,6 +13,7 @@ All `/v1` routes are authenticated except the pairing routes and
 |---|---|---|
 | `GET /v1/agents` | `Agent[]` | |
 | `GET /v1/agents/:id/thread?since=&limit=` | `ThreadPage` | Agents whose kind has a transcript adapter (Claude, Codex; `Agent.can.thread`) once their transcript is found; others get an empty page. `limit` is capped at 500. |
+| `GET /v1/agents/:id/thread/find?q=` | `ThreadMatches` | The find in a chat: the cursors of the user and assistant messages of the agent's thread (read up to date, numbered as its pages) that hold every word of `q` (`protocol::find`), oldest first, the newest 500 at most (`more` if older ones match too). Strict query (`q` only, a `SearchText`; else 400). 404 if the agent is gone; an agent without a transcript has none. |
 | `GET /v1/agents/:id/screen` | `AgentScreen` | Viewport while working, last 60 lines of recent output otherwise. |
 | `GET /v1/agents/:id/pending` | `PendingInput \| null` | `null` unless herdr reports the agent `blocked`; then its screen, read and parsed on every request (see "Pending input" below). |
 | `POST /v1/actions` | `ActionResult` | `prompt`, `keys`, `interrupt`, `choose`. The origin is the session's scope's (`car` for a car session, whatever the body says). |
@@ -25,6 +26,7 @@ All `/v1` routes are authenticated except the pairing routes and
 | `POST /v1/agents/:id/rename` | `RenameResult` | Relabels the herdr tab of an agent the bridge started (`crate::spawn::rename`; `Agent.can.rename`), which is its title, then has the registry re-read it so the list follows at once. Only a `pp-` agent in the `[spawn]` workspace (else 403 `not_spawned`). Strict body `{name}` (a `SessionName`); the label is set outright, so no idempotency key: a retry is safe. 404 `disabled` without `[spawn]`, 404 `gone`; 503 with `Retry-After` when herdr or the audit log failed. Audited first (`"kind": "rename"`, with the name), never from the car. |
 | `GET /v1/history?q=&kind=&limit=` | `HistoryHits` | Searches past Claude and Codex sessions (`crate::history`): strict query (`q` required, at most 200 bytes; `kind` a spawn kind; `limit` 1 to 50, default 20; anything else 400). One hit per session, with its project's folder name and a snippet, never a path. 404 when `[history]` is off. |
 | `GET /v1/history/:kind/:id/thread?since=&limit=` | `ThreadPage` | A past session, read-only: read only from the transcript the index lists and its adapter `owns` (400 for a malformed kind or id, 404 if not indexed or not owned). At most 3 such readers are held. |
+| `GET /v1/history/:kind/:id/find?q=` | `ThreadMatches` | The find in a past session: as `…/thread/find` above, over the same reader its pages come from (so the cursors match them). Same refusals as the thread (400, 404), and 400 for a query that is not `q` alone. |
 | `POST /v1/history/resume` | `SpawnResult` | Starts an indexed past session again in a new spawn tab in its folder (`crate::spawn::resume`). Needs `[spawn]` and `[history] resume = true` (else 404 `disabled`). Strict body `{idempotencyKey, session, createdAt}`; the agent's arguments are only its adapter's `resume_args`. 404 `unknown_session`, 409 `session_live` (a listed agent has it, or another resume of it is under way), 422 `unknown_kind`, 422 `outside_projects` (folder not in a `[spawn]` project, unless `[history] resume_outside_projects = true`), 429 sharing the spawn rate limit. Idempotent, audited first (a `spawn` line with `"resume"`), never from the car. |
 | `GET /v1/runbooks` | `RunbookList` | The `[[runbooks]]` with their exact `argv` and `cwd` and latest run; empty without any. |
 | `POST /v1/runbooks/:name/run` | `RunbookResult` | Runs a configured runbook in its own herdr tab (`crate::runbooks`): idempotent, audited first, one run per runbook, 10 per 10 min per device, never from the car, no client-supplied arguments. Progress goes out as `runbook_updated`. |
@@ -38,7 +40,7 @@ A session of scope `car` (`"scope": "car"` at `POST /v1/auth/session`)
 reaches only `GET /v1/agents`, `GET /v1/agents/:id/pending`,
 `GET /v1/agents/:id/tldr`, `POST /v1/agents/:id/car-reply` and
 `POST /v1/actions`; every other route is 403 and the stream closes.
-That includes End, history search, the history thread and resume.
+That includes End, history search, the history thread, the find in a thread and resume.
 
 `:id` is the agent id (`<pane>` or `<pane>~<session>`). An id whose pane now
 runs another session is 404 on the GET routes and 409 `stale` on actions.

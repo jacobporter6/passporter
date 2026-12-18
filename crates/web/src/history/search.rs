@@ -1,7 +1,8 @@
 //! The search of past sessions, drawn by the extras module
 //! ([`crate::extras::mount`]) below the page's header: a search box, then
 //! the hits. A pause in typing searches ([`DEBOUNCE_MS`]); a tap on a hit
-//! is a plain link to the session, opened at the matching item. While the
+//! is a plain link to the session, opened at its latest message with the
+//! find in it ready to step to the match (the words carried in `?q=`). While the
 //! bridge says it is still indexing, the same words are searched again
 //! every [`RECHECK_MS`], the hits staying in place. Each hit has a Resume
 //! button ([`super::resume`]): the page opens the agent it starts (or the
@@ -124,8 +125,10 @@ fn Search(initial: String) -> impl IntoView {
             <ul class="history-hits" role="list">
                 {move || results.with(|r| {
                     let at = now();
+                    // The words searched: a later search draws the rows again.
+                    let q = text.get_untracked();
                     match r {
-                        Results::Found(found) => found.hits.iter().map(|hit| hit_row(hit, at, resuming, said)).collect_view(),
+                        Results::Found(found) => found.hits.iter().map(|hit| hit_row(hit, &q, at, resuming, said)).collect_view(),
                         _ => Vec::new(),
                     }
                 })}
@@ -273,14 +276,21 @@ fn unplaced(said: Option<&(SessionRef, Said)>, results: &Results) -> Option<Said
     (!placed).then(|| said.clone())
 }
 
-/// One hit: a link to its session at the matching item, and Resume.
+/// One hit: a link to its session, opened at its latest message with the
+/// find in it holding `q` (the words searched), and Resume.
 fn hit_row(
     hit: &HistoryHit,
+    q: &str,
     at: Timestamp,
     resuming: RwSignal<Option<SessionRef>>,
     said: RwSignal<Option<(SessionRef, Said)>>,
 ) -> impl IntoView + use<> {
-    let href = AppRoute::HistorySession(hit.session.clone(), Some(hit.cursor)).href();
+    let href = AppRoute::HistorySession {
+        session: hit.session.clone(),
+        at: None,
+        q: q.trim().to_owned(),
+    }
+    .href();
     let more = (hit.more > 0).then(|| {
         let n = hit.more;
         view! {

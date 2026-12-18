@@ -1,6 +1,7 @@
 //! Past sessions end to end: the index built in the background from
-//! Claude and Codex trees made at runtime, `GET /v1/history` and the
-//! read-only `GET /v1/history/{kind}/{id}/thread`.
+//! Claude and Codex trees made at runtime, `GET /v1/history`, the
+//! read-only `GET /v1/history/{kind}/{id}/thread` and the find in it,
+//! `GET /v1/history/{kind}/{id}/find`.
 
 use std::fs;
 use std::io::Write as _;
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bridge::history::HistorySettings;
 use bridge::server::{AuthFuture, AuthRejection, AuthRequest, Authenticator, Principal};
-use protocol::{HistoryHits, Scope, SpawnKind, ThreadContent, ThreadPage};
+use protocol::{HistoryHits, Scope, SpawnKind, ThreadContent, ThreadMatches, ThreadPage};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use transcripts::claude::ClaudeAdapter;
@@ -253,6 +254,44 @@ async fn the_hit_cursor_is_on_the_page_opened_from_it() {
 }
 
 #[tokio::test]
+async fn find_in_a_session_lists_its_matching_messages_as_its_pages_number_them() {
+    let trees = Trees::new();
+    let bridge = trees.bridge().await;
+    for (word, kind) in [("giraffe", "claude"), ("narwhal", "codex")] {
+        let hit = search(&bridge, word).await.hits.remove(0);
+        let path = format!("/v1/history/{}/find", hit.session.path_segment());
+        assert!(path.starts_with(&format!("/v1/history/{kind}/")));
+        let (status, body) = get(&bridge, &format!("{path}?q={word}")).await;
+        assert_eq!(status, 200, "{body}");
+        let found: ThreadMatches = serde_json::from_str(&body).expect("matches");
+        assert_eq!(found.cursors, [hit.cursor], "{word}");
+        assert!(!found.more);
+        // Tool output is not searched, as in the search of sessions.
+        let (status, body) = get(&bridge, &format!("{path}?q=toolonly")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<ThreadMatches>(&body).expect("matches"),
+            ThreadMatches::default()
+        );
+        for bad in ["", "?q=", "?q=x&limit=3", "?q=%FF"] {
+            let (status, body) = get(&bridge, &format!("{path}{bad}")).await;
+            assert_eq!(status, 400, "{bad}: {body}");
+        }
+    }
+    let unknown = "00000000-0000-4000-8000-000000000000";
+    for (path, want) in [
+        (format!("/v1/history/claude/{unknown}/find?q=x"), 404),
+        (format!("/v1/history/codex/{CLAUDE_ID}/find?q=x"), 404),
+        (format!("/v1/history/pi/{CLAUDE_ID}/find?q=x"), 400),
+        ("/v1/history/claude/..%2Fetc/find?q=x".to_owned(), 400),
+    ] {
+        let (status, body) = get(&bridge, &path).await;
+        assert_eq!(status, want, "{path}: {body}");
+    }
+    bridge.stop().await.expect("stops");
+}
+
+#[tokio::test]
 async fn a_sync_out_of_budget_goes_on_at_once_and_is_indexing_until_done() {
     let trees = Trees::new();
     let third = trees
@@ -389,6 +428,7 @@ async fn history_off_answers_404() {
     for path in [
         "/v1/history?q=zebra".to_owned(),
         format!("/v1/history/claude/{CLAUDE_ID}/thread"),
+        format!("/v1/history/claude/{CLAUDE_ID}/find?q=zebra"),
     ] {
         let (status, _) = get(&bridge, &path).await;
         assert_eq!(status, 404, "{path}");
@@ -431,6 +471,7 @@ async fn a_car_session_is_refused() {
     for path in [
         "/v1/history?q=zebra".to_owned(),
         format!("/v1/history/claude/{CLAUDE_ID}/thread"),
+        format!("/v1/history/claude/{CLAUDE_ID}/find?q=zebra"),
     ] {
         let car = bridge
             .http(

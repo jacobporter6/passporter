@@ -3,8 +3,8 @@
 //! tested on the host.
 
 use protocol::{
-    Action, AgentId, CommandRunRequest, CreateProjectRequest, EndRequest, HistoryQuery, PaneId,
-    RenameRequest, ResumeRequest, RunbookName, RunbookRunRequest, SessionRef, SpawnRequest,
+    Action, AgentId, CommandRunRequest, CreateProjectRequest, EndRequest, FindQuery, HistoryQuery,
+    PaneId, RenameRequest, ResumeRequest, RunbookName, RunbookRunRequest, SessionRef, SpawnRequest,
     TerminalKeysRequest, ThreadCursor, TurnIndex,
 };
 
@@ -54,6 +54,15 @@ pub struct HttpRequest {
     pub auth: Option<BearerToken>,
     /// JSON body, for `POST` and `DELETE`.
     pub body: Option<String>,
+}
+
+/// Whose thread: a live agent's or a past session's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadOf {
+    /// A running agent's.
+    Agent(AgentId),
+    /// A past session's, read-only.
+    Session(SessionRef),
 }
 
 /// A bridge endpoint: the reads, and the newer writes whose path is not
@@ -113,6 +122,10 @@ pub enum Endpoint {
         /// Page size; the bridge picks one when absent.
         limit: Option<u32>,
     },
+    /// `GET /v1/agents/:id/thread/find?q=` or
+    /// `GET /v1/history/:kind/:id/find?q=`: the items of a thread holding
+    /// some words.
+    Find(ThreadOf, FindQuery),
     /// `POST /v1/history/resume`: start a past session again.
     Resume,
     /// `POST /v1/agents/:id/end`: end an agent the phone started.
@@ -168,6 +181,15 @@ impl Endpoint {
                 *since,
                 *limit,
             ),
+            Self::Find(of, query) => {
+                let q = path_segment(query.q.as_str());
+                match of {
+                    ThreadOf::Agent(agent) => format!("/v1/agents/{agent}/thread/find?q={q}"),
+                    ThreadOf::Session(session) => {
+                        format!("/v1/history/{}/find?q={q}", session.path_segment())
+                    }
+                }
+            }
             Self::Resume => "/v1/history/resume".to_owned(),
             Self::End(agent) => format!("/v1/agents/{agent}/end"),
             Self::Rename(agent) => format!("/v1/agents/{agent}/rename"),
@@ -595,6 +617,22 @@ mod tests {
 
     fn session() -> SessionRef {
         SessionRef::from_segments("claude", "583dc90c-aa").unwrap()
+    }
+
+    #[test]
+    fn find_paths_carry_the_words() {
+        let query = FindQuery {
+            q: protocol::SearchText::new("flaky & test?#").unwrap(),
+        };
+        let agent: AgentId = "w1:p2".parse().unwrap();
+        assert_eq!(
+            Endpoint::Find(ThreadOf::Agent(agent), query.clone()).path(),
+            "/v1/agents/w1:p2/thread/find?q=flaky%20%26%20test%3F%23"
+        );
+        assert_eq!(
+            Endpoint::Find(ThreadOf::Session(session()), query).path(),
+            "/v1/history/claude/583dc90c-aa/find?q=flaky%20%26%20test%3F%23"
+        );
     }
 
     #[test]

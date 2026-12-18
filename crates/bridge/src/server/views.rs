@@ -1,12 +1,15 @@
-//! `GET /v1/agents/:id/thread`, `GET /v1/agents/:id/screen` and
-//! `GET /v1/agents/:id/pending`.
+//! `GET /v1/agents/:id/thread`, `GET /v1/agents/:id/thread/find`,
+//! `GET /v1/agents/:id/screen` and `GET /v1/agents/:id/pending`.
 
 use axum::Json;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use herdr::ReadSource;
-use protocol::{AgentId, AgentScreen, MAX_SCREEN_LINES, Seq, ThreadCursor, text};
+use protocol::{
+    AgentId, AgentScreen, FindQuery, FindWords, MAX_SCREEN_LINES, Seq, ThreadCursor, ThreadMatches,
+    text,
+};
 
 use super::{AppState, query};
 use crate::control::{Resolved, resolve};
@@ -71,6 +74,30 @@ pub(crate) async fn thread(
     // Read after the transcript, so a headline made meanwhile is included.
     page.headlines = state.tldrs.page_headlines(&id, since == ThreadCursor(0));
     Json(page).into_response()
+}
+
+/// The items of the agent's thread that hold the query's words, as
+/// [`protocol::ThreadMatches`] (the find in the thread). 400 for a
+/// malformed query or id, 404 if the agent is gone; an agent without a
+/// transcript has no matches.
+pub(crate) async fn find(
+    State(state): State<AppState>,
+    Path(raw): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let words = match query::strict::<FindQuery>(query.as_deref(), &[]) {
+        Ok(query) => FindWords::new(query.q.as_str()),
+        Err(status) => return status.into_response(),
+    };
+    let (id, agent) = match current_agent(&state, &raw).await {
+        Ok(found) => found,
+        Err(status) => return status.into_response(),
+    };
+    let matches = match ThreadSource::for_agent(id, &agent, state.threads.adapters()) {
+        Some(source) => state.threads.find(source, words).await,
+        None => ThreadMatches::default(),
+    };
+    Json(matches).into_response()
 }
 
 /// The agent's terminal tail for the keypad fallback: the visible viewport

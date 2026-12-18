@@ -6,7 +6,7 @@ the Tauri shell (design §3, §7).
 
 ```sh
 just web-build    # release build into crates/web/dist
-just web-size     # build, then fail if the gzipped WASM is over 430 KiB
+just web-size     # build, then fail if the gzipped WASM is over 432 KiB
 just web-serve    # serve on 127.0.0.1:8080 with the production CSP
 ```
 
@@ -19,7 +19,7 @@ versions are pinned in `mise.toml` and `Trunk.toml`.
 |---|---|
 | `src/lib.rs`, `src/main.rs` | Library with all logic, plus a two-line binary for trunk |
 | `src/bin/notice.rs` | The notice WASM (`notice.js`, `notice_bg.wasm`, built by trunk as a worker): the service worker's push wake, and the Push API glue the page loads on demand |
-| `src/bin/voice.rs`, `src/bin/pair.rs`, `src/bin/extras.rs` | On-demand WASM modules (ES modules loaded by `public/module-boot.js`, see `src/lazy.rs`): dictation, the Connect screen, and the rarely used surfaces (the New agent and Runbooks sheets, Settings, the link confirm; `src/extras/`) |
+| `src/bin/voice.rs`, `src/bin/pair.rs`, `src/bin/extras.rs` | On-demand WASM modules (ES modules loaded by `public/module-boot.js`, see `src/lazy.rs`): dictation, the Connect screen, and the rarely used surfaces (the New agent and Runbooks sheets, Settings, the link confirm, the search of past sessions, the find bar; `src/extras/`) |
 | `src/app.rs` | Root component: state, router, shell |
 | `src/routes.rs` | Typed route table (`AppRoute`): every link and route param goes through it |
 | `src/api/` | Typed bridge client over `crates/protocol`; token handling behind `TokenSource` |
@@ -28,7 +28,8 @@ versions are pinned in `mise.toml` and `Trunk.toml`.
 | `src/idgen.rs` | v4 idempotency keys from `crypto.getRandomValues` (no `randomUUID` over plain HTTP) |
 | `src/store/` | Typed key/value store over IndexedDB: snapshot cache and outbox |
 | `src/push/` | Web Push: the Settings toggle's state machine and browser glue, the wake and the notification text |
-| `src/triage/`, `src/agent/`, `src/pair/`, `src/settings/` | Screens |
+| `src/triage/`, `src/agent/`, `src/pair/`, `src/settings/`, `src/history/` | Screens |
+| `src/find/` | Find in a chat: what the thread and the find bar share (`Finder`), the bar (extras module) and the marks it draws |
 | `src/ui/` | Shared state, dock, mic button, toasts, icons |
 | `style/tokens.css` | Design tokens (colour, spacing, type, radii, motion) |
 | `style/app.css` | Every style in the app |
@@ -177,10 +178,10 @@ What each part means for this crate:
 
 ## Smoothness budget
 
-- WASM under **430 KiB gzipped** and JS glue under **20 KiB gzipped**
+- WASM under **432 KiB gzipped** and JS glue under **20 KiB gzipped**
   (the push wake's `notice_bg.wasm` under 80 KiB, the on-demand
   `voice_bg.wasm` under 112 KiB, `pair_bg.wasm` under 120 KiB,
-  `extras_bg.wasm` under 190 KiB and `terminal_bg.wasm` under 104 KiB),
+  `extras_bg.wasm` under 201 KiB and `terminal_bg.wasm` under 104 KiB),
   enforced in `just gate` by `just web-size` (`scripts/check-size.sh`). The
   same script fails if `Trunk.toml`'s `wasm_bindgen` version differs from
   the `wasm-bindgen` crate in `Cargo.lock`.

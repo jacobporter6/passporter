@@ -134,6 +134,12 @@ pub const LONG_PANE: &str = "w2:p5";
 pub const LONG_TURNS: u32 = 60;
 /// What [`LONG`] said last.
 pub const LONG_LAST: &str = "The sweep is finished: every module reports typed errors now.";
+/// A word only [`LONG`]'s prompts of turns [`LONG_WORD_TURNS`] use: the
+/// newest is in the window the thread shows at first, the oldest far
+/// above it.
+pub const LONG_WORD: &str = "gondola";
+/// The turns of [`LONG`] that say [`LONG_WORD`].
+pub const LONG_WORD_TURNS: [u32; 2] = [3, 45];
 /// [`World::long_threads`]: a long past session no agent runs, in the
 /// spawn project, so it can be searched for and resumed.
 pub const PAST_SESSION: &str = "0e2e0000-0000-4000-8000-0000000000c1";
@@ -386,7 +392,10 @@ impl World {
             "0e2e0000-0000-4000-8000-0000000000c0",
             repos.join("sweep"),
         );
-        world.claude_transcript(&long, &long_transcript(&long, LONG_LAST, None))?;
+        world.claude_transcript(
+            &long,
+            &long_transcript(&long, LONG_LAST, Some((LONG_WORD, &LONG_WORD_TURNS))),
+        )?;
         // Only its transcript: no agent runs it.
         let past = FakeAgent::claude(
             "w9:p9",
@@ -395,7 +404,10 @@ impl World {
             PAST_SESSION,
             repos.join(SPAWN_PROJECT),
         );
-        world.claude_transcript(&past, &long_transcript(&past, PAST_LAST, Some(PAST_WORD)))?;
+        world.claude_transcript(
+            &past,
+            &long_transcript(&past, PAST_LAST, Some((PAST_WORD, &[3]))),
+        )?;
         // Written a day ago: the index leaves files still being written.
         std::fs::File::options()
             .write(true)
@@ -477,9 +489,9 @@ fn realistic_transcript(agent: &FakeAgent) -> String {
 
 /// [`LONG_TURNS`] turns in Claude Code's transcript shape, each a prompt,
 /// a remark, a `Bash` call and its result, and a reply of a few
-/// paragraphs; the last reply is `last`. `word`, if any, is in the third
-/// turn's prompt only.
-fn long_transcript(agent: &FakeAgent, last: &str, word: Option<&str>) -> String {
+/// paragraphs; the last reply is `last`. `word`, if any, is in the prompts
+/// of the turns it names only.
+fn long_transcript(agent: &FakeAgent, last: &str, word: Option<(&str, &[u32])>) -> String {
     let mut lines = Vec::new();
     let mut parent: Option<String> = None;
     let mut n = 0_u32;
@@ -519,7 +531,7 @@ fn long_transcript(agent: &FakeAgent, last: &str, word: Option<&str>) -> String 
     };
     for turn in 1..=LONG_TURNS {
         let topic = match word {
-            Some(word) if turn == 3 => format!(" (the {word} module)"),
+            Some((word, turns)) if turns.contains(&turn) => format!(" (the {word} module)"),
             _ => String::new(),
         };
         let prompt = format!(

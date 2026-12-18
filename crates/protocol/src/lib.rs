@@ -34,6 +34,8 @@
 //!   `POST /v1/agents/:id/rename`.
 //! - [`history`]: past sessions, `GET /v1/history`, reading one and
 //!   resuming it, `POST /v1/history/resume`.
+//! - [`find`]: finding words in one thread, a live agent's or a past
+//!   session's (`GET …/thread/find`, `GET /v1/history/:kind/:id/find`).
 //! - [`runbook`]: preconfigured operations, `GET /v1/runbooks` and
 //!   `POST /v1/runbooks/:name/run`.
 //! - [`command`]: commands the agent asks the user to run (terminal mode),
@@ -60,6 +62,7 @@ pub mod command;
 pub mod end;
 pub mod error;
 pub mod event;
+pub mod find;
 pub mod headline;
 pub mod history;
 pub mod ids;
@@ -108,6 +111,7 @@ pub use command::{
 pub use end::{EndRefusal, EndRequest, EndResult};
 pub use error::ValidationError;
 pub use event::AgentEvent;
+pub use find::{FindQuery, FindWords, MAX_THREAD_MATCHES, ThreadMatches};
 pub use headline::{MAX_HEADLINE_CHARS, TurnHeadline};
 pub use history::{
     HistoryHit, HistoryHits, HistoryQuery, MAX_HISTORY_LIMIT, MAX_SEARCH_BYTES, ResumeRequest,

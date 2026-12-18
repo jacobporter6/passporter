@@ -7,6 +7,7 @@ sources:
   - crates/web/src/history/search.rs
   - crates/web/src/history/view.rs
   - crates/web/src/history/resume.rs
+  - crates/web/src/find/mod.rs
   - crates/bridge/src/history/mod.rs
   - crates/bridge/src/spawn/resume.rs
 ---
@@ -15,7 +16,8 @@ sources:
 
 The magnifier on the triage screen searches every past Claude Code and
 Codex session on the dev machine, including ones that never ran in herdr.
-A hit opens the session read-only, at the matching message, and **Resume**
+A hit opens the session read-only, at its latest message, with
+[Find](summaries.md#finding-in-a-chat) ready on your words, and **Resume**
 starts it again in a new tab.
 
 ## Searching
@@ -37,11 +39,15 @@ older sessions show up once it is done
 
 ## Reading a session
 
-A tap on a hit opens the session at the matching message, with some
-context above it. Scroll up or down to load more; **From the start** jumps
-to the first message. The view is read-only: no reply bar, no TL;DR, and
-it never follows the file live. Like every thread, its text is shown as
-text and never runs anything.
+A tap on a hit opens the session at its latest message, as an agent's
+thread opens. The find bar at the foot of the page already holds the words
+you searched for and says how many messages hold them; tap **↑** (or
+Enter) to go to the newest match, and again for older ones. The page does
+not move until you tap. Scroll up to read further back (**Show earlier**);
+**From the start** jumps to the first message. The magnifier in the header
+opens and closes the find bar. The view is read-only: no reply bar, no
+TL;DR, and it never follows the file live. Like every thread, its text is
+shown as text and never runs anything.
 
 ## Resuming
 

@@ -8,6 +8,8 @@ sources:
   - crates/bridge/src/tldr/mod.rs
   - crates/web/src/agent/thread.rs
   - crates/web/src/agent/tldr_view.rs
+  - crates/web/src/find/mod.rs
+  - crates/web/src/find/bar.rs
 ---
 
 # TL;DR and summaries
@@ -45,6 +47,25 @@ the latest finished turn, the TL;DR card. **Show full turn** reveals the
 prose, tool calls and diffs; long messages fold to their first lines, runs
 of tool calls fold into one row. The setting **Show full transcripts by
 default** restores the whole transcript.
+
+## Finding in a chat
+
+The magnifier beside an agent's Thread and Screen tabs (and in the header
+of a [past session](history.md)) opens a find bar above the reply bar.
+Type a few words: it says how many messages hold them all (in any order,
+case and accents ignored, each at the start of a word, so `deploy` finds
+*deployment* and `cafe` finds *café*). **↑** (or Enter) steps to the
+newest match, then older ones; **↓** goes back towards the newest; both
+wrap around, and the bar says where you are ("2 of 5"). Each step opens
+the match's turn and folded message, even far above what the thread shows
+at first, scrolls to it and marks the words.
+
+Find covers what you and the agent wrote, not tool output, as the
+[search of past sessions](history.md#searching) does. The bridge finds
+the matches in the whole thread it keeps, so a match counts even when the
+phone has not loaded that part yet. The matches are those when you typed:
+type again to include newer messages. The words are marked over the text
+as shown, never by changing it.
 
 ## Status lines
 

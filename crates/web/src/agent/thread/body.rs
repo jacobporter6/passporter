@@ -12,6 +12,7 @@ use super::group::{
 };
 use super::rows::{Fold, FoldMemory, item, tool_group};
 use crate::agent::model::ThreadModel;
+use crate::find::Finder;
 use crate::ui::markdown::{LinkConfirm, LinkPrompt};
 use crate::ui::use_app;
 
@@ -88,6 +89,10 @@ impl BodyUi {
 /// renumbered thread), the nearest item, the last held, stands in for it.
 /// A search `hit` older than the history the bridge keeps gets a notice
 /// instead.
+///
+/// The item a `finder` steps to is shown the same way, each step: the
+/// window widened to it, its turn and message opened and its row scrolled
+/// into view (see [`reveal_found`]).
 #[component]
 #[expect(
     unreachable_pub,
@@ -109,6 +114,9 @@ pub(crate) fn ThreadBody(
     /// `start_at`): a fetch is out, or one failed and waits for a retry.
     #[prop(optional, into)]
     loading: Signal<bool>,
+    /// The find in the thread, if the host has one.
+    #[prop(optional)]
+    finder: Option<Finder>,
 ) -> impl IntoView {
     let full = use_app().full_transcripts;
     // Whether the target was revealed (or there is none to reveal).
@@ -159,9 +167,18 @@ pub(crate) fn ThreadBody(
             settled.get(),
         )
     });
-    // The item shown for `start_at`: the first at or after it, else the
-    // nearest once loading is done.
+    // The item the find stepped to, while it is shown; else the item shown
+    // for `start_at`: the first at or after it, else the nearest once
+    // loading is done.
     let target = Memo::new(move |_| {
+        if let Some(found) = finder.and_then(Finder::at) {
+            return items.with(|items| {
+                items
+                    .iter()
+                    .find(|item| item.cursor == found)
+                    .map(|item| (item.cursor, item.turn))
+            });
+        }
         let at = start_at?;
         let done = !loading.get();
         items.with(|items| nearest(items, at, done))
@@ -177,6 +194,9 @@ pub(crate) fn ThreadBody(
     };
     if start_at.is_some() {
         reveal_once(ctx, target, revealed, loading);
+    }
+    if let Some(finder) = finder {
+        reveal_found(finder, model, shown, ctx);
     }
     let gone = move || before_kept(hit, model.with(ThreadModel::truncated_before));
     let row = move |line: Line| thread_row(line, ctx);
@@ -263,6 +283,44 @@ fn reveal_once(
         });
         revealed.set(true);
         true
+    });
+}
+
+/// Reveals each item `finder` steps to, once the host holds it: widens
+/// the window (`shown`) to it, opens its turn, then scrolls its row into
+/// view and answers the step. A step to an item the host does not hold
+/// once it is [`complete`](Finder::complete) is answered false.
+fn reveal_found(finder: Finder, model: Signal<ThreadModel>, shown: RwSignal<usize>, ctx: RowCtx) {
+    Effect::new(move |_| {
+        let Some(at) = finder.at() else {
+            return;
+        };
+        if !finder.waiting() {
+            return;
+        }
+        let held = model.with(|model| {
+            let turn = model.items().find(|item| item.cursor == at)?.turn;
+            Some((turn, model.items().filter(|item| item.cursor >= at).count()))
+        });
+        let Some((turn, from_end)) = held else {
+            if finder.complete.get() {
+                finder.settle(false);
+            }
+            return;
+        };
+        if shown.get_untracked() < from_end {
+            shown.set(from_end);
+        }
+        if !ctx.folds.with_value(|f| f.opened.contains(&turn)) {
+            ctx.toggle(turn);
+        }
+        // After the rows are rendered and the turn opened.
+        request_animation_frame(move || {
+            if let Ok(Some(row)) = document().query_selector("[data-target]") {
+                row.scroll_into_view();
+            }
+            finder.settle(true);
+        });
     });
 }
 
@@ -370,6 +428,7 @@ fn thread_row(line: Line, ctx: RowCtx) -> AnyView {
         turn: item.turn,
         folds: ctx.folds,
         open_turn: ctx.open_turn,
+        target: ctx.target,
     };
     let turn = row.first().map_or(TurnIndex(0), |item| item.turn);
     // Behind the turn's toggle, or clamped until it opens.

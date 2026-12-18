@@ -26,6 +26,10 @@
 //! turn"; the turn in progress shows only its latest assistant message,
 //! folded. The setting "Show full transcripts by default" restores the
 //! whole transcript.
+//!
+//! The find in the thread ([`crate::find`], opened beside the panel
+//! tabs) steps through matching messages: [`ThreadBody`] reveals each,
+//! however far back, from the thread held here.
 
 mod body;
 mod group;
@@ -41,6 +45,7 @@ pub(crate) use body::{BodyUi, Layout, ThreadBody, TldrSlot};
 
 use super::model::{Sync, ThreadModel};
 use super::tldr_view::TldrCard;
+use crate::find::Finder;
 use crate::live::{Conn, Live, use_live};
 use crate::session;
 use crate::ui::AppState;
@@ -58,14 +63,18 @@ const MAX_PAGES: usize = 50;
 const SUMMARISING_MS: u64 = 90_000;
 
 /// Thread state that lives with the agent screen, so it outlasts the panel
-/// (switching to Screen and back): what arrived out of view, and the user's
-/// fold and TL;DR choices.
+/// (switching to Screen and back): what arrived out of view, the user's
+/// fold and TL;DR choices, and the find in the thread.
 #[derive(Debug, Clone, Copy)]
 pub struct ThreadUi {
     /// New items arrived below where the user is reading (see
     /// [`JumpToLatest`]).
     pub missed: Missed,
     body: BodyUi,
+    /// The find bar is open.
+    pub finding: RwSignal<bool>,
+    /// What the find bar steps to ([`crate::find`]).
+    pub finder: Finder,
 }
 
 impl ThreadUi {
@@ -75,6 +84,8 @@ impl ThreadUi {
         Self {
             missed: Missed::new(),
             body: BodyUi::new(),
+            finding: RwSignal::new(false),
+            finder: Finder::new(),
         }
     }
 }
@@ -109,6 +120,8 @@ pub fn ThreadView(
     keep_synced(live, id.clone(), sync.clone());
 
     let model = thread_memo(live.threads, id.clone());
+    // Done syncing: a find step to an item the thread lacks finds nothing.
+    Effect::new(move |_| ui.finder.complete.set(!loading.get()));
     let empty = Memo::new(move |_| model.with(ThreadModel::is_empty));
     let inferred = Memo::new(move |_| model.with(ThreadModel::inferred));
     let follow = FollowBottom::noting(ui.missed);
@@ -137,6 +150,7 @@ pub fn ThreadView(
                 ui=ui.body
                 at_end=Signal::derive(move || follow.at_end())
                 tldr=tldr
+                finder=ui.finder
             />
             {move || error.get().map(|message| {
                 let retry = retry.clone();

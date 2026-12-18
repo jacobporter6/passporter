@@ -1,5 +1,6 @@
-//! Agent threads from agent transcripts (`GET /v1/agents/:id/thread`, and
-//! `thread_items` events on the stream).
+//! Agent threads from agent transcripts (`GET /v1/agents/:id/thread`, the
+//! find in one, `GET /v1/agents/:id/thread/find`, and `thread_items`
+//! events on the stream).
 //!
 //! The configured adapters ([`ThreadSettings::adapters`]) are the one list
 //! of agent kinds with a thread: the registry lists those kinds' agents
@@ -63,8 +64,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use protocol::{
-    AgentEvent, AgentId, AgentKind, SessionId, ThreadContent, ThreadCursor, ThreadEpoch,
-    ThreadItem, ThreadPage, TurnIndex,
+    AgentEvent, AgentId, AgentKind, FindWords, MAX_THREAD_MATCHES, SessionId, ThreadContent,
+    ThreadCursor, ThreadEpoch, ThreadItem, ThreadMatches, ThreadPage, TurnIndex,
 };
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -88,6 +89,25 @@ const ARRIVAL_SLACK: Duration = Duration::from_secs(30);
 
 /// Most quiet readers (for TL;DRs of agents nobody follows) held at once.
 const MAX_QUIET_READERS: usize = 8;
+
+/// The items of `thread` that `words` match (user and assistant messages,
+/// see [`protocol::find`]): the newest [`MAX_THREAD_MATCHES`], oldest
+/// first. Shared with the read-only threads of past sessions.
+#[must_use]
+pub fn find_in(thread: &transcripts::Thread, words: &FindWords) -> ThreadMatches {
+    let mut cursors: Vec<ThreadCursor> = thread
+        .items()
+        .iter()
+        .rev()
+        .filter(|item| words.matches_item(&item.content))
+        .map(|item| item.cursor)
+        .take(MAX_THREAD_MATCHES + 1)
+        .collect();
+    let more = cursors.len() > MAX_THREAD_MATCHES;
+    cursors.truncate(MAX_THREAD_MATCHES);
+    cursors.reverse();
+    ThreadMatches { cursors, more }
+}
 
 /// Pacing and bounds for thread readers.
 #[derive(Debug, Clone)]
@@ -606,6 +626,14 @@ impl Threads {
     ) -> Option<TurnSlice> {
         self.read(source, move |thread| slice_of(thread, query))
             .await
+    }
+
+    /// The items of `source`'s thread that `words` match, read up to date
+    /// and numbered as its pages are. None without a transcript.
+    pub async fn find(self: &Arc<Self>, source: ThreadSource, words: FindWords) -> ThreadMatches {
+        self.read(source, move |thread| Some(find_in(thread, &words)))
+            .await
+            .unwrap_or_default()
     }
 
     /// The agent's latest message: the last run of assistant items in the

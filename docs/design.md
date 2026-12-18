@@ -485,10 +485,17 @@ Risks:     anything it flagged or skipped (failing tests, TODOs, assumptions)
   then those with them anywhere in one message; the most recent first
   within each (so one word is newest first). Words are matched literally,
   the last as a prefix. A hit names the project by its folder's name only.
-- **Read-only view.** `/history/:kind/:id#c:cursor` opens a past session at
-  the matching item, in a static host around the same thread body the live
+- **Read-only view.** `/history/:kind/:id?q=` opens a past session at its
+  latest message, in a static host around the same thread body the live
   agent screen uses: no stream, no reply bar, no TL;DR. On the bridge its
-  readers are kept apart from the live threads and never published.
+  readers are kept apart from the live threads and never published. A hit
+  carries its words in `q`, which open the view's find bar on them.
+- **Find in a chat.** A live agent's thread and a past session's have a
+  find bar: the bridge lists the messages of the whole thread holding the
+  words (user and assistant text, as the search), and each step reveals
+  one, newest first, however far above what the phone has loaded. The
+  words are marked over the text as shown (CSS highlights over ranges),
+  never by rewriting it (§8).
 - **Resume.** From the view or a hit: the phone names the session (kind and
   id) and nothing else; the bridge opens a spawn tab in the session's own
   folder and starts the agent with the arguments the kind's adapter builds

@@ -12,8 +12,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use protocol::{SessionRef, ThreadCursor, ThreadPage};
-use transcripts::{AgentAdapter, TranscriptReader, Window};
+use protocol::{FindWords, SessionRef, ThreadCursor, ThreadMatches, ThreadPage};
+use transcripts::{AgentAdapter, Thread, TranscriptReader, Window};
+
+use crate::threads::find_in;
 
 /// Most readers held at once.
 pub(super) const MAX_READERS: usize = 3;
@@ -122,6 +124,34 @@ impl Archive {
         limit: Option<usize>,
     ) -> Option<ThreadPage> {
         let limit = limit.unwrap_or(self.page_limit).clamp(1, self.page_limit);
+        self.read(adapter, session, path, |thread| ThreadPage {
+            inferred: false,
+            ..thread.page(thread.epoch(&self.epoch_boot), since, limit)
+        })
+    }
+
+    /// The items of `session`'s transcript at `path` that `words` match,
+    /// read up to date first, numbered as its pages are. `None` when it
+    /// cannot be read (logged). Blocking.
+    pub(super) fn find(
+        &self,
+        adapter: &dyn AgentAdapter,
+        session: &SessionRef,
+        path: PathBuf,
+        words: &FindWords,
+    ) -> Option<ThreadMatches> {
+        self.read(adapter, session, path, |thread| find_in(thread, words))
+    }
+
+    /// `read` of `session`'s thread at `path`, read up to date first.
+    /// `None` when it cannot be read (logged; its reader is dropped).
+    fn read<T>(
+        &self,
+        adapter: &dyn AgentAdapter,
+        session: &SessionRef,
+        path: PathBuf,
+        read: impl FnOnce(&Thread) -> T,
+    ) -> Option<T> {
         let reader = self.reader(adapter, session, path, Instant::now());
         let mut reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
         if let Err(error) = reader.refresh() {
@@ -130,11 +160,7 @@ impl Archive {
             self.held().retain(|h| h.session != *session);
             return None;
         }
-        let thread = reader.thread();
-        Some(ThreadPage {
-            inferred: false,
-            ..thread.page(thread.epoch(&self.epoch_boot), since, limit)
-        })
+        Some(read(reader.thread()))
     }
 
     /// How many readers are held.

@@ -18,7 +18,7 @@ pub const PAIR_SEGMENT: &str = "pair";
 /// Path segment of the settings screen.
 pub const SETTINGS_SEGMENT: &str = "settings";
 /// Path segment of past sessions: their search (`/history?q=`) and one
-/// session, read-only (`/history/:kind/:id#c:cursor`).
+/// session, read-only (`/history/:kind/:id?q=#c:cursor`).
 pub const HISTORY_SEGMENT: &str = "history";
 
 /// A screen of the app.
@@ -37,9 +37,17 @@ pub enum AppRoute {
         /// What the user searched for, as typed.
         q: String,
     },
-    /// One past session, read-only, opened at a cursor (a search hit) or,
-    /// without one, at its first item.
-    HistorySession(SessionRef, Option<ThreadCursor>),
+    /// One past session, read-only, opened at a cursor or, without one,
+    /// at its latest message.
+    HistorySession {
+        /// The session.
+        session: SessionRef,
+        /// Where it opens (`#c<cursor>`), if not at its latest message.
+        at: Option<ThreadCursor>,
+        /// The words its find in the thread opens with (`?q=`; empty: it
+        /// opens closed): a search hit's.
+        q: String,
+    },
 }
 
 impl AppRoute {
@@ -50,8 +58,8 @@ impl AppRoute {
     }
 
     /// Parses an in-app path. Query strings and fragments are ignored,
-    /// except the search's `q` and a past session's `#c<cursor>` (one that
-    /// is not a cursor is ignored too); a trailing slash is tolerated.
+    /// except the `q` of the search and of a past session, and a past
+    /// session's `#c<cursor>` (one that is not a cursor is ignored too); a trailing slash is tolerated.
     /// Returns `None` for unknown paths and for ids that fail validation,
     /// which the router renders as "not found".
     #[must_use]
@@ -73,8 +81,11 @@ impl AppRoute {
             Some((AGENT_SEGMENT, id)) => Self::agent_from_param(id).map(Self::Agent),
             Some((HISTORY_SEGMENT, session)) => {
                 let (kind, id) = session.split_once('/')?;
-                let session = SessionRef::from_segments(kind, id).ok()?;
-                Some(Self::HistorySession(session, cursor_fragment(fragment)))
+                Some(Self::HistorySession {
+                    session: SessionRef::from_segments(kind, id).ok()?,
+                    at: cursor_fragment(fragment),
+                    q: query_param(query, "q").unwrap_or_default(),
+                })
             }
             _ => None,
         }
@@ -98,9 +109,12 @@ impl fmt::Display for AppRoute {
             Self::Settings => write!(f, "/{SETTINGS_SEGMENT}"),
             Self::History { q } if q.is_empty() => write!(f, "/{HISTORY_SEGMENT}"),
             Self::History { q } => write!(f, "/{HISTORY_SEGMENT}?q={}", path_segment(q)),
-            Self::HistorySession(session, cursor) => {
+            Self::HistorySession { session, at, q } => {
                 write!(f, "/{HISTORY_SEGMENT}/{}", session.path_segment())?;
-                match cursor {
+                if !q.is_empty() {
+                    write!(f, "?q={}", path_segment(q))?;
+                }
+                match at {
                     Some(ThreadCursor(n)) => write!(f, "#c{n}"),
                     None => Ok(()),
                 }
@@ -161,6 +175,14 @@ mod tests {
         SessionRef::from_segments(kind, id).unwrap()
     }
 
+    fn past(session: SessionRef, at: Option<ThreadCursor>, q: &str) -> AppRoute {
+        AppRoute::HistorySession {
+            session,
+            at,
+            q: q.to_owned(),
+        }
+    }
+
     #[test]
     fn hrefs_round_trip() {
         let routes = [
@@ -168,12 +190,15 @@ mod tests {
             AppRoute::History {
                 q: "flaky test & 100% ü?#/+".to_owned(),
             },
-            AppRoute::HistorySession(session("claude", "583dc90c-aa"), None),
-            AppRoute::HistorySession(
+            past(session("claude", "583dc90c-aa"), None, ""),
+            past(
                 session("codex", "019a5c3e-7f21-7c40-9d3b-2f1e0a9b8c7d"),
                 Some(ThreadCursor(1234)),
+                "",
             ),
-            AppRoute::HistorySession(session("claude", "s:1.x_y"), Some(ThreadCursor(0))),
+            past(session("claude", "s:1.x_y"), Some(ThreadCursor(0)), ""),
+            past(session("claude", "s1"), None, "zeppelin & 100% ü?#/+"),
+            past(session("claude", "s1"), Some(ThreadCursor(9)), "a b"),
             AppRoute::Triage,
             AppRoute::Pair,
             AppRoute::Settings,
@@ -206,8 +231,12 @@ mod tests {
             "/history?q=a%20b"
         );
         assert_eq!(
-            AppRoute::HistorySession(session("codex", "s1"), Some(ThreadCursor(7))).href(),
+            past(session("codex", "s1"), Some(ThreadCursor(7)), "").href(),
             "/history/codex/s1#c7"
+        );
+        assert_eq!(
+            past(session("codex", "s1"), None, "zeppelin dock").href(),
+            "/history/codex/s1?q=zeppelin%20dock"
         );
     }
 
@@ -242,7 +271,7 @@ mod tests {
         ] {
             assert_eq!(
                 AppRoute::parse(url),
-                Some(AppRoute::HistorySession(s.clone(), cursor)),
+                Some(past(s.clone(), cursor, "")),
                 "{url}"
             );
         }

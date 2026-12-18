@@ -16,9 +16,10 @@
 //! - The indexer task syncs the index shortly after start, then every
 //!   `reindex_secs`, in budgeted batches back to back while one says there
 //!   is more. A search never syncs.
-//! - `router`: `GET /v1/history?q=&kind=&limit=` and
-//!   `GET /v1/history/{kind}/{id}/thread?since=&limit=`, both app scope
-//!   only (they are not car routes).
+//! - `router`: `GET /v1/history?q=&kind=&limit=`,
+//!   `GET /v1/history/{kind}/{id}/thread?since=&limit=` and
+//!   `GET /v1/history/{kind}/{id}/find?q=`, all app scope only (they are
+//!   not car routes).
 //!
 //! A session's transcript path comes only from [`Index::lookup`] and is
 //! opened only when its adapter [`owns`](transcripts::AgentAdapter::owns)
@@ -37,8 +38,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use protocol::{
-    AgentKind, HistoryHit, HistoryHits, HistoryQuery, SessionRef, SpawnKind, ThreadCursor,
-    ThreadPage,
+    AgentKind, FindWords, HistoryHit, HistoryHits, HistoryQuery, SessionRef, SpawnKind,
+    ThreadCursor, ThreadMatches, ThreadPage,
 };
 use rusqlite::ErrorCode;
 use session_index::{Budget, Hit, Index, Indexed, Interrupt};
@@ -362,6 +363,20 @@ impl History {
         }
         self.archive
             .page(adapter.as_ref(), session, indexed.path, since, limit)
+    }
+
+    /// The items of `session`'s thread that `words` match, numbered as its
+    /// pages are: `None` when it is not indexed, its adapter does not own
+    /// the indexed path, or it cannot be read. Blocking.
+    pub(crate) fn find(&self, session: &SessionRef, words: &FindWords) -> Option<ThreadMatches> {
+        let adapter = self.adapter(session.kind)?;
+        let indexed = self.lookup(session)?;
+        if !adapter.owns(&indexed.path) {
+            tracing::warn!(kind = session.kind.as_str(), "indexed transcript refused");
+            return None;
+        }
+        self.archive
+            .find(adapter.as_ref(), session, indexed.path, words)
     }
 
     /// One budgeted sync; whether it left changed files for another.
