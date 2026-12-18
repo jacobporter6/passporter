@@ -1295,6 +1295,10 @@ textarea {
   white-space: nowrap;
 }
 
+.rename-field {
+  margin-top: var(--space-3);
+}
+
 .agent-header-meta {
   display: flex;
   align-items: center;

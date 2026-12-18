@@ -1,0 +1,10 @@
+[
+  {
+    "status": "renamed"
+  },
+  {
+    "status": "refused",
+    "reason": "not_spawned",
+    "message": "Only agents started from the phone can be renamed."
+  }
+]

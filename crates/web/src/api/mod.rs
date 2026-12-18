@@ -20,10 +20,10 @@ use core::future::Future;
 use protocol::{
     Action, Agent, AgentId, AgentScreen, BridgeVersion, CommandList, CommandResult,
     CommandRunRequest, CreateProjectRequest, CreateProjectResult, EndRequest, EndResult,
-    HistoryHits, HistoryQuery, PaneId, PendingInput, PushKey, PushSubscriptions, ResumeRequest,
-    RunbookList, RunbookName, RunbookResult, RunbookRunRequest, SessionRef, SpawnOptions,
-    SpawnRequest, SpawnResult, TerminalKeysRequest, TerminalScreen, ThreadCursor, ThreadPage,
-    TurnIndex,
+    HistoryHits, HistoryQuery, PaneId, PendingInput, PushKey, PushSubscriptions, RenameRequest,
+    RenameResult, ResumeRequest, RunbookList, RunbookName, RunbookResult, RunbookRunRequest,
+    SessionRef, SpawnOptions, SpawnRequest, SpawnResult, TerminalKeysRequest, TerminalScreen,
+    ThreadCursor, ThreadPage, TurnIndex,
 };
 use serde::de::DeserializeOwned;
 
@@ -157,6 +157,20 @@ impl<T: Transport, A: TokenSource> ApiClient<T, A> {
             .map_err(|e| ApiError::Encode(e.to_string()))?;
         let response = self.send(request).await?;
         response::end_outcome(&response)
+    }
+
+    /// `POST /v1/agents/:id/rename`: relabels the tab of an agent the phone
+    /// started, which titles it. Refusals come back as [`RenameResult`]
+    /// values, not errors; see [`response::rename_outcome`].
+    pub async fn rename(
+        &self,
+        agent: &AgentId,
+        request: &RenameRequest,
+    ) -> Result<RenameResult, ApiError> {
+        let request = request::post_rename(agent, request, self.auth.current())
+            .map_err(|e| ApiError::Encode(e.to_string()))?;
+        let response = self.send(request).await?;
+        response::rename_outcome(&response)
     }
 
     /// `GET /v1/history?q=&kind=&limit=`: past sessions matching `query`,
@@ -543,6 +557,23 @@ mod tests {
         let sent = fake.sent.borrow();
         assert_eq!(sent[0].method, Method::Post);
         assert_eq!(sent[0].path, "/v1/agents/w1:p1/end");
+    }
+
+    #[test]
+    fn renaming_posts_the_name_to_the_agent() {
+        let fake = FakeTransport::answering(200, r#"{"status":"renamed"}"#);
+        let client = ApiClient::new(&fake, MemoryToken::new(BearerToken::new("t").unwrap()));
+        let request = RenameRequest {
+            name: protocol::SessionName::new("Login bug").unwrap(),
+        };
+        assert_eq!(
+            now(client.rename(&agent(), &request)),
+            Ok(RenameResult::Renamed)
+        );
+        let sent = fake.sent.borrow();
+        assert_eq!(sent[0].method, Method::Post);
+        assert_eq!(sent[0].path, "/v1/agents/w1:p1/rename");
+        assert_eq!(sent[0].body.as_deref(), Some(r#"{"name":"Login bug"}"#));
     }
 
     #[test]

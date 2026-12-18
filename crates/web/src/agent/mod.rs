@@ -1,5 +1,5 @@
-//! An agent's screen (`/agent/:id`): header (with End for agents the phone
-//! started), the live status line while it
+//! An agent's screen (`/agent/:id`): header (with End and Rename for
+//! agents the phone started), the live status line while it
 //! works, thread (summary-first, with the TL;DR card under the latest
 //! finished turn; or the whole transcript under the card, per the device's
 //! setting) or terminal screen, and the one-thumb reply surface (design
@@ -13,6 +13,8 @@ pub mod choices;
 pub mod end;
 pub mod model;
 pub mod pending;
+pub mod rename;
+pub mod rename_view;
 pub mod reply;
 pub mod reply_view;
 pub mod screen;
@@ -30,6 +32,8 @@ use wasm_bindgen::JsCast;
 use web_sys::Element;
 
 use crate::commands::CommandStrip;
+use crate::extras::Surface;
+use crate::extras::page::Extra;
 use crate::idgen::random_key;
 use crate::live::agents::{Segment, neighbours, next_blocked};
 use crate::live::{Conn, use_live};
@@ -239,6 +243,19 @@ fn AgentHeader(id: AgentId, agent: Memo<Option<Agent>>, ended: RwSignal<bool>) -
         let id = id.clone();
         Memo::new(move |_| live.agents.with(|list| next_blocked(list, Some(&id))))
     };
+    // The pencil opens the rename field, for an agent the bridge lets the
+    // phone rename (its title is its herdr tab's label).
+    let renaming = RwSignal::new(false);
+    let can_rename = move || agent.with(|a| a.as_ref().is_some_and(|a| a.can.rename));
+    let rename_feed = {
+        let id = id.clone();
+        move || {
+            rename::feed(
+                &id,
+                &agent.with_untracked(|a| a.as_ref().map(|a| a.title.clone()).unwrap_or_default()),
+            )
+        }
+    };
     let ending = EndFlow::new(id, agent, ended);
     let can_end =
         move || agent.with(|a| a.as_ref().is_some_and(|a| end::shows(a.can, ended.get())));
@@ -257,6 +274,17 @@ fn AgentHeader(id: AgentId, agent: Memo<Option<Agent>>, ended: RwSignal<bool>) -
                     {move || place().map(|p| view! { <span class="agent-header-place">{p}</span> })}
                 </p>
             </div>
+            <Show when=can_rename>
+                <button
+                    type="button"
+                    class="icon-button rename-button"
+                    aria-label="Rename"
+                    aria-expanded=move || renaming.get().to_string()
+                    on:click=move |_| renaming.update(|open| *open = !*open)
+                >
+                    <Icon paths=icons::PENCIL />
+                </button>
+            </Show>
             <Show when=can_end>
                 <button
                     type="button"
@@ -275,6 +303,9 @@ fn AgentHeader(id: AgentId, agent: Memo<Option<Agent>>, ended: RwSignal<bool>) -
             })}
         </header>
         <EndPanel ending=ending />
+        {move || renaming.get().then(|| view! {
+            <Extra surface=Surface::Rename feed=rename_feed() on_close=Callback::new(move |()| renaming.set(false)) />
+        })}
     }
 }
 

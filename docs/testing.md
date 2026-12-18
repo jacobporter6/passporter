@@ -27,7 +27,8 @@ The `e2e` crate drives the real app the way a phone uses it:
   some (known by their terminal title), labelled workspaces including the
   swarm's quiet one, `state_change_seq` that moves with every status, and
   screens that tick between reads. It records keys and prompts, plays a
-  shell for runbooks and new agents, and can fail a call;
+  shell for runbooks and new agents, keeps the tabs it made with their
+  labels (`tab.get`, `tab.rename`), and can fail a call;
 - **realistic transcripts**: the finished agent's is
   `crates/transcripts/tests/fixtures/realistic.jsonl` (every record kind the
   corpus shows, injected ones included), the Codex agent's a real Codex
@@ -64,6 +65,7 @@ with the token stored where the form stores it.
 | `smoke::phone_smoke` | token connect; triage segments and blocked card's ask; a session-less agent's thread matched by folder; summary-first thread with asides (report, task notifications, `!` command), a queued prompt, no injected text; Summarise; chips through leaving and returning (failed and hung re-reads, ticking screen, chips never vanish); versions; new agent; runbook; no sideways scroll at 360 px |
 | `smoke::phone_resume_a_running_session` | Resume on a past session a running agent has open opens that agent: no error, nothing started |
 | `smoke::phone_secure` | suggested reply (double tap sends once); dictation through the dock mic, send on tap; photo attachment; terminal mode with a decoy |
+| `smoke::phone_renames_an_agent` | a new agent titled by its tab (the project); the pencil's field holds the current name; Save relabels the herdr tab and the new title shows on the screen and in the list |
 | `reality::agents_as_herdr_reports_them` | unnamed and session-less agents, the swarm's agent listed; status line on tap and on the card; live status changes move cards |
 | `reality::a_codex_agent` | Codex thread from its rollout; approval chips with Codex risk rules; approve sends its key |
 | `reality::chips_and_keypad_answer_a_dialog` | elevated chip locked and explained; Yes sends its key; keypad on the screen view |

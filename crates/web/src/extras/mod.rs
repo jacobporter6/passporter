@@ -2,8 +2,8 @@
 //! loaded the first time one opens.
 //!
 //! The "New agent" sheet, the Runbooks sheet (with the voice-runbook
-//! confirm), the Settings groups, the link confirm and the search of past
-//! sessions are compiled into one on-demand module, with its own Leptos
+//! confirm), the Settings groups, the link confirm, the search of past
+//! sessions and an agent's rename field are compiled into one on-demand module, with its own Leptos
 //! runtime, rather than the app, whose WASM has no room for views opened a
 //! few times a day ([`crate::lazy`]). One module for all of them costs one
 //! runtime, not one each.
@@ -23,8 +23,8 @@
 //!   asks the page through that host.
 //!
 //! Each surface's code lives with its feature: [`crate::spawn`],
-//! [`crate::runbooks`], [`crate::settings`], [`crate::ui::markdown`] and
-//! [`crate::history`].
+//! [`crate::runbooks`], [`crate::settings`], [`crate::ui::markdown`],
+//! [`crate::history`] and [`crate::agent`].
 
 pub mod mount;
 pub mod page;
@@ -46,17 +46,20 @@ pub enum Surface {
     Command,
     /// The search of past sessions ([`crate::history`]).
     History,
+    /// An agent's rename field ([`crate::agent::rename`]).
+    Rename,
 }
 
 impl Surface {
     /// Every surface.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::NewAgent,
         Self::Runbooks,
         Self::Settings,
         Self::Link,
         Self::Command,
         Self::History,
+        Self::Rename,
     ];
 
     /// The name the surface crosses the module boundary by.
@@ -69,6 +72,7 @@ impl Surface {
             Self::Link => "link",
             Self::Command => "command",
             Self::History => "history",
+            Self::Rename => "rename",
         }
     }
 
@@ -80,9 +84,12 @@ impl Surface {
     pub const fn module(self) -> &'static str {
         match self {
             Self::Command => "terminal",
-            Self::NewAgent | Self::Runbooks | Self::Settings | Self::Link | Self::History => {
-                "extras"
-            }
+            Self::NewAgent
+            | Self::Runbooks
+            | Self::Settings
+            | Self::Link
+            | Self::History
+            | Self::Rename => "extras",
         }
     }
 
@@ -102,7 +109,7 @@ impl Surface {
     /// filling it: where its loading spinner goes.
     #[must_use]
     pub const fn floats(self) -> bool {
-        !matches!(self, Self::Settings | Self::History)
+        !matches!(self, Self::Settings | Self::History | Self::Rename)
     }
 
     /// What the user calls it, for "… didn't load".
@@ -115,6 +122,7 @@ impl Surface {
             Self::Link => "The link",
             Self::Command => "The command",
             Self::History => "Search",
+            Self::Rename => "Rename",
         }
     }
 }

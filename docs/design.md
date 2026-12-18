@@ -183,6 +183,7 @@ GET  /v1/projects                     → SpawnOptions       (project names an a
 POST /v1/agents                       → SpawnResult        (start an agent in a project, by name only; an optional session name labels its tab)
 POST /v1/projects                     → CreateProjectResult (opt-in: a new git repo in projects_root, by name, empty or from a Rust/Python template)
 POST /v1/agents/:id/end               → EndResult          (close the tab of an agent the bridge started; §6.7)
+POST /v1/agents/:id/rename            → RenameResult       (relabel the tab of an agent the bridge started, which is its title; §6.7)
 GET  /v1/history?q=&kind=&limit=      → HistoryHits        (search past sessions: one hit per session, a marked snippet, never a path)
 GET  /v1/history/:kind/:id/thread     → ThreadPage         (a past session, read-only, paged like a live thread)
 POST /v1/history/resume               → SpawnResult        (start an indexed past session again in a new spawn tab, by kind and id only)
@@ -501,6 +502,14 @@ Risks:     anything it flagged or skipped (failing tests, TODOs, assumptions)
   blocked one asks first. The bridge re-checks everything against herdr
   under the agent's current `seq`, audits, then closes the tab. An optional
   reaper (`[spawn] reap_after_secs`) ends idle ones through the same guard.
+- **Rename.** An agent the bridge started (`pp-…` in the spawn workspace)
+  is titled by its herdr tab's label, and shows a pencil in its header
+  (`Agent.can.rename`). The phone sends a session name; the bridge re-checks
+  that it started the agent, audits, relabels the tab (`tab.rename`) and
+  has the registry re-read the agent at once, so the list follows without
+  waiting for a status change. A rename on the phone and one in herdr are
+  the same thing. Other agents are not offered it: their titles come from
+  their herdr name or terminal title, and their tabs are the user's.
 - **Naming.** Past agent sessions are called *history* in the protocol, the
   bridge and the web app, because `web/src/session.rs` is already the
   phone's sign-in session.
@@ -616,5 +625,5 @@ by bridge rather than agent ids changed. Not decided.
 | D10 | The past-session index is its own crate, `crates/session_index`, rather than a bridge module. It owns the schema and every query (rusqlite with bundled FTS5; the bridge links rusqlite only for `passporter doctor`'s FTS5 probe), it is tested on its own over temporary transcript trees, and `just gate` checks that SQLite never enters the web app's dependency tree. It depends on `transcripts` (to read) and `protocol` (for kinds and timestamps), and nothing depends on it but the bridge | **accepted** |
 | D11 | A resumed session starts in the folder it ran in, as indexed, but only when that folder (canonical, a real directory) lies in a `[spawn]` project: the same reach a spawn has. `[history] resume_outside_projects = true` lifts the project check for an operator who wants every past session resumable; the folder must still exist and be a real directory | **accepted** |
 | D12 | Past agent sessions are *history* (`protocol::history`, `bridge::history`, `web::history`, `/v1/history`), not *sessions*: in the web app `session` already means the device's sign-in session, and herdr's sessions are a third meaning (§10) | **accepted** |
-| D13 | What an agent can do on the phone is said by the bridge on the wire (`Agent.can`: `thread`, `end`), not inferred from its kind. `can.thread` comes from the configured transcript adapters, so the app no longer hard-codes Claude: this fixed Codex status lines, which the bridge served but the web app hid | **accepted** |
+| D13 | What an agent can do on the phone is said by the bridge on the wire (`Agent.can`: `thread`, `end`, `rename`), not inferred from its kind. `can.thread` comes from the configured transcript adapters, so the app no longer hard-codes Claude: this fixed Codex status lines, which the bridge served but the web app hid | **accepted** |
 | D8 | The Android app loads the PWA from the paired bridge's HTTPS origin rather than bundling it. The shell bundles only a Connect page that asks for that origin once; Tauri IPC is granted at runtime to exactly that origin (a remote capability), and the webview refuses to navigate anywhere else, so no other page reaches native plugins. Bundling the PWA was rejected: it would need a configurable API base, CORS and a widened CSP on the bridge, in-app pairing, and service workers and WebCrypto storage on Tauri's local scheme, and every UI change would need a new APK. The cost: the first launch needs the bridge reachable, and Web Push is unavailable in the webview (the app's own transport, built-in or UnifiedPush, replaces it, §6.6). Since T32c the device key in the APK is native (Android Keystore, §8), so native plugins authenticate on their own | **accepted** (T30b) |

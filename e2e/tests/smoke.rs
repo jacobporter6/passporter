@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 use e2e::app::{
     RECORDING, RUNBOOK, RUNBOOK_ARGV, Rig, RigSpec, card_titles, click, click_last, connect,
     connect_secure, expect, fits_narrow, js, open_card, prompt_reaches_bridge, prompts_executed,
-    segment_shows, set_visible, tap_mic, type_draft, until, visible,
+    segment_lists, segment_shows, set_visible, tap_mic, type_draft, until, visible,
 };
 use e2e::bridge::Bridge;
 use e2e::cdp::Page;
@@ -1114,4 +1114,92 @@ async fn phone_resume_a_running_session() {
     resume_a_live_session(&page, bridge, &rig.herdr).await;
     // The bridge's refusal, which Chromium logs as a failed load.
     rig.assert_no_problems_but(&["409 (Conflict)"]);
+}
+
+/// What the user renames the new agent to.
+const RENAMED: &str = "Greenhouse lights";
+
+/// A new agent is titled by its tab (the project, without a name), and
+/// renamed from its screen: the pencil opens a small field with the
+/// current name, Save relabels its herdr tab, and the new title shows on
+/// the screen and in the agent list at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chromium and a web build: run `just e2e`"]
+async fn phone_renames_an_agent() {
+    let Some(rig) = Rig::start(RigSpec::default()).await else {
+        return;
+    };
+    let page = rig.page().await;
+    let bridge = &rig.bridge;
+    connect(&page, bridge).await;
+    click(&page, ".new-agent-button").await;
+    expect(
+        &page,
+        bridge,
+        "!!document.querySelector('#new-agent-prompt') && !document.querySelector('.new-agent-start').disabled",
+        "new agent form loaded",
+    )
+    .await;
+    page.eval("document.querySelector('#new-agent-prompt').focus()")
+        .await
+        .expect("focus");
+    page.insert_text(NEW_AGENT_PROMPT).await.expect("types");
+    click(&page, ".new-agent-start").await;
+    let title_is = |title: &str| {
+        format!(
+            "document.querySelector('.agent-header-title')?.textContent === {}",
+            js(title)
+        )
+    };
+    expect(
+        &page,
+        bridge,
+        &format!(
+            "location.pathname.startsWith('/agent/') && {}",
+            title_is(SPAWN_PROJECT)
+        ),
+        "the new agent opens, titled by its tab",
+    )
+    .await;
+    let started = rig.herdr.started();
+    let [agent] = started.as_slice() else {
+        panic!("one agent: {started:?}");
+    };
+
+    click(&page, ".agent-header .rename-button").await;
+    expect(
+        &page,
+        bridge,
+        &format!(
+            "document.querySelector('#rename-agent-name')?.value === {}",
+            js(SPAWN_PROJECT)
+        ),
+        "the rename field holds the current name",
+    )
+    .await;
+    fits_narrow(&page, bridge, "rename").await;
+    page.eval("document.querySelector('#rename-agent-name').select()")
+        .await
+        .expect("selects the name");
+    page.insert_text(RENAMED).await.expect("types");
+    click(&page, ".rename-save").await;
+    expect(
+        &page,
+        bridge,
+        &format!(
+            "{} && !document.querySelector('#rename-agent-name')",
+            title_is(RENAMED)
+        ),
+        "the screen shows the new name, the field closed",
+    )
+    .await;
+    until(bridge, "the herdr tab carries the new name", || {
+        rig.herdr.tab_label(&agent.pane).as_deref() == Some(RENAMED)
+    })
+    .await;
+
+    click(&page, ".agent-header .back-link").await;
+    expect(&page, bridge, "location.pathname === '/'", "back to agents").await;
+    segment_lists(&page, bridge, "working", RENAMED).await;
+    rig.assert_no_problems();
 }

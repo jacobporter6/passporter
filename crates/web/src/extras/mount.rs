@@ -50,7 +50,7 @@ impl Mounted {
 thread_local! {
     static HOST: RefCell<Option<Function>> = const { RefCell::new(None) };
     static MOUNTED: RefCell<[Option<Mounted>; Surface::ALL.len()]> =
-        const { RefCell::new([None, None, None, None, None, None]) };
+        const { RefCell::new([None, None, None, None, None, None, None]) };
 }
 
 /// Takes the page's host function. Called once, right after loading.
@@ -135,6 +135,7 @@ pub fn mount(surface: Surface, root: HtmlElement, feed: &str) {
         Surface::Settings => crate::settings::view::mount(root, feed),
         Surface::Link => crate::ui::markdown::link::mount(root, feed),
         Surface::History => crate::history::search::mount(root, feed),
+        Surface::Rename => crate::agent::rename_view::mount(root, feed),
         // Drawn by the terminal module (`src/bin/terminal.rs`), never here.
         Surface::Command => return,
     };

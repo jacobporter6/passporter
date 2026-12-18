@@ -20,10 +20,11 @@ use protocol::{
     FeedbackText, HistoryHit, HistoryHits, HistoryQuery, IdempotencyKey, InterruptPayload,
     KeySequence, KeysPayload, OptionId, Origin, PendingId, PendingInput, PendingKind,
     PendingOption, PendingOptions, PendingSource, ProjectName, ProjectTemplate, PromptPayload,
-    PromptText, RefusalReason, ResumeRequest, Risk, ScreenTail, SearchText, Seq, SessionId,
-    SessionName, SessionRef, SpawnKind, SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult,
-    StatusLine, StepUpReason, ThreadContent, ThreadCursor, ThreadEpoch, ThreadItem, ThreadPage,
-    Timestamp, Tldr, ToolStatus, Transcript, TurnHeadline, TurnIndex,
+    PromptText, RefusalReason, RenameRefusal, RenameRequest, RenameResult, ResumeRequest, Risk,
+    ScreenTail, SearchText, Seq, SessionId, SessionName, SessionRef, SpawnKind, SpawnOptions,
+    SpawnRefusal, SpawnRequest, SpawnResult, StatusLine, StepUpReason, ThreadContent, ThreadCursor,
+    ThreadEpoch, ThreadItem, ThreadPage, Timestamp, Tldr, ToolStatus, Transcript, TurnHeadline,
+    TurnIndex,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -245,6 +246,15 @@ fn agent_caps_absent_when_default_and_round_trip_when_set() {
     let parsed: Agent = serde_json::from_value(json).unwrap();
     assert_eq!(parsed, capable);
 
+    capable.can.rename = true;
+    let json = serde_json::to_value(&capable).unwrap();
+    assert_eq!(
+        json["can"],
+        serde_json::json!({ "thread": true, "end": true, "rename": true })
+    );
+    let parsed: Agent = serde_json::from_value(json).unwrap();
+    assert_eq!(parsed, capable);
+
     let mut newer = serde_json::to_value(agent()).unwrap();
     newer["can"] = serde_json::json!({ "end": true, "teleport": true });
     let parsed: Agent = serde_json::from_value(newer).unwrap();
@@ -252,7 +262,8 @@ fn agent_caps_absent_when_default_and_round_trip_when_set() {
         parsed.can,
         AgentCaps {
             thread: false,
-            end: true
+            end: true,
+            rename: false,
         },
         "unknown caps ignored"
     );
@@ -863,6 +874,53 @@ fn end_inbound_refuses_unknown_fields_and_outbound_tolerates_new_variants() {
         parse(serde_json::json!({ "status": "refused", "reason": "solar_flare", "message": "m" })),
         EndResult::Refused {
             reason: EndRefusal::Other,
+            message: "m".into()
+        }
+    );
+}
+
+#[test]
+fn golden_rename() {
+    let requests = vec![RenameRequest {
+        name: SessionName::new("Fix login bug").unwrap(),
+    }];
+    check(
+        "rename_request.json",
+        include_str!("golden/rename_request.json"),
+        &requests,
+    );
+    let results = vec![
+        RenameResult::Renamed,
+        RenameResult::Refused {
+            reason: RenameRefusal::NotSpawned,
+            message: "Only agents started from the phone can be renamed.".into(),
+        },
+    ];
+    check(
+        "rename_result.json",
+        include_str!("golden/rename_result.json"),
+        &results,
+    );
+}
+
+#[test]
+fn rename_inbound_refuses_unknown_fields_and_outbound_tolerates_new_variants() {
+    let mut request = serde_json::to_value(RenameRequest {
+        name: SessionName::new("Fix login bug").unwrap(),
+    })
+    .unwrap();
+    request["tabId"] = serde_json::json!("w1:t1");
+    assert!(serde_json::from_value::<RenameRequest>(request).is_err());
+
+    let parse = |json| serde_json::from_value::<RenameResult>(json).unwrap();
+    assert_eq!(
+        parse(serde_json::json!({ "status": "queued" })),
+        RenameResult::Unknown
+    );
+    assert_eq!(
+        parse(serde_json::json!({ "status": "refused", "reason": "solar_flare", "message": "m" })),
+        RenameResult::Refused {
+            reason: RenameRefusal::Other,
             message: "m".into()
         }
     );

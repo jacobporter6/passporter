@@ -1,9 +1,10 @@
 //! `GET /v1/projects`, `POST /v1/agents` and `POST /v1/projects`: new
 //! agents from the phone's project allowlist (configured, and found under
 //! the projects root), and new projects, against `FakeHerdr`; ending them
-//! in [`end`], resuming past sessions in [`resume`].
+//! in [`end`], renaming them in [`rename`], resuming past sessions in [`resume`].
 
 mod end;
+mod rename;
 mod resume;
 
 use std::path::PathBuf;

@@ -74,6 +74,12 @@ pub struct AgentCaps {
     /// when true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub end: bool,
+    /// The bridge started this agent (from the phone), so its title is its
+    /// herdr tab's label and the phone may rename it
+    /// (`POST /v1/agents/:id/rename`). A hint: Rename re-checks. Sent only
+    /// when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rename: bool,
 }
 
 impl AgentCaps {
