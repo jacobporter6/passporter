@@ -53,8 +53,8 @@ default** restores the whole transcript.
 The magnifier beside an agent's Thread and Screen tabs (and in the header
 of a [past session](history.md)) opens a find bar above the reply bar.
 Type a few words: it says how many messages hold them all (in any order,
-case ignored, each at the start of a word, so `deploy` finds
-*deployment*). **↑** (or Enter) steps to the
+case and accents ignored, each at the start of a word, so `deploy` finds
+*deployment* and `cafe` finds *café*). **↑** (or Enter) steps to the
 newest match, then older ones; **↓** goes back towards the newest; both
 wrap around, and the bar says where you are ("2 of 5"). Each step opens
 the match's turn and folded message, even far above what the thread shows

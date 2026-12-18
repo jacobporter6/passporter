@@ -7,7 +7,10 @@
 //! Only what the user and the agent wrote is searched (user and assistant
 //! messages), as in the search of past sessions. Every word of the query
 //! must be in the message, in any order, case ignored, each at the start
-//! of a word (`deploy` finds *deployment*, not *redeploy*). Words are
+//! of a word (`deploy` finds *deployment*, not *redeploy*). Accents are
+//! ignored as the history index's tokenizer ignores them (`unicode61
+//! remove_diacritics 2`): `cafe` finds *café* and `café` finds *cafe*, so
+//! a search hit's words always find its message ([`fold`]). Words are
 //! literal text, never query syntax.
 
 use core::ops::Range;
@@ -54,7 +57,7 @@ impl FindWords {
         Self(
             text.split_whitespace()
                 .filter(|word| word.chars().any(char::is_alphanumeric))
-                .map(|word| word.chars().flat_map(char::to_lowercase).collect())
+                .map(|word| word.chars().flat_map(folded).collect())
                 .collect(),
         )
     }
@@ -119,15 +122,17 @@ fn starts(text: &str) -> impl Iterator<Item = usize> + '_ {
 }
 
 /// Where `word` (folded) ends in `text` if it starts at byte `at`, case
-/// ignored.
+/// and accents ignored ([`folded`]). The end is a byte offset in `text`
+/// itself, so ranges mark the text as written.
 fn match_at(text: &str, at: usize, word: &[char]) -> Option<usize> {
     let mut want = word.iter();
     let mut end = at;
     for c in text.get(at..)?.chars() {
-        if want.as_slice().is_empty() {
+        // Done, but for the accents on its last letter.
+        if want.as_slice().is_empty() && folded(c).next().is_some() {
             break;
         }
-        for folded in c.to_lowercase() {
+        for folded in folded(c) {
             if want.next() != Some(&folded) {
                 return None;
             }
@@ -135,6 +140,42 @@ fn match_at(text: &str, at: usize, word: &[char]) -> Option<usize> {
         end += c.len_utf8();
     }
     want.as_slice().is_empty().then_some(end)
+}
+
+/// `c` as matched: lower case, then without its accent ([`fold`]); a
+/// combining accent on its own is dropped.
+fn folded(c: char) -> impl Iterator<Item = char> {
+    c.to_lowercase().filter_map(fold)
+}
+
+/// The letters of Latin-1 Supplement and Latin Extended-A
+/// (U+00C0..=U+017F) that decompose to an ASCII letter and accents, as
+/// that letter (`.`: kept as is).
+const LATIN_1_A: &[u8; 192] = b"aaaaaa.ceeeeiiii.nooooo..uuuuy..aaaaaa.ceeeeiiii.nooooo..uuuuy.yaaaaaaccccccccdd..eeeeeeeeeegggggggghh..iiiiiiiii...jjkk.llllll....nnnnnn...oooooo..rrrrrrsssssssstttt..uuuuuuuuuuuuwwyyyzzzzzz.";
+/// The same for Latin Extended Additional (U+1E00..=U+1EFF), which holds
+/// Vietnamese.
+const LATIN_ADDITIONAL: &[u8; 256] = b"aabbbbbbccddddddddddeeeeeeeeeeffgghhhhhhhhhhiiiikkkkkkllllllllmmmmmmnnnnnnnnoooooooopppprrrrrrrrssssssssssttttttttuuuuuuuuuuvvvvwwwwwwwwwwxxxxyyzzzzzzhtwy......aaaaaaaaaaaaaaaaaaaaaaaaeeeeeeeeeeeeeeeeiiiioooooooooooooooooooooooouuuuuuuuuuuuuuyyyyyyyy......";
+
+/// `c` without its accent, as SQLite's `unicode61 remove_diacritics 2`
+/// folds the Latin letters with one (`é` → `e`); `None` for a combining
+/// accent (U+0300..=U+036F), which it drops. Other characters, letters
+/// without a decomposition (`ø`, `ł`, `ß`) among them, are kept. Two
+/// small tables, not Unicode's: the scripts the index folds that agents
+/// and their users write in.
+fn fold(c: char) -> Option<char> {
+    let table = |table: &[u8], from: u32| {
+        let at = usize::try_from(u32::from(c).checked_sub(from)?).ok()?;
+        table
+            .get(at)
+            .filter(|b| **b != b'.')
+            .map(|b| char::from(*b))
+    };
+    match u32::from(c) {
+        0x300..=0x36F => None,
+        0xC0..=0x17F => Some(table(LATIN_1_A, 0xC0).unwrap_or(c)),
+        0x1E00..=0x1EFF => Some(table(LATIN_ADDITIONAL, 0x1E00).unwrap_or(c)),
+        _ => Some(c),
+    }
 }
 
 #[cfg(test)]
@@ -181,10 +222,44 @@ mod tests {
     }
 
     #[test]
+    fn accents_are_ignored_both_ways_as_the_index_ignores_them() {
+        assert_eq!(found("cafe", "Le Café ouvre"), ["Café"]);
+        assert_eq!(found("café", "the cafe opens"), ["cafe"]);
+        assert_eq!(found("CAFÉ", "café"), ["café"]);
+        // A combining accent (e + U+0301) is dropped, and marked with its
+        // letter: the range is in the text as written.
+        assert_eq!(found("cafe", "a cafe\u{301} b"), ["cafe\u{301}"]);
+        assert_eq!(found("café", "cafe\u{301}s"), ["cafe\u{301}"]);
+        assert_eq!(found("nguyen", "Nguyễn"), ["Nguyễn"]);
+        assert_eq!(found("zurich", "Zürich"), ["Zürich"]);
+        assert!(!FindWords::new("o").matches("ø"), "no decomposition: kept");
+        assert!(FindWords::new("straße").matches("Straße"));
+    }
+
+    #[test]
+    fn the_fold_tables_are_the_latin_decompositions() {
+        let kept = |c| fold(c).expect("kept");
+        assert_eq!(kept('À'), 'a');
+        assert_eq!(kept('ÿ'), 'y');
+        assert_eq!(kept('Ž'), 'z');
+        assert_eq!(kept('ž'), 'z');
+        assert_eq!(kept('ſ'), 'ſ', "the long s has no accent");
+        assert_eq!(kept('Æ'), 'Æ');
+        assert_eq!(kept('ḁ'), 'a');
+        assert_eq!(kept('ỹ'), 'y');
+        assert_eq!(kept('ẞ'), 'ẞ');
+        assert_eq!(fold('\u{301}'), None);
+        assert_eq!(kept('a'), 'a');
+    }
+
+    #[test]
     fn a_word_whose_case_folds_longer_still_matches() {
         // 'İ' folds to "i̇" (two chars): the word must take both.
         assert!(FindWords::new("i̇stanbul").matches("İstanbul"));
-        assert!(!FindWords::new("i").matches("İ"), "half a folded char");
+        assert!(
+            FindWords::new("i").matches("İ"),
+            "its dot above is an accent, dropped"
+        );
     }
 
     #[test]
