@@ -26,6 +26,7 @@ use super::tldr::{CacheOp, Card, CardState, LatestTldrKey, Section, SectionKind}
 use crate::live::use_live;
 use crate::session;
 use crate::ui::format::{self, local_clock};
+use crate::ui::reactive::depend;
 use crate::ui::{AppState, use_app};
 
 /// How long to wait before asking again while the bridge summarizes. A
@@ -214,9 +215,9 @@ fn tldr_feed(
     let live = use_live();
     Effect::new(move |_| {
         if turn.is_none() {
-            finished_seq.track();
+            depend(&finished_seq);
         }
-        app.online.track();
+        depend(&app.online);
         // Tracked: a `tldr_ready` for this agent (or a resync) triggers a
         // read.
         let _ = live.tldr_generation(&id);
