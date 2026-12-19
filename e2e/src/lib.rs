@@ -475,6 +475,55 @@ impl World {
             .open(self.transcript_file(&agent))?
             .set_modified(SystemTime::now() - ago)
     }
+
+    /// Appends one message to `agent`'s transcript as Claude Code writes
+    /// it while the agent runs: `text` typed by the user if `typed`, else
+    /// the agent's reply (a finished one).
+    ///
+    /// # Errors
+    /// If the transcript can't be read or appended to.
+    pub fn append_message(
+        &self,
+        agent: &FakeAgent,
+        typed: bool,
+        text: &str,
+    ) -> std::io::Result<()> {
+        use std::io::Write as _;
+
+        let file = self.transcript_file(agent);
+        // Numbered after what the transcript holds, so every record's id is
+        // its own.
+        let n = std::fs::read_to_string(&file)?.lines().count();
+        let mut line = json!({
+            "parentUuid": null,
+            "isSidechain": false,
+            "userType": "external",
+            "cwd": agent.cwd,
+            "sessionId": agent.session,
+            "version": "2.1.317",
+            "gitBranch": "main",
+            "type": if typed { "user" } else { "assistant" },
+            "uuid": format!("00000000-0000-4000-8000-{:012x}", 0xe000 + n),
+            "timestamp": format!("2026-11-07T10:{:02}:{:02}.000Z", (n / 60) % 60, n % 60),
+        });
+        if typed {
+            line["message"] = json!({"role": "user", "content": text});
+            line["origin"] = json!({"kind": "human"});
+        } else {
+            line["requestId"] = json!(format!("req_e2e_{n}"));
+            line["message"] = json!({
+                "id": format!("msg_e2e_{n}"),
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-5",
+                "content": [{"type": "text", "text": text}],
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+            });
+        }
+        let mut out = std::fs::OpenOptions::new().append(true).open(file)?;
+        writeln!(out, "{line}")
+    }
 }
 
 /// [`REALISTIC`], moved to `agent`'s folder and session.

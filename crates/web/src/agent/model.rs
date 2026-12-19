@@ -24,8 +24,9 @@ pub enum Sync {
     /// The numbering changed under us: the cache was dropped; fetch the
     /// whole thread again from `since=0`.
     Refetch,
-    /// An event for a thread that was never fetched; ignored (the first
-    /// fetch will include it).
+    /// An event for a thread that was never fetched; ignored. The fetch
+    /// in flight may have been read before it: see
+    /// [`ThreadModel::take_missed`].
     Ignored,
 }
 
@@ -60,6 +61,9 @@ pub struct ThreadModel {
     /// `headline_ready` events that arrived before the first page, applied
     /// with it (the page may have been read before they were made).
     early: Vec<TurnHeadline>,
+    /// A `thread_items` event arrived before the first page and was
+    /// dropped (see [`Self::take_missed`]).
+    missed: bool,
 }
 
 /// Most `headline_ready` events kept while the first page loads.
@@ -145,6 +149,15 @@ impl ThreadModel {
         self.items.is_empty()
     }
 
+    /// Whether a `thread_items` event was dropped before the first page
+    /// since this was last asked, and forgets it. The first page may have
+    /// been read before that event's items were written, and later events
+    /// carry only what is newer still, so the caller fetches once more
+    /// from [`Self::resume`] after the first page.
+    pub const fn take_missed(&mut self) -> bool {
+        core::mem::replace(&mut self.missed, false)
+    }
+
     /// Applies the response to a fetch made with `since` (`None` = from the
     /// start).
     pub fn apply_page(&mut self, page: ThreadPage, since: Option<ThreadCursor>) -> Sync {
@@ -203,7 +216,10 @@ impl ThreadModel {
     ) -> Sync {
         self.rev = self.rev.wrapping_add(1);
         match &self.epoch {
-            None => Sync::Ignored,
+            None => {
+                self.missed = true;
+                Sync::Ignored
+            }
             Some(current) if current != epoch => {
                 self.reset(None);
                 Sync::Refetch
@@ -244,13 +260,15 @@ impl ThreadModel {
         }
     }
 
-    /// Drops everything (keeping the revisions moving), starting
-    /// over in `epoch` (`None`: unloaded, to be fetched again).
+    /// Drops everything (keeping the revisions moving, and a dropped event
+    /// still to make up for), starting over in `epoch` (`None`: unloaded,
+    /// to be fetched again).
     fn reset(&mut self, epoch: Option<ThreadEpoch>) {
         *self = Self {
             epoch,
             headlines_rev: self.headlines_rev.wrapping_add(1),
             rev: self.rev.wrapping_add(1),
+            missed: self.missed,
             ..Self::default()
         };
     }
@@ -397,6 +415,31 @@ mod tests {
             Sync::Ignored
         );
         assert!(!model.is_loaded());
+    }
+
+    #[test]
+    fn an_event_dropped_before_the_first_page_asks_for_one_more_fetch() {
+        let mut model = ThreadModel::default();
+        // Item 2 is written after the first page was read, and its event
+        // arrives before that page does.
+        model.apply_event(&epoch("a"), vec![text(2, 1, "y")], ThreadCursor(2));
+        model.apply_page(page("a", vec![text(1, 1, "x")], 1), None);
+        assert_eq!(texts(&model), [1], "the event was dropped");
+        assert!(model.take_missed(), "so fetch once more");
+        assert!(!model.take_missed(), "once");
+        assert_eq!(model.resume(), Some(ThreadCursor(1)), "from the first page");
+
+        // Events once a page is in are merged: nothing missed.
+        model.apply_event(&epoch("a"), vec![text(2, 1, "y")], ThreadCursor(2));
+        assert!(!model.take_missed());
+        assert_eq!(texts(&model), [1, 2]);
+    }
+
+    #[test]
+    fn nothing_is_missed_without_events_before_the_first_page() {
+        let mut model = ThreadModel::default();
+        model.apply_page(page("a", vec![text(1, 1, "x")], 1), None);
+        assert!(!model.take_missed());
     }
 
     #[test]

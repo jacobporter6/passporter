@@ -22,9 +22,15 @@
 //!    [`AgentEvent::ThreadItems`](crate::AgentEvent::ThreadItems), not the
 //!    last cursor it saw: the resume cursor never moves past an item that
 //!    may still change;
-//! 4. **keeps fetching while `hasMore`**: pages are size-limited.
+//! 4. **keeps fetching while `hasMore`**: pages are size-limited;
+//! 5. **fetches again at least every [`THREAD_FOLLOW_EVERY`]** while it
+//!    follows the thread: the bridge pushes `thread_items` only for threads
+//!    requested within [`THREAD_READER_IDLE`], however long the stream has
+//!    been open. A fetch from the resume cursor of a thread held up to date
+//!    is an empty page.
 
 use core::fmt;
+use core::time::Duration;
 
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -32,6 +38,17 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::headline::TurnHeadline;
 use crate::loose::{Loose, required, set_once};
 use crate::time::Timestamp;
+
+/// How long the bridge keeps following (reading, and pushing
+/// `thread_items` for) a thread nobody has requested.
+pub const THREAD_READER_IDLE: Duration = Duration::from_mins(15);
+
+/// How often a client following a thread fetches it, so the bridge never
+/// stops pushing its items ([`THREAD_READER_IDLE`]); a third of that, so a
+/// late or failed fetch still has two more chances.
+pub const THREAD_FOLLOW_EVERY: Duration = Duration::from_mins(5);
+
+const _: () = assert!(THREAD_FOLLOW_EVERY.as_secs() * 3 <= THREAD_READER_IDLE.as_secs());
 
 /// A position in an agent's thread, identifying one item within a
 /// [`ThreadEpoch`]. Items are returned in increasing cursor order. See the

@@ -39,7 +39,7 @@ use std::collections::HashMap;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use protocol::{Agent, AgentId, AgentStatus, Seq, ThreadCursor};
+use protocol::{Agent, AgentId, AgentStatus, Seq, THREAD_FOLLOW_EVERY, ThreadCursor};
 
 pub(crate) use body::{BodyUi, Layout, ThreadBody, TldrSlot};
 
@@ -202,7 +202,8 @@ fn layout(app: AppState, agent: Memo<Option<Agent>>) -> Signal<Layout> {
 }
 
 /// A sync starter for one thread: single flight, with a follow-up run when
-/// asked again meanwhile.
+/// asked again meanwhile, or when an event came before the first page and
+/// was dropped ([`ThreadModel::take_missed`]).
 fn syncer(
     app: AppState,
     live: Live,
@@ -232,11 +233,15 @@ fn syncer(
                     let _ = error.try_set(Some(message));
                     break;
                 }
-                let unloaded = live
+                // Untracked: taking the mark changes nothing shown.
+                let (unloaded, missed) = live
                     .threads
-                    .try_with_untracked(|t| t.get(&id).is_some_and(|m| !m.is_loaded()))
-                    .unwrap_or(false);
-                if again.try_get_value() != Some(true) && !unloaded {
+                    .try_update_untracked(|t| {
+                        t.get_mut(&id)
+                            .map_or((false, false), |m| (!m.is_loaded(), m.take_missed()))
+                    })
+                    .unwrap_or((false, false));
+                if again.try_get_value() != Some(true) && !unloaded && !missed {
                     break;
                 }
             }
@@ -245,9 +250,23 @@ fn syncer(
     }
 }
 
-/// Runs `sync` on open, whenever the model is reset (epoch change), and
-/// when the stream comes back (events may have been missed meanwhile).
-fn keep_synced(live: Live, id: AgentId, sync: impl Fn() + 'static) {
+/// Runs `sync` on open, whenever the model is reset (epoch change), when
+/// the stream comes back (events may have been missed meanwhile), and every
+/// [`THREAD_FOLLOW_EVERY`] while live, so the bridge keeps pushing the
+/// thread's items however long the user stays.
+fn keep_synced(live: Live, id: AgentId, sync: impl Fn() + Clone + 'static) {
+    let follow = sync.clone();
+    let keepalive = set_interval_with_handle(
+        move || {
+            if live.conn.try_get_untracked() == Some(Conn::Live) {
+                follow();
+            }
+        },
+        THREAD_FOLLOW_EVERY,
+    );
+    if let Ok(keepalive) = keepalive {
+        on_cleanup(move || keepalive.clear());
+    }
     let loaded = Memo::new(move |_| {
         live.threads
             .with(|t| t.get(&id).is_some_and(ThreadModel::is_loaded))

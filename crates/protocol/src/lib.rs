@@ -149,7 +149,8 @@ pub use status_line::{MAX_STATUS_LINE_CHARS, StatusLine};
 pub use suggestion::{MAX_SUGGESTION_CHARS, MAX_SUGGESTIONS, SuggestionRejected, suggestion};
 pub use text::{FeedbackText, PromptText};
 pub use thread::{
-    ThreadContent, ThreadCursor, ThreadEpoch, ThreadItem, ThreadPage, ToolStatus, TurnIndex,
+    THREAD_FOLLOW_EVERY, THREAD_READER_IDLE, ThreadContent, ThreadCursor, ThreadEpoch, ThreadItem,
+    ThreadPage, ToolStatus, TurnIndex,
 };
 pub use time::Timestamp;
 pub use tldr::Tldr;

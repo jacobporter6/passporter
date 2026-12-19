@@ -1086,6 +1086,85 @@ async fn phone_scrolled_header_respects_the_safe_area() {
     rig.assert_no_problems();
 }
 
+/// The finished agent's thread shows when opened, and every prompt and
+/// reply the agent writes while it stays open shows in it, turn after
+/// turn: all in the thread first mounted, never switched to Screen and
+/// back to make them appear (which a stale thread once needed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chromium and a web build: run `just e2e`"]
+async fn phone_thread_shows_messages_as_they_come() {
+    let Some(rig) = Rig::start(RigSpec::default()).await else {
+        return;
+    };
+    let page = rig.page().await;
+    let bridge = &rig.bridge;
+    let done = rig
+        .world
+        .agents
+        .iter()
+        .find(|a| a.pane == DONE_PANE)
+        .expect("the finished agent");
+    connect(&page, bridge).await;
+    segment_shows(&page, bridge, "done", DONE).await;
+    open_card(&page, bridge, DONE).await;
+    expect(
+        &page,
+        bridge,
+        &format!(
+            "document.querySelector('.thread')?.textContent.includes({})",
+            js(DONE_REPLY)
+        ),
+        "the thread shows on opening",
+    )
+    .await;
+    page.eval("window.openedThread = document.querySelector('.thread'); true")
+        .await
+        .expect("notes the thread");
+    // The prompt shown (summary-first keeps it); the reply held (later
+    // folded under its turn's headline).
+    let shows = |prompt: &str, reply: &str| {
+        format!(
+            "(() => {{
+                const thread = document.querySelector('.thread');
+                const prompt = [...document.querySelectorAll('.thread .thread-items > li')]
+                    .find(e => e.textContent.includes({}));
+                return thread === window.openedThread
+                    && !!prompt?.checkVisibility()
+                    && thread.textContent.includes({});
+            }})()",
+            js(prompt),
+            js(reply)
+        )
+    };
+    for turn in 1..=3 {
+        let prompt = format!("Follow-up number {turn}: tidy the changelog.");
+        let reply = format!("Tidied the changelog, pass {turn}.");
+        rig.herdr.set_status(DONE_PANE, Status::Working);
+        rig.world
+            .append_message(done, true, &prompt)
+            .expect("writes the prompt");
+        expect(
+            &page,
+            bridge,
+            &shows(&prompt, ""),
+            &format!("turn {turn}: the prompt shows while the agent works"),
+        )
+        .await;
+        rig.world
+            .append_message(done, false, &reply)
+            .expect("writes the reply");
+        rig.herdr.set_status(DONE_PANE, Status::Done);
+        expect(
+            &page,
+            bridge,
+            &shows(&prompt, &reply),
+            &format!("turn {turn}: the reply shows once the agent is done"),
+        )
+        .await;
+    }
+    rig.assert_no_problems();
+}
+
 /// Back tapped while the thread is still laying out (a long message
 /// measures itself on the next animation frame) leaves cleanly: work the
 /// screen scheduled finds it gone and does nothing.
