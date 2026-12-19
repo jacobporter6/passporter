@@ -108,7 +108,11 @@ reports the session id, never from a transcript guessed by folder.
 - The phone pages through them by cursor; when a transcript is replaced the
   **epoch** changes and the phone refetches from the start.
 - On the bridge, one reader per open agent (at most 16) is polled every
-  second, and changes are pushed to the phone as `thread_items`.
+  second, and changes are pushed to the phone as `thread_items`. A reader
+  not requested for 15 minutes (`protocol::THREAD_READER_IDLE`) is
+  dropped and its changes no longer pushed, so the open thread fetches
+  itself again every 5 minutes (`THREAD_FOLLOW_EVERY`), an empty page
+  when it is up to date.
 
 ## Past sessions
 

@@ -64,8 +64,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use protocol::{
-    AgentEvent, AgentId, AgentKind, FindWords, MAX_THREAD_MATCHES, SessionId, ThreadContent,
-    ThreadCursor, ThreadEpoch, ThreadItem, ThreadMatches, ThreadPage, TurnIndex,
+    AgentEvent, AgentId, AgentKind, FindWords, MAX_THREAD_MATCHES, SessionId, THREAD_READER_IDLE,
+    ThreadContent, ThreadCursor, ThreadEpoch, ThreadItem, ThreadMatches, ThreadPage, TurnIndex,
 };
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -131,7 +131,8 @@ pub struct ThreadSettings {
 
 impl ThreadSettings {
     /// Defaults: refresh every second, search every
-    /// [`DEFAULT_SCAN_INTERVAL`], 16 readers, 15 minutes idle, 500 items.
+    /// [`DEFAULT_SCAN_INTERVAL`], 16 readers, dropped after
+    /// [`THREAD_READER_IDLE`] (15 minutes) idle, 500 items.
     #[must_use]
     pub fn new(adapters: Adapters) -> Self {
         Self {
@@ -139,7 +140,7 @@ impl ThreadSettings {
             poll_every: Duration::from_secs(1),
             scan_every: DEFAULT_SCAN_INTERVAL,
             max_readers: 16,
-            idle_ttl: Duration::from_mins(15),
+            idle_ttl: THREAD_READER_IDLE,
             page_limit: 500,
         }
     }
