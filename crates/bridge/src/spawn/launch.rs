@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use herdr::{AgentName, ErrorCode, PaneId, StartAgent};
-use protocol::{AgentId, AgentKind, PromptText, SessionId, SpawnKind};
+use protocol::{AgentId, AgentKind, SessionId, SpawnKind};
 
 use crate::server::AppState;
 
@@ -29,8 +29,10 @@ pub(crate) struct LaunchPlan {
     /// The agent CLI's native arguments; the bridge builds them, never
     /// the client.
     pub(crate) args: Vec<String>,
-    /// Sent once the agent has settled, if any.
-    pub(crate) first_prompt: Option<PromptText>,
+    /// What is typed into the agent once it has settled, if anything: the
+    /// user's prompt after a line per attachment
+    /// ([`crate::attachments::prompt_text`]).
+    pub(crate) first_prompt: Option<String>,
     /// For a resume, the session `args` start again: an agent found under
     /// the name that herdr reports on another session is not this plan's.
     pub(crate) resumes: Option<SessionId>,
@@ -134,7 +136,7 @@ pub(crate) async fn launch(state: &AppState, plan: LaunchPlan) -> Result<Launche
         .wait_settled(&started.pane_id, spawner.settings.ready_wait)
         .await;
     let prompt_error = match &plan.first_prompt {
-        Some(prompt) => first_prompt(state, &started.pane_id, prompt.as_str(), settled, ready_by)
+        Some(prompt) => first_prompt(state, &started.pane_id, prompt, settled, ready_by)
             .await
             .err(),
         None => None,

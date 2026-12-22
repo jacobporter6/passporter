@@ -528,6 +528,7 @@ fn golden_spawn_request() {
             kind: SpawnKind::Claude,
             name: Some(SessionName::new("Flaky stream test").unwrap()),
             prompt: Some(PromptText::new("Fix the flaky stream test").unwrap()),
+            attachments: Attachments::default(),
             created_at: T0,
         },
         SpawnRequest {
@@ -536,6 +537,16 @@ fn golden_spawn_request() {
             kind: SpawnKind::Codex,
             name: None,
             prompt: None,
+            attachments: Attachments::default(),
+            created_at: T0,
+        },
+        SpawnRequest {
+            idempotency_key: IdempotencyKey::new(KEY).unwrap(),
+            project: ProjectName::new("web-2").unwrap(),
+            kind: SpawnKind::Claude,
+            name: None,
+            prompt: Some(PromptText::new("Build this").unwrap()),
+            attachments: Attachments::new(vec![AttachmentId::new(KEY).unwrap()]).unwrap(),
             created_at: T0,
         },
     ];
@@ -550,13 +561,21 @@ fn golden_spawn_request() {
 fn golden_spawn() {
     let options = vec![
         SpawnOptions {
-            projects: vec![ProjectName::new("passporter").unwrap()],
+            projects: ["passporter", "passporter-fix"]
+                .map(|name| ProjectName::new(name).unwrap())
+                .to_vec(),
+            worktrees: vec![
+                ["passporter", "passporter-fix"]
+                    .map(|name| ProjectName::new(name).unwrap())
+                    .to_vec(),
+            ],
             kinds: SpawnKind::ALL.to_vec(),
             can_create: false,
             templates: Vec::new(),
         },
         SpawnOptions {
             projects: Vec::new(),
+            worktrees: Vec::new(),
             kinds: vec![SpawnKind::Claude],
             can_create: true,
             templates: ProjectTemplate::SCAFFOLDED.to_vec(),

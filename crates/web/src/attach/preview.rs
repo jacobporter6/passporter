@@ -1,17 +1,17 @@
 //! The extras module's preview of the composer's attachment: a photo's
 //! thumbnail (or a file's icon and name), the upload's progress and a
 //! remove button, drawn into the slot the page hands over
-//! ([`super::view::Attach`]). One attachment at a time.
+//! ([`super::view::Attach`]) or the "New agent" sheet's own
+//! ([`crate::spawn::view`]). One attachment at a time.
 
 use core::cell::RefCell;
 
-use js_sys::Function;
 use leptos::prelude::*;
 use protocol::AttachmentId;
-use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen::JsCast;
 use web_sys::{File, HtmlCanvasElement, HtmlElement};
 
-use super::state::{Kind, Phase};
+use super::state::{Attachment, Kept, Kind, Phase};
 use super::upload;
 use crate::extras::mount::Mounted;
 use crate::ui::icons::{self, Icon};
@@ -20,8 +20,13 @@ use crate::ui::icons::{self, Icon};
 struct Preview {
     id: AttachmentId,
     phase: RwSignal<Phase>,
+    slot: HtmlElement,
     _view: Mounted,
 }
+
+/// Called when the user removes the attachment. Boxed, so the page's and
+/// the sheet's share one copy of the code (the WASM size budget).
+pub type Removed = Box<dyn Fn()>;
 
 thread_local! {
     static PREVIEW: RefCell<Option<Preview>> = const { RefCell::new(None) };
@@ -38,50 +43,22 @@ pub async fn attach(
     id: AttachmentId,
     file: File,
     slot: HtmlElement,
-    removed: Function,
+    removed: Removed,
 ) -> Result<(), String> {
-    clear();
     let kind = Kind::of(&file.type_(), &file.name());
-    let photo = kind.is_photo();
-    let label = kind.clone();
-    let phase = RwSignal::new(Phase::Uploading);
-    let remove = move |_| {
-        let _ = removed.call0(&JsValue::NULL);
-        clear();
-    };
-    let view = Mounted::new(
-        slot.clone(),
-        move || {
-            view! {
-                <div class=move || phase.with(Phase::class)>
-                    <div class="attach-thumb">
-                        {if photo {
-                            view! { <canvas aria-hidden="true"></canvas> }.into_any()
-                        } else {
-                            view! { <Icon paths=icons::FILE /> }.into_any()
-                        }}
-                        <span class="spinner" aria-hidden="true"></span>
-                    </div>
-                    <p class="attach-status" role="status">{move || phase.with(|p| p.status(&label))}</p>
-                    <button type="button" class="icon-button" aria-label="Remove attachment" on:click=remove>
-                        <Icon paths=icons::CLOSE />
-                    </button>
-                </div>
-            }
-            .into_any()
-        },
-        |_| false,
+    draw(
+        id.clone(),
+        kind.clone(),
+        Phase::Uploading,
+        kind.is_photo(),
+        &slot,
+        removed,
     );
     let thumb: Option<HtmlCanvasElement> = slot
         .query_selector("canvas")
         .ok()
         .flatten()
         .and_then(|canvas| canvas.dyn_into().ok());
-    PREVIEW.set(Some(Preview {
-        id: id.clone(),
-        phase,
-        _view: view,
-    }));
     let outcome = upload::attach(&id, &file, &kind, thumb.as_ref()).await;
     PREVIEW.with_borrow(|preview| {
         if let Some(preview) = preview.as_ref().filter(|p| p.id == id) {
@@ -93,6 +70,69 @@ pub async fn attach(
         }
     });
     outcome
+}
+
+/// Draws `kept`, already on the bridge, in `slot` (replacing any other
+/// preview): with an icon, for the picked file is gone. `removed` as for
+/// [`attach`].
+pub fn show(kept: Kept, slot: &HtmlElement, removed: Removed) {
+    let Attachment { id, kind, phase } = kept.into();
+    draw(id, kind, phase, false, slot, removed);
+}
+
+/// Draws the preview of attachment `id`, a `kind` at `phase`, in `slot`,
+/// with a canvas for its `thumbnail` or else an icon.
+fn draw(
+    id: AttachmentId,
+    kind: Kind,
+    phase: Phase,
+    thumbnail: bool,
+    slot: &HtmlElement,
+    removed: Removed,
+) {
+    clear();
+    let phase = RwSignal::new(phase);
+    let remove = move |_| {
+        removed();
+        clear();
+    };
+    let view = Mounted::new(
+        slot.clone(),
+        move || {
+            view! {
+                <div class=move || phase.with(Phase::class)>
+                    <div class="attach-thumb">
+                        {if thumbnail {
+                            view! { <canvas aria-hidden="true"></canvas> }.into_any()
+                        } else {
+                            view! { <Icon paths=icons::FILE /> }.into_any()
+                        }}
+                        <span class="spinner" aria-hidden="true"></span>
+                    </div>
+                    <p class="attach-status" role="status">{move || phase.with(|p| p.status(&kind))}</p>
+                    <button type="button" class="icon-button" aria-label="Remove attachment" on:click=remove>
+                        <Icon paths=icons::CLOSE />
+                    </button>
+                </div>
+            }
+            .into_any()
+        },
+        |_| false,
+    );
+    PREVIEW.set(Some(Preview {
+        id,
+        phase,
+        slot: slot.clone(),
+        _view: view,
+    }));
+}
+
+/// Removes the preview drawn in `slot`, if it is still the one on screen
+/// (another composer may have drawn its own since).
+pub fn clear_in(slot: &HtmlElement) {
+    if PREVIEW.with_borrow(|preview| preview.as_ref().is_some_and(|p| &p.slot == slot)) {
+        clear();
+    }
 }
 
 /// Removes the preview, if one is on screen.

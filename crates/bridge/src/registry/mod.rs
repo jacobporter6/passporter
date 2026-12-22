@@ -9,7 +9,7 @@ mod driver;
 mod hub;
 mod mapping;
 mod quiet;
-mod repo;
+pub(crate) mod repo;
 mod spawned;
 
 pub(crate) use driver::now;

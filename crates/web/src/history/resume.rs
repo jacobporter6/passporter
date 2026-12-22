@@ -101,13 +101,13 @@ pub fn next(outcome: Result<SpawnResult, ApiError>) -> Next {
         }),
         // An error that says nothing decided retries with the same key, as
         // for a new agent; the rest say what went wrong.
-        Err(error) => match sheet::next(Err(error.clone()), None) {
+        Err(error) => match sheet::next(Err(error.clone()), None, None) {
             sheet::Next::Retry(message) => Next::Retry(message),
             _ => Next::Show(format!("Couldn't resume the session: {error}")),
         },
         // Spawned and an unreadable answer: as for a new agent, which a
         // resume has no first prompt for.
-        other => match sheet::next(other, None) {
+        other => match sheet::next(other, None, None) {
             sheet::Next::Open(opened) => Next::Open(opened),
             sheet::Next::Retry(message) => Next::Retry(message),
             sheet::Next::Show(message) => Next::Show(message),
@@ -142,6 +142,7 @@ fn refused(reason: SpawnRefusal, message: String) -> Next {
         | SpawnRefusal::IdempotencyConflict
         | SpawnRefusal::InvalidRequest
         | SpawnRefusal::ProjectExists
+        | SpawnRefusal::UnknownAttachment
         | SpawnRefusal::Other => {
             let shown = if message.is_empty() {
                 "The bridge refused to resume the session.".to_owned()
@@ -239,6 +240,7 @@ async fn resume(session: SessionRef) -> Option<Said> {
                         agent,
                         note: None,
                         draft: None,
+                        attachment: None,
                     })
                     .await;
                     None
@@ -370,6 +372,7 @@ mod tests {
                 agent,
                 note: None,
                 draft: None,
+                attachment: None,
             })
         );
     }

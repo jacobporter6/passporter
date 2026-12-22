@@ -5,11 +5,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use bridge::config::{SpawnConfig, SpawnProject};
 use bridge::server::{AuthFuture, AuthRejection, AuthRequest, Authenticator, Principal};
 use herdr::{AgentStatus, Call, Herdr, PaneId, Target};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, Rgb, RgbImage};
-use protocol::{ActionResult, AttachmentContent, AttachmentReceipt, ImageType, RefusalReason};
+use protocol::{
+    ActionResult, AttachmentContent, AttachmentReceipt, ImageType, ProjectName, RefusalReason,
+    SpawnKind, SpawnRefusal, SpawnResult,
+};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
@@ -190,6 +194,43 @@ impl Fixture {
         (response.status, result)
     }
 
+    /// Starts an agent of `kind` in the project `web` ([`spawning`]).
+    async fn spawn(
+        &self,
+        device: &str,
+        key: &str,
+        kind: &str,
+        prompt: Option<&str>,
+        attachments: &[&str],
+    ) -> (u16, SpawnResult) {
+        let mut body = json!({
+            "idempotencyKey": key,
+            "project": "web",
+            "kind": kind,
+            "attachments": attachments,
+            "createdAt": 1_762_500_000_000_u64,
+        });
+        if let Some(prompt) = prompt {
+            body["prompt"] = json!(prompt);
+        }
+        let headers = [("content-type", "application/json")];
+        let body = body.to_string();
+        let response = self
+            .send(device, "POST", "/v1/agents", &headers, body.as_bytes())
+            .await;
+        let result = serde_json::from_str(&response.body)
+            .unwrap_or_else(|e| panic!("{e}: {}", response.body));
+        (response.status, result)
+    }
+
+    fn started(&self) -> usize {
+        let calls = self.bridge.fake().calls();
+        calls
+            .iter()
+            .filter(|call| matches!(call, Call::Start { .. }))
+            .count()
+    }
+
     fn prompts(&self) -> Vec<String> {
         self.bridge
             .fake()
@@ -220,6 +261,26 @@ impl Fixture {
         names.sort();
         names
     }
+}
+
+/// [`fixture`] on a bridge that may start agents in the project `web`, the
+/// folder `project`.
+async fn spawning(project: &Path) -> Fixture {
+    let config = SpawnConfig {
+        workspace: "passporter".to_owned(),
+        projects: vec![SpawnProject {
+            name: ProjectName::new("web").expect("name"),
+            path: project.to_owned(),
+        }],
+        projects_root: None,
+        create_projects: false,
+        kinds: SpawnKind::ALL.to_vec(),
+        reap_after: None,
+    };
+    fixture("claude", move |settings| {
+        settings.spawn.config = Some(config);
+    })
+    .await
 }
 
 fn refusal(result: &ActionResult) -> Option<RefusalReason> {
@@ -492,5 +553,91 @@ async fn another_devices_photo_or_the_car_sends_nothing() {
             .all(|line| line["phase"] != "execute"),
         "refusals never execute"
     );
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn a_new_agents_first_prompt_names_its_attachments_and_the_audit_lists_them() {
+    let project = tempfile::tempdir().expect("project");
+    let f = spawning(project.path()).await;
+    let created = f
+        .upload(PHONE, PHOTO, "image/jpeg", &photo_with_gps())
+        .await;
+    assert_eq!(created.status, 201, "{}", created.body);
+    let path = std::fs::canonicalize(f.dir.join(format!("{PHOTO}.jpg"))).expect("path");
+    // Each kind is pointed at the file as in any prompt.
+    for (key, kind, at) in [(KEY1, "claude", "@"), (KEY2, "codex", "")] {
+        let (status, result) = f
+            .spawn(PHONE, key, kind, Some("Build this"), &[PHOTO])
+            .await;
+        assert_eq!(status, 200, "{result:?}");
+        assert!(
+            matches!(
+                result,
+                SpawnResult::Spawned {
+                    prompt_error: None,
+                    ..
+                }
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            f.prompts().last(),
+            Some(&format!(
+                "Attached image: {at}{}\n\nBuild this",
+                path.display()
+            ))
+        );
+    }
+    let audit = f.audit_lines();
+    assert_eq!(audit[0]["phase"], "execute");
+    assert_eq!(audit[0]["prompt"], "Build this");
+    assert_eq!(audit[0]["attachments"][0]["id"], PHOTO);
+    let line = audit[0].to_string();
+    assert!(
+        !line.contains(&path.display().to_string()),
+        "no path: {line}"
+    );
+    f.bridge.stop().await.expect("clean stop");
+}
+
+#[tokio::test]
+async fn a_new_agent_never_starts_with_an_attachment_it_may_not_have() {
+    let project = tempfile::tempdir().expect("project");
+    let f = spawning(project.path()).await;
+    let created = f
+        .upload(PHONE, PHOTO, "image/jpeg", &photo_with_gps())
+        .await;
+    assert_eq!(created.status, 201, "{}", created.body);
+    let prompt = Some("Build this");
+    for (device, key, prompt, id, status, reason) in [
+        // Another device's, one never uploaded, and one without a prompt.
+        (
+            TABLET,
+            KEY1,
+            prompt,
+            PHOTO,
+            422,
+            SpawnRefusal::UnknownAttachment,
+        ),
+        (
+            PHONE,
+            KEY2,
+            prompt,
+            OTHER,
+            422,
+            SpawnRefusal::UnknownAttachment,
+        ),
+        (PHONE, KEY3, None, PHOTO, 400, SpawnRefusal::InvalidRequest),
+    ] {
+        let (answered, result) = f.spawn(device, key, "claude", prompt, &[id]).await;
+        assert_eq!(answered, status, "{result:?}");
+        assert!(
+            matches!(&result, SpawnResult::Refused { reason: r, .. } if *r == reason),
+            "{result:?}"
+        );
+    }
+    assert_eq!(f.started(), 0, "nothing started");
+    assert!(f.prompts().is_empty(), "nothing sent");
     f.bridge.stop().await.expect("clean stop");
 }

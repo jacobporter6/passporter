@@ -8,6 +8,7 @@ sources:
   - crates/bridge/src/spawn/end/mod.rs
   - crates/bridge/src/spawn/mod.rs
   - crates/bridge/src/spawn/projects.rs
+  - crates/bridge/src/attachments/mod.rs
   - crates/bridge/src/config.rs
 ---
 
@@ -20,13 +21,18 @@ bridge config has a `[spawn]` table.
 
 ## Using it
 
-1. Tap `+`. A sheet lists the projects the bridge offers, by name.
+1. Tap `+`. A sheet lists the projects the bridge offers, by name, the
+   most recently worked on first ([worktrees](#worktrees) are under their
+   project).
 2. Pick a project and the agent kind (Claude or Codex). If the bridge
    allows it, **New project…** takes a name (lowercase letters, digits and
    `-`) and makes an empty git repository by that name in the projects
    folder, then picks it.
 3. Optionally give the session a **Name** (up to 40 characters, one line,
-   say "fix login bug") and type or dictate a first prompt.
+   say "fix login bug") and type or dictate a first prompt. The paperclip
+   attaches a photo or file to it, as in an agent's composer; Start waits
+   for the upload. With an attachment and no words, the prompt asks the
+   agent to look at it.
 4. **Start.** Once the agent appears in the live list, the app opens it.
 
 The name labels the agent's tab in herdr, and the phone lists the agent
@@ -38,7 +44,7 @@ status change or within half a minute; renaming it on the phone
 If the agent asks something before it is ready (Claude's folder-trust
 dialog, say), the first prompt is not sent and the phone says so. Trust the
 project folders in Claude once, on the dev machine, to skip that dialog. The
-first prompt is kept in the new agent's composer: answer the dialog, then send
+first prompt, with its attachment, is kept in the new agent's composer: answer the dialog, then send
 it. A prompt whose delivery was uncertain is kept too; check the agent before
 sending it again.
 
@@ -82,6 +88,25 @@ Agents you started yourself show no pencil: their title is their herdr
 name or terminal title, not their tab, and their tabs are yours. Rename
 those in herdr.
 
+## Worktrees
+
+A linked git worktree in the projects folder is not listed as a project of
+its own: it belongs to its repository, whose chip says how many it has.
+
+- **Tap** the project: picks the main repository.
+- **Hold** it: its worktrees open under it, most recently worked on first.
+  Letting go does nothing more, so you can scroll through them; tap one to
+  pick it. The count beside the name opens and closes them too, with a
+  single tap (or by keyboard or screen reader).
+- **Tap the project again** while they show: hides them. It picks nothing: a
+  worktree you had picked stays picked, and stays in sight.
+
+Work in a worktree counts as work on its project, so it moves the project up
+the list. A worktree whose repository the bridge does not offer (it is
+elsewhere, or bare) is listed as a project. Only worktrees directly in the
+projects folder, or named in the config, are offered: not those inside a
+repository, such as `.claude/worktrees/`.
+
 ## What happens on the dev machine
 
 ```mermaid
@@ -90,7 +115,7 @@ sequenceDiagram
   participant P as Phone
   participant B as Bridge
   participant H as herdr
-  P->>B: POST /v1/agents {project name, kind, name?, prompt?, request id}
+  P->>B: POST /v1/agents {project name, kind, name?, prompt?, attachments?, request id}
   Note over B: project allowlisted?<br/>kind allowed? rate limit
   Note over B: audit log: spawn
   B->>H: new unfocused tab in the spawn workspace,<br/>labelled with the name (else the project),<br/>shell in the project folder
@@ -105,6 +130,9 @@ sequenceDiagram
   session name only ever becomes a tab label, and has no control or hidden
   characters. A new
   project, likewise, is only a name: the bridge picks the folder.
+- An attachment is uploaded first (`POST /v1/attachments`) and named by its
+  id. The bridge takes only the same device's own, still stored, and points
+  the agent at the file in the first prompt, as for any message.
 - Claude starts in its normal permission mode, never with permission
   checks bypassed.
 - Each device may start 6 agents per 10 minutes. Every spawn is in the audit

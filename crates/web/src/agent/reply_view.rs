@@ -564,6 +564,7 @@ pub fn ReplyBar(
     let sender = Sender {
         app,
         outbox,
+        attach: Attach::new(app, live, &id),
         id,
         prompt_seq: seq,
         key_seq,
@@ -576,7 +577,6 @@ pub fn ReplyBar(
         cooldown_until: StoredValue::new(0.0),
         note: RwSignal::new(None),
         live,
-        attach: Attach::new(app),
     };
     let at_dialog = Signal::derive(move || {
         blocked.get()
@@ -709,7 +709,7 @@ fn Composer(
             <button type="button" class="icon-button" aria-label="Show keypad" on:click=move |_| mode.set(Mode::Keypad)>
                 <Icon paths=icons::KEYPAD />
             </button>
-            <AttachButton attach=attach />
+            <AttachButton on_pick=move |file| attach.pick(file) />
             <label class="visually-hidden" for="reply-text">"Message"</label>
             <textarea
                 id="reply-text"

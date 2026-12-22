@@ -5,12 +5,13 @@
 use core::fmt;
 
 use protocol::{
-    AgentId, CreateProjectResult, IdempotencyKey, ProjectName, ProjectTemplate, PromptText,
-    SessionName, SpawnKind, SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult, Timestamp,
-    ValidationError,
+    AgentId, Attachments, CreateProjectResult, IdempotencyKey, ProjectName, ProjectTemplate,
+    PromptText, SessionName, SpawnKind, SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult,
+    Timestamp, ValidationError,
 };
 
 use crate::api::ApiError;
+use crate::attach::state::{self as attach, Attachment, Gate, Kept};
 
 /// What the user has picked so far.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -24,6 +25,8 @@ pub struct Form {
     pub name: String,
     /// The first prompt, as typed or dictated; blank means none.
     pub prompt: String,
+    /// The photo or file to send with the first prompt.
+    pub attached: Option<Attachment>,
     /// What a project made with "New project…" starts with. Not part of
     /// the spawn request.
     pub template: ProjectTemplate,
@@ -53,16 +56,40 @@ impl Form {
         }
     }
 
-    /// The first prompt, `None` when blank.
+    /// The first prompt, `None` when blank; blank with an attachment, it
+    /// says to look at that.
     fn prompt(&self) -> Result<Option<PromptText>, FormError> {
         let text = self.prompt.trim();
-        if text.is_empty() {
+        let kind = self.attached.as_ref().map(|a| &a.kind);
+        if text.is_empty() && kind.is_none() {
             return Ok(None);
         }
-        PromptText::new(text).map(Some).map_err(|e| match e {
-            ValidationError::TooLong { .. } => FormError::TooLong,
-            other => FormError::Prompt(other.to_string()),
-        })
+        attach::prompt_text(text, kind)
+            .map(Some)
+            .map_err(|e| match e {
+                ValidationError::TooLong { .. } => FormError::TooLong,
+                other => FormError::Prompt(other.to_string()),
+            })
+    }
+
+    /// Whether Start may go: a project and a kind are picked, and an
+    /// attachment, if any, is on the bridge.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.project.is_some() && self.kind.is_some() && self.attachments().is_ok()
+    }
+
+    /// The attachments the first prompt carries.
+    fn attachments(&self) -> Result<Attachments, FormError> {
+        let attached = self.attached.as_ref();
+        if matches!(
+            attach::gate(&self.prompt, attached),
+            Gate::Waiting | Gate::Blocked
+        ) {
+            return Err(FormError::Attachment);
+        }
+        let ids = attached.map(|a| a.id.clone()).into_iter().collect();
+        Attachments::new(ids).map_err(|_| FormError::Attachment)
     }
 }
 
@@ -81,6 +108,8 @@ pub enum FormError {
     /// The prompt is over 16 KiB (`protocol::text::MAX_PROMPT_BYTES`, UTF-8 bytes, so fewer
     /// characters when they are accented, non-Latin or emoji).
     TooLong,
+    /// The attachment is still uploading, or could not be.
+    Attachment,
     /// The browser could not make a random idempotency key.
     NoRandom,
 }
@@ -95,6 +124,7 @@ impl fmt::Display for FormError {
             Self::TooLong => f.write_str(
                 "The prompt is over 16 KiB (accents and emoji take more room); shorten it.",
             ),
+            Self::Attachment => f.write_str("Wait for the attachment to upload, or remove it."),
             Self::NoRandom => f.write_str("This browser can't make a request id."),
         }
     }
@@ -107,6 +137,8 @@ impl fmt::Display for FormError {
 #[derive(Debug, Clone, Default)]
 pub struct Attempt {
     last: Option<SpawnRequest>,
+    /// What `last` carries, for the reopened sheet's preview.
+    attached: Option<Attachment>,
 }
 
 impl Attempt {
@@ -121,12 +153,14 @@ impl Attempt {
         let project = form.project.clone().ok_or(FormError::NoProject)?;
         let kind = form.kind.ok_or(FormError::NoKind)?;
         let name = form.name()?;
+        let attachments = form.attachments()?;
         let prompt = form.prompt()?;
         if let Some(last) = &self.last
             && last.project == project
             && last.kind == kind
             && last.name == name
             && last.prompt == prompt
+            && last.attachments == attachments
         {
             return Ok(last.clone());
         }
@@ -137,15 +171,17 @@ impl Attempt {
             kind,
             name,
             prompt,
+            attachments,
             created_at: now,
         };
         self.last = Some(request.clone());
+        self.attached.clone_from(&form.attached);
         Ok(request)
     }
 
     /// The bridge decided: the next send is a new request.
     pub fn settle(&mut self) {
-        self.last = None;
+        *self = Self::default();
     }
 
     /// The form of a request the bridge has not decided yet, if any: what
@@ -166,6 +202,7 @@ impl Attempt {
                 .as_ref()
                 .map(|p| p.as_str().to_owned())
                 .unwrap_or_default(),
+            attached: self.attached.clone(),
             template: ProjectTemplate::Empty,
         })
     }
@@ -182,6 +219,8 @@ pub struct Opened {
     pub note: Option<String>,
     /// Text to keep in the composer for explicit sending after the dialog.
     pub draft: Option<PromptText>,
+    /// The attachment that goes with `draft`, kept the same way.
+    pub attachment: Option<Kept>,
 }
 
 /// What the sheet does with a bridge answer.
@@ -205,9 +244,14 @@ impl Next {
     }
 }
 
-/// Maps `POST /v1/agents`'s outcome to what the sheet does.
+/// Maps `POST /v1/agents`'s outcome to what the sheet does, for a request
+/// with first prompt `prompt` carrying `attached`.
 #[must_use]
-pub fn next(outcome: Result<SpawnResult, ApiError>, prompt: Option<PromptText>) -> Next {
+pub fn next(
+    outcome: Result<SpawnResult, ApiError>,
+    prompt: Option<PromptText>,
+    attached: Option<&Attachment>,
+) -> Next {
     match outcome {
         Ok(SpawnResult::Spawned {
             agent_id,
@@ -216,6 +260,7 @@ pub fn next(outcome: Result<SpawnResult, ApiError>, prompt: Option<PromptText>) 
         }) => Next::Open(Opened {
             agent: agent_id,
             draft: prompt_error.as_ref().and(prompt),
+            attachment: prompt_error.as_ref().and(attached).and_then(Kept::of),
             note: prompt_error
                 .map(|why| "Agent started. Prompt kept in the composer: ".to_owned() + &why),
         }),
@@ -262,26 +307,87 @@ pub fn next(outcome: Result<SpawnResult, ApiError>, prompt: Option<PromptText>) 
     }
 }
 
+/// A project the sheet lists, with its worktrees nested under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Project {
+    /// The main repository's name (or a worktree's whose repository the
+    /// bridge does not list).
+    pub name: ProjectName,
+    /// Its worktrees, most recently worked on first.
+    pub worktrees: Vec<ProjectName>,
+}
+
+impl Project {
+    /// A project without worktrees.
+    #[must_use]
+    pub const fn new(name: ProjectName) -> Self {
+        Self {
+            name,
+            worktrees: Vec::new(),
+        }
+    }
+
+    /// Whether `name` is this project or one of its worktrees.
+    #[must_use]
+    pub fn has(&self, name: &ProjectName) -> bool {
+        &self.name == name || self.worktrees.contains(name)
+    }
+
+    /// The worktrees to show under it: all when `open`, else only the
+    /// picked one, if any (what Start would send must stay in sight).
+    #[must_use]
+    pub fn shown_worktrees(&self, picked: Option<&ProjectName>, open: bool) -> Vec<ProjectName> {
+        self.worktrees
+            .iter()
+            .filter(|name| open || picked == Some(name))
+            .cloned()
+            .collect()
+    }
+}
+
+/// The bridge's projects, in its order (main projects first), each
+/// worktree under its main project. A name no listed project claims is a
+/// project of its own, so everything the bridge offers can be picked.
+#[must_use]
+pub fn grouped(options: &SpawnOptions) -> Vec<Project> {
+    let mut listed: Vec<Project> = Vec::new();
+    for name in &options.projects {
+        if listed.iter().any(|project| project.has(name)) {
+            continue;
+        }
+        let group = options.worktrees.iter().find(|g| g.first() == Some(name));
+        listed.push(Project {
+            name: name.clone(),
+            worktrees: group.map(|g| g[1..].to_vec()).unwrap_or_default(),
+        });
+    }
+    listed
+}
+
 /// How many projects the sheet lists before "More": the bridge sends them
 /// most recently worked on first, so these are the likely picks.
 pub const SHORT_LIST: usize = 5;
 
 /// The projects to list as chips, and how many "More" would add. Folded,
-/// the first [`SHORT_LIST`], plus the picked one if it is further down (a
-/// reopened sheet's pending request must still show what it sends).
+/// the first [`SHORT_LIST`], plus the picked one (or the one whose worktree
+/// is picked) if it is further down: a reopened sheet's pending request
+/// must still show what it sends.
 #[must_use]
 pub fn shown_projects(
-    all: &[ProjectName],
+    all: &[Project],
     picked: Option<&ProjectName>,
     expanded: bool,
-) -> (Vec<ProjectName>, usize) {
+) -> (Vec<Project>, usize) {
     if expanded || all.len() <= SHORT_LIST {
         return (all.to_vec(), 0);
     }
-    let mut shown = all[..SHORT_LIST].to_vec();
-    if let Some(picked) = picked.filter(|p| !shown.contains(p) && all.contains(p)) {
-        shown.push(picked.clone());
-    }
+    let (first, rest) = all.split_at(SHORT_LIST);
+    let mut shown = first.to_vec();
+    shown.extend(
+        rest.iter()
+            .find(|project| picked.is_some_and(|name| project.has(name)))
+            .cloned(),
+    );
     let hidden = all.len() - shown.len();
     (shown, hidden)
 }
@@ -333,10 +439,13 @@ const GATEWAY_TIMEOUT: u16 = 504;
 
 #[cfg(test)]
 mod tests {
+    use protocol::AttachmentId;
+
     use super::*;
+    use crate::attach::state::{Kind, Phase};
 
     fn next(outcome: Result<SpawnResult, ApiError>) -> Next {
-        super::next(outcome, None)
+        super::next(outcome, None, None)
     }
 
     #[test]
@@ -352,10 +461,15 @@ mod tests {
                         prompt_error: prompt_error.map(str::to_owned),
                     }),
                     Some(prompt.clone()),
+                    Some(&photo()),
                 ) else {
                     panic!("opens");
                 };
                 assert_eq!(opened.draft, prompt_error.map(|_| prompt));
+                assert_eq!(
+                    opened.attachment,
+                    prompt_error.and_then(|_| Kept::of(&photo()))
+                );
                 let encoded = serde_json::to_string(&opened).unwrap();
                 assert_eq!(serde_json::from_str::<Opened>(&encoded).unwrap(), opened);
             }
@@ -373,6 +487,7 @@ mod tests {
     fn options(projects: &[&str], kinds: &[SpawnKind]) -> SpawnOptions {
         SpawnOptions {
             projects: projects.iter().map(|p| name(p)).collect(),
+            worktrees: Vec::new(),
             kinds: kinds.to_vec(),
             can_create: false,
             templates: Vec::new(),
@@ -381,20 +496,75 @@ mod tests {
 
     #[test]
     fn the_short_list_is_the_first_five_plus_whatever_is_picked() {
-        let few: Vec<ProjectName> = ["a", "b", "c"].map(name).to_vec();
+        let project = |s| Project::new(name(s));
+        let few = ["a", "b", "c"].map(project).to_vec();
         assert_eq!(shown_projects(&few, None, false), (few.clone(), 0));
-        let many: Vec<ProjectName> = ["a", "b", "c", "d", "e", "f", "g", "h"].map(name).to_vec();
+        let mut many = ["a", "b", "c", "d", "e", "f", "g", "h"]
+            .map(project)
+            .to_vec();
         let (shown, hidden) = shown_projects(&many, None, false);
         assert_eq!(shown, many[..SHORT_LIST]);
         assert_eq!(hidden, 3);
         // Picked further down: listed too, one fewer behind "More".
         let (shown, hidden) = shown_projects(&many, Some(&name("g")), false);
-        assert_eq!(shown.last(), Some(&name("g")));
+        assert_eq!(shown.last(), Some(&project("g")));
         assert_eq!((shown.len(), hidden), (SHORT_LIST + 1, 2));
         // Picked among the five, or not listed at all: nothing extra.
         assert_eq!(shown_projects(&many, Some(&name("b")), false).1, 3);
         assert_eq!(shown_projects(&many, Some(&name("zz")), false).1, 3);
         assert_eq!(shown_projects(&many, None, true), (many.clone(), 0));
+        // A picked worktree brings its project along.
+        many[6].worktrees = vec![name("g-fix")];
+        let (shown, hidden) = shown_projects(&many, Some(&name("g-fix")), false);
+        assert_eq!(shown.last(), Some(&many[6]));
+        assert_eq!(hidden, 2);
+    }
+
+    #[test]
+    fn worktrees_are_nested_under_their_project_in_the_bridges_order() {
+        let mut listed = options(&["web", "api", "web-new", "tree", "web-old"], &[]);
+        let flat = grouped(&listed);
+        assert_eq!(flat.len(), 5, "an older bridge groups nothing");
+        assert!(flat.iter().all(|p| p.worktrees.is_empty()));
+        let group = |names: &[&str]| names.iter().map(|n| name(n)).collect::<Vec<_>>();
+        listed.worktrees = vec![
+            group(&["web", "web-new", "web-old"]),
+            group(&["not-listed", "tree"]),
+        ];
+        let web = Project {
+            name: name("web"),
+            worktrees: vec![name("web-new"), name("web-old")],
+        };
+        let all = grouped(&listed);
+        assert_eq!(
+            all,
+            [
+                web.clone(),
+                Project::new(name("api")),
+                Project::new(name("tree")),
+            ]
+        );
+        assert!(web.has(&name("web")) && web.has(&name("web-old")) && !web.has(&name("api")));
+        // Nothing the bridge offers gets lost, whatever it says.
+        listed.worktrees = vec![group(&["web", "api"]), group(&["api", "web"]), Vec::new()];
+        let all = grouped(&listed);
+        assert!(listed.projects.iter().all(|n| all.iter().any(|p| p.has(n))));
+    }
+
+    #[test]
+    fn a_closed_project_still_shows_its_picked_worktree() {
+        let web = Project {
+            name: name("web"),
+            worktrees: vec![name("web-new"), name("web-old")],
+        };
+        assert_eq!(web.shown_worktrees(None, false), []);
+        assert_eq!(web.shown_worktrees(Some(&name("web")), false), []);
+        let old = name("web-old");
+        assert_eq!(
+            web.shown_worktrees(Some(&old), false),
+            core::slice::from_ref(&old)
+        );
+        assert_eq!(web.shown_worktrees(Some(&old), true), web.worktrees);
     }
 
     #[test]
@@ -457,8 +627,75 @@ mod tests {
             kind: Some(SpawnKind::Claude),
             name: String::new(),
             prompt: prompt.to_owned(),
+            attached: None,
             template: ProjectTemplate::Empty,
         }
+    }
+
+    /// A photo on the bridge.
+    fn photo() -> Attachment {
+        let mut photo = uploading();
+        photo.phase = Phase::Ready;
+        photo
+    }
+
+    fn uploading() -> Attachment {
+        let id = "00000000-0000-4000-8000-0000000000a1";
+        Attachment::new(AttachmentId::new(id).unwrap(), Kind::Photo)
+    }
+
+    fn with(prompt: &str, attached: Attachment) -> Form {
+        Form {
+            attached: Some(attached),
+            ..form("web", prompt)
+        }
+    }
+
+    #[test]
+    fn an_attachment_goes_with_the_prompt_once_it_is_uploaded() {
+        let mut attempt = Attempt::default();
+        let mut failed = uploading();
+        failed.phase = Phase::Failed("Too big.".into());
+        for unsent in [uploading(), failed] {
+            let form = with("build this", unsent);
+            assert!(!form.is_ready());
+            assert_eq!(
+                attempt.request(&form, || panic!("no key"), T0),
+                Err(FormError::Attachment)
+            );
+        }
+        let form = with("build this", photo());
+        assert!(form.is_ready());
+        let sent = attempt.request(&form, || Some(key(1)), T0).unwrap();
+        assert_eq!(sent.attachments.as_slice(), [photo().id]);
+        // Undecided: a reopened sheet shows it, and resends it as it was.
+        let shown = attempt.pending_form().expect("undecided");
+        assert_eq!(shown.attached, Some(photo()));
+        let again = attempt.request(&shown, || panic!("no new key"), T1);
+        assert_eq!(again.unwrap(), sent);
+        // Without it, it is another request.
+        let bare = Form {
+            attached: None,
+            ..shown
+        };
+        let other = attempt.request(&bare, || Some(key(2)), T1).unwrap();
+        assert_ne!(other.idempotency_key, sent.idempotency_key);
+        assert_eq!(attempt.pending_form().unwrap().attached, None);
+    }
+
+    #[test]
+    fn an_attachment_alone_still_makes_a_first_prompt() {
+        let mut attempt = Attempt::default();
+        let sent = attempt
+            .request(&with(" ", photo()), || Some(key(1)), T0)
+            .unwrap();
+        assert_eq!(
+            sent.prompt.as_ref().map(PromptText::as_str),
+            Some(attach::PHOTO_ONLY_TEXT)
+        );
+        let shown = attempt.pending_form().expect("undecided");
+        let again = attempt.request(&shown, || panic!("no new key"), T1);
+        assert_eq!(again.unwrap(), sent);
     }
 
     fn named(name: &str) -> Form {
@@ -596,6 +833,7 @@ mod tests {
                 agent: "w2:p1".parse().unwrap(),
                 note: None,
                 draft: None,
+                attachment: None,
             })
         );
         let Next::Open(Opened {

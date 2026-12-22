@@ -70,6 +70,8 @@ pub struct BridgeSpec<'a> {
     pub push: bool,
     /// The `[spawn]` allowlist: project names and folders.
     pub spawn_projects: &'a [(&'a str, &'a Path)],
+    /// `[spawn] projects_root` (only with some `spawn_projects`).
+    pub spawn_root: Option<&'a Path>,
     /// `[[runbooks]]`: name, folder and argv of each.
     pub runbooks: &'a [(&'a str, &'a Path, &'a [&'a str])],
 }
@@ -254,6 +256,9 @@ fn render_config(spec: &BridgeSpec<'_>, addr: SocketAddr, state_dir: &Path, toke
             })
             .collect();
         let _ = writeln!(text, "[spawn]\nprojects = [{}]", projects.join(", "));
+        if let Some(root) = spec.spawn_root {
+            let _ = writeln!(text, "projects_root = {}", quote(root));
+        }
     }
     for (name, cwd, argv) in spec.runbooks {
         let _ = writeln!(

@@ -135,6 +135,42 @@ impl Attachment {
     }
 }
 
+/// An uploaded attachment as it is handed between the page and the extras
+/// module, or kept for later: what a prompt needs, and what its preview
+/// says.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Kept {
+    /// Its id on the bridge.
+    pub id: AttachmentId,
+    /// A file's name; `None` for a photo.
+    pub name: Option<String>,
+}
+
+impl Kept {
+    /// `attached`, if it is on the bridge.
+    #[must_use]
+    pub fn of(attached: &Attachment) -> Option<Self> {
+        (attached.phase == Phase::Ready).then(|| Self {
+            id: attached.id.clone(),
+            name: match &attached.kind {
+                Kind::Photo => None,
+                Kind::File { name } => Some(name.clone()),
+            },
+        })
+    }
+}
+
+impl From<Kept> for Attachment {
+    fn from(kept: Kept) -> Self {
+        Self {
+            id: kept.id,
+            kind: kept.name.map_or(Kind::Photo, |name| Kind::File { name }),
+            phase: Phase::Ready,
+        }
+    }
+}
+
 /// What the Send button may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gate {
@@ -309,6 +345,18 @@ mod tests {
         photo.settle(&id(A), Ok(()));
         assert_eq!(photo.phase, Phase::Uploading);
         assert_eq!(photo.failure(), None);
+    }
+
+    #[test]
+    fn only_an_uploaded_attachment_is_kept_and_comes_back_ready() {
+        assert_eq!(Kept::of(&Attachment::new(id(A), pdf())), None);
+        for kind in [Kind::Photo, pdf()] {
+            let attached = Attachment { kind, ..ready(A) };
+            let kept = Kept::of(&attached).expect("uploaded");
+            let json = serde_json::to_string(&kept).unwrap();
+            let back: Kept = serde_json::from_str(&json).unwrap();
+            assert_eq!(Attachment::from(back), attached);
+        }
     }
 
     #[test]

@@ -6,17 +6,25 @@
 //! for the prompt.
 
 use core::cell::RefCell;
+use core::time::Duration;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use protocol::{CreateProjectRequest, ProjectName, ProjectTemplate, SpawnKind, SpawnOptions};
+use protocol::{
+    AttachmentId, CreateProjectRequest, ProjectName, ProjectTemplate, SpawnKind, SpawnOptions,
+};
 use wasm_bindgen::{JsCast, JsValue};
-use web_sys::HtmlElement;
+use web_sys::{File, HtmlDivElement, HtmlElement};
 
-use super::sheet::{self, Attempt, Form, Made, Next};
+use super::hold::{HOLD_MS, Hold};
+use super::sheet::{self, Attempt, Form, Made, Next, Project};
+use crate::attach::preview;
+use crate::attach::state::{Attachment, Kept, Kind};
+use crate::attach::view::AttachButton;
 use crate::extras::mount::{self, Mounted};
 use crate::extras::{Ask, Surface};
 use crate::idgen::random_key;
+use crate::platform::haptic_tick;
 use crate::ui::format::now;
 use crate::ui::icons::{self, Icon};
 use crate::voice::phase::append_transcript;
@@ -114,10 +122,15 @@ fn Sheet(form: RwSignal<Form>) -> impl IntoView {
                 return;
             }
         };
+        let attached = form.with_untracked(|f| f.attached.clone());
         phase.set(Phase::Starting);
         error.set(None);
         spawn_local(async move {
-            let next = sheet::next(mount::api().spawn(&request).await, request.prompt.clone());
+            let next = sheet::next(
+                mount::api().spawn(&request).await,
+                request.prompt.clone(),
+                attached.as_ref(),
+            );
             if next.is_final() {
                 ATTEMPT.with_borrow_mut(Attempt::settle);
             }
@@ -178,7 +191,7 @@ fn Sheet(form: RwSignal<Form>) -> impl IntoView {
             <button
                 type="button"
                 class="button button-primary button-block new-agent-start"
-                disabled=move || phase.get() != Phase::Idle || options.with(Option::is_none) || form.with(|f| f.project.is_none() || f.kind.is_none())
+                disabled=move || phase.get() != Phase::Idle || options.with(Option::is_none) || !form.with(Form::is_ready)
                 on:click=move |_| submit()
             >
                 {label}
@@ -199,11 +212,22 @@ fn SpawnForm(options: SpawnOptions, form: RwSignal<Form>, phase: RwSignal<Phase>
             mount::ask(Ask::MountDictation, &strip, &mic);
         }
     });
+    let preview = NodeRef::<leptos::html::Div>::new();
+    show_attachment(form, preview);
     // A project made here joins the list without redrawing the rest (the
     // prompt's dictation keeps going).
-    let projects = RwSignal::new(options.projects);
+    let projects = RwSignal::new(sheet::grouped(&options));
     // The most recent few, until "More".
     let expanded = RwSignal::new(false);
+    // The projects whose worktrees are showing.
+    let open = RwSignal::new(Vec::<ProjectName>::new());
+    // A memo, so the chips are redrawn only when the list changes: a hold
+    // needs the chip under the finger to stay.
+    let shown = Memo::new(move |_| {
+        projects.with(|all| {
+            form.with(|f| sheet::shown_projects(all, f.project.as_ref(), expanded.get()))
+        })
+    });
     let templates = options.templates;
     let new_project = options.can_create.then(|| {
         view! { <NewProject projects=projects templates=templates form=form phase=phase /> }
@@ -219,10 +243,12 @@ fn SpawnForm(options: SpawnOptions, form: RwSignal<Form>, phase: RwSignal<Phase>
     });
     view! {
         {move || {
-            let (shown, hidden) = projects.with(|all| {
-                form.with(|f| sheet::shown_projects(all, f.project.as_ref(), expanded.get()))
-            });
-            let listed = shown.into_iter().map(Choice::Project).collect();
+            let (shown, hidden) = shown.get();
+            let listed = shown
+                .into_iter()
+                .map(|project| project_chips(project, open, form, phase))
+                .collect_view()
+                .into_any();
             let more = (hidden > 0).then(|| view! {
                 <button
                     type="button"
@@ -233,7 +259,7 @@ fn SpawnForm(options: SpawnOptions, form: RwSignal<Form>, phase: RwSignal<Phase>
                     {format!("More ({hidden})")}
                 </button>
             });
-            view! { {choices("Project", listed, form, phase)} {more} }
+            view! { {picker("Project", listed, phase)} {more} }
         }}
         {new_project}
         {kinds}
@@ -255,7 +281,16 @@ fn SpawnForm(options: SpawnOptions, form: RwSignal<Form>, phase: RwSignal<Phase>
         <div class="sheet-group">
             <label class="field-label" for="new-agent-prompt">"First prompt (optional)"</label>
             <div class="slot" node_ref=strip></div>
+            <div class="attach-slot" node_ref=preview></div>
             <div class="composer new-agent-composer">
+                <AttachButton
+                    disabled=Signal::derive(busy)
+                    on_pick=move |file| {
+                        if let Some(slot) = preview.get_untracked() {
+                            pick(form, file, slot);
+                        }
+                    }
+                />
                 <textarea
                     id="new-agent-prompt"
                     class="composer-input"
@@ -271,13 +306,58 @@ fn SpawnForm(options: SpawnOptions, form: RwSignal<Form>, phase: RwSignal<Phase>
     }
 }
 
+/// Draws the attachment of an undecided request shown again in `slot`, and
+/// removes whatever preview is there when the sheet closes.
+fn show_attachment(form: RwSignal<Form>, slot: NodeRef<leptos::html::Div>) {
+    let drawn = StoredValue::new_local(None::<HtmlDivElement>);
+    slot.on_load(move |slot| {
+        drawn.set_value(Some(slot.clone()));
+        let kept = form.with_untracked(|f| f.attached.as_ref().and_then(Kept::of));
+        if let Some(kept) = kept {
+            preview::show(kept, &slot, Box::new(move || remove_attachment(form)));
+        }
+    });
+    on_cleanup(move || {
+        if let Some(slot) = drawn.try_get_value().flatten() {
+            preview::clear_in(&slot);
+        }
+    });
+}
+
+/// The user picked `file` for the first prompt: it replaces any other, its
+/// preview is drawn in `slot` and its upload starts.
+fn pick(form: RwSignal<Form>, file: &File, slot: HtmlDivElement) {
+    let Some(id) = random_key().and_then(|key| AttachmentId::new(key.as_str()).ok()) else {
+        mount::toast("This browser can't generate secure random ids.");
+        return;
+    };
+    let kind = Kind::of(&file.type_(), &file.name());
+    form.update(|f| f.attached = Some(Attachment::new(id.clone(), kind)));
+    let file = file.clone();
+    spawn_local(async move {
+        let removed = Box::new(move || remove_attachment(form));
+        let outcome = preview::attach(id.clone(), file, slot.into(), removed).await;
+        // The sheet may have closed meanwhile.
+        let _ = form.try_update(|f| {
+            if let Some(attached) = &mut f.attached {
+                attached.settle(&id, outcome);
+            }
+        });
+    });
+}
+
+/// The user removed the attachment from its preview.
+fn remove_attachment(form: RwSignal<Form>) {
+    let _ = form.try_update(|f| f.attached = None);
+}
+
 /// "New project…": a name and what it starts with, then Create, which
 /// makes a repository on the bridge (`POST /v1/projects`), lists it first
 /// (it is the newest) and picks it. Only the name and the template are
 /// sent; the bridge decides where it goes and how it is made.
 #[component]
 fn NewProject(
-    projects: RwSignal<Vec<ProjectName>>,
+    projects: RwSignal<Vec<Project>>,
     templates: Vec<ProjectTemplate>,
     form: RwSignal<Form>,
     phase: RwSignal<Phase>,
@@ -288,8 +368,8 @@ fn NewProject(
     let error = RwSignal::new(None::<String>);
     let pick = move |project: ProjectName| {
         let _ = projects.try_update(|all| {
-            if !all.contains(&project) {
-                all.insert(0, project.clone());
+            if !all.iter().any(|listed| listed.has(&project)) {
+                all.insert(0, Project::new(project.clone()));
             }
         });
         let _ = form.try_update(|f| {
@@ -324,7 +404,7 @@ fn NewProject(
                     // all along): pick it; else say why not.
                     match mount::api().spawn_options().await {
                         Ok(loaded) if loaded.projects.contains(&name) => {
-                            let _ = projects.try_set(loaded.projects);
+                            let _ = projects.try_set(sheet::grouped(&loaded));
                             pick(name);
                         }
                         _ => {
@@ -445,36 +525,207 @@ impl Choice {
     }
 }
 
-/// A radio group of chips under `legend`. One function for every picker,
-/// so they share one copy of the view code (the WASM size budget).
+/// A radio group of chips under `legend`. The pickers share one copy of
+/// the view code ([`picker`], [`chip`]: the WASM size budget).
 fn choices(
     legend: &'static str,
     choices: Vec<Choice>,
     form: RwSignal<Form>,
     phase: RwSignal<Phase>,
-) -> impl IntoView {
+) -> AnyView {
+    let chips = choices
+        .into_iter()
+        .map(|choice| chip(choice, form, None))
+        .collect_view();
+    picker(legend, chips.into_any(), phase)
+}
+
+/// The radio group itself, around its chips. No long-press menu: a hold on
+/// a project means its worktrees.
+fn picker(legend: &'static str, chips: AnyView, phase: RwSignal<Phase>) -> AnyView {
     view! {
         <fieldset class="sheet-group" disabled=move || phase.get() != Phase::Idle>
             <legend class="field-label">{legend}</legend>
-            <div class="option-chips" role="radiogroup" aria-label=legend>
-                {choices.into_iter().map(|choice| {
-                    let label = choice.label();
-                    let shown = choice.clone();
-                    view! {
-                        <button
-                            type="button"
-                            role="radio"
-                            class="option-chip"
-                            aria-checked=move || form.with(|f| shown.is_picked(f)).to_string()
-                            on:click=move |_| form.update(|f| choice.pick(f))
-                        >
-                            {label}
-                        </button>
-                    }
-                }).collect_view()}
+            <div
+                class="option-chips"
+                role="radiogroup"
+                aria-label=legend
+                on:contextmenu=|ev| ev.prevent_default()
+            >
+                {chips}
             </div>
         </fieldset>
     }
+    .into_any()
+}
+
+/// One chip: a tap picks `choice`, unless it `closes` an open project.
+fn chip(choice: Choice, form: RwSignal<Form>, closes: Option<Callback<(), bool>>) -> AnyView {
+    let label = choice.label();
+    let shown = choice.clone();
+    view! {
+        <button
+            type="button"
+            role="radio"
+            class="option-chip"
+            aria-checked=move || form.with(|f| shown.is_picked(f)).to_string()
+            on:click=move |_| {
+                if !closes.is_some_and(|close| close.run(())) {
+                    form.update(|f| choice.pick(f));
+                }
+            }
+        >
+            {label}
+        </button>
+    }
+    .into_any()
+}
+
+/// A press on a chip that may become a hold: the [`Hold`] and its timer.
+#[derive(Clone, Copy)]
+struct Press {
+    hold: StoredValue<Hold>,
+    timer: StoredValue<Option<TimeoutHandle>>,
+    /// What a hold does.
+    held: Callback<()>,
+}
+
+impl Press {
+    fn new(held: Callback<()>) -> Self {
+        let press = Self {
+            hold: StoredValue::new(Hold::default()),
+            timer: StoredValue::new(None),
+            held,
+        };
+        on_cleanup(move || press.stop());
+        press
+    }
+
+    /// Forgets the last press's timer.
+    fn stop(self) {
+        if let Some(timer) = self.timer.try_update_value(Option::take).flatten() {
+            timer.clear();
+        }
+    }
+
+    /// The pointer went down; only when `enabled` may it become a hold.
+    fn down(self, ev: &web_sys::PointerEvent, enabled: bool) {
+        self.stop();
+        let holds = enabled && ev.is_primary() && ev.button() == 0;
+        let at = holds.then(|| (ev.client_x(), ev.client_y()));
+        self.hold.update_value(|h| h.down(at));
+        let ripe = move || {
+            if self.hold.try_update_value(Hold::ripe) == Some(true) {
+                haptic_tick();
+                self.held.run(());
+            }
+        };
+        let timer = set_timeout_with_handle(ripe, Duration::from_millis(HOLD_MS));
+        self.timer.set_value(timer.ok());
+    }
+}
+
+/// A project's chip and, when it has worktrees, how many: holding the chip
+/// or tapping the count shows them under it (and adds it to `open`). A tap
+/// on the chip then hides them again and picks nothing.
+fn project_chips(
+    project: Project,
+    open: RwSignal<Vec<ProjectName>>,
+    form: RwSignal<Form>,
+    phase: RwSignal<Phase>,
+) -> AnyView {
+    let name = project.name.clone();
+    if project.worktrees.is_empty() {
+        return chip(Choice::Project(name), form, None);
+    }
+    let set_open = {
+        let name = name.clone();
+        move |show: bool| {
+            let _ = open.try_update(|all| {
+                all.retain(|other| *other != name);
+                if show {
+                    all.push(name.clone());
+                }
+            });
+        }
+    };
+    let is_open = {
+        let name = name.clone();
+        Callback::new(move |()| open.with(|all| all.contains(&name)))
+    };
+    let close = {
+        let set_open = set_open.clone();
+        Callback::new(move |()| {
+            let was_open = is_open.run(());
+            set_open(false);
+            was_open
+        })
+    };
+
+    let press = {
+        let set_open = set_open.clone();
+        Press::new(Callback::new(move |()| set_open(true)))
+    };
+    let count = project.worktrees.len();
+    let id = format!("worktrees-{name}");
+    let described = format!(
+        "{count} worktree{} of {name}",
+        if count == 1 { "" } else { "s" }
+    );
+    let worktrees = Memo::new(move |_| {
+        form.with(|f| project.shown_worktrees(f.project.as_ref(), is_open.run(())))
+    });
+    view! {
+        <div
+            class="project-chip"
+            on:pointerdown=move |ev| press.down(&ev, phase.get_untracked() == Phase::Idle)
+            on:pointermove=move |ev| {
+                press.hold.update_value(|h| h.moved((ev.client_x(), ev.client_y())));
+            }
+            on:pointerup=move |_| press.hold.update_value(Hold::up)
+            on:pointercancel=move |_| press.hold.update_value(Hold::up)
+            // The release of a hold: no click from it, wherever the finger
+            // is now (the sheet may have grown under it).
+            on:touchend=move |ev| {
+                if press.hold.try_update_value(Hold::released) == Some(true) {
+                    ev.prevent_default();
+                }
+            }
+            on:click:capture=move |ev| {
+                if press.hold.try_update_value(|h| h.eats_click(ev.detail())) == Some(true) {
+                    ev.stop_propagation();
+                }
+            }
+        >
+            {chip(Choice::Project(name), form, Some(close))}
+            <button
+                type="button"
+                class="option-chip worktree-count"
+                aria-label=described.clone()
+                aria-expanded=move || is_open.run(()).to_string()
+                aria-controls=id.clone()
+                on:click=move |_| set_open(!is_open.run(()))
+            >
+                {count.to_string()}
+                <Icon paths=icons::CHEVRON_DOWN />
+            </button>
+        </div>
+        <div
+            id=id
+            class="option-chips worktree-chips"
+            role="group"
+            aria-label=described
+        >
+            {move || {
+                worktrees
+                    .get()
+                    .into_iter()
+                    .map(|name| chip(Choice::Project(name), form, None))
+                    .collect_view()
+            }}
+        </div>
+    }
+    .into_any()
 }
 
 /// Focuses the element with `id`, if there is one.

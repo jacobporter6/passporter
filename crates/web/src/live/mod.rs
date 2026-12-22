@@ -28,10 +28,12 @@ use std::collections::HashMap;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use protocol::{
-    Agent, AgentEvent, AgentId, RunbookRun, ThreadCursor, ThreadEpoch, ThreadItem, Timestamp,
+    Agent, AgentEvent, AgentId, AttachmentId, RunbookRun, ThreadCursor, ThreadEpoch, ThreadItem,
+    Timestamp,
 };
 
 use crate::agent::model::ThreadModel;
+use crate::attach::state::Kept;
 use crate::session;
 use crate::store::{AgentsKey, Snapshot};
 use crate::ui::{AppState, format};
@@ -77,6 +79,8 @@ pub struct Live {
     resyncs: RwSignal<u64>,
     save_pending: StoredValue<bool>,
     drafts: StoredValue<HashMap<AgentId, String>>,
+    /// The attachment of a new agent's first prompt that was not sent.
+    kept_attachment: StoredValue<Option<(AgentId, Kept)>>,
     app: StoredValue<AppState>,
 }
 
@@ -95,6 +99,7 @@ impl Live {
             resyncs: RwSignal::new(0),
             save_pending: StoredValue::new(false),
             drafts: StoredValue::new(HashMap::new()),
+            kept_attachment: StoredValue::new(None),
             app: StoredValue::new(app),
         }
     }
@@ -166,6 +171,33 @@ impl Live {
                 d.remove(id);
             } else {
                 d.insert(id.clone(), text);
+            }
+        });
+    }
+
+    /// The attachment kept with `id`'s draft, if any
+    /// ([`Self::keep_attachment`]).
+    #[must_use]
+    pub fn kept_attachment(&self, id: &AgentId) -> Option<Kept> {
+        self.kept_attachment.with_value(|kept| {
+            kept.as_ref()
+                .filter(|(agent, _)| agent == id)
+                .map(|(_, kept)| kept.clone())
+        })
+    }
+
+    /// Keeps `attachment` with `id`'s draft, for its composer to offer: only
+    /// the latest one, of the agent started last.
+    pub fn keep_attachment(&self, id: &AgentId, attachment: Kept) {
+        self.kept_attachment
+            .set_value(Some((id.clone(), attachment)));
+    }
+
+    /// `attachment` was sent, removed or replaced: it is not kept any more.
+    pub fn forget_attachment(&self, attachment: &AttachmentId) {
+        self.kept_attachment.update_value(|kept| {
+            if kept.as_ref().is_some_and(|(_, k)| &k.id == attachment) {
+                *kept = None;
             }
         });
     }

@@ -17,6 +17,8 @@ use protocol::AttachmentId;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen_futures::future_to_promise;
+use web::attach::preview::Removed;
+use web::attach::state::Kept;
 use web::extras::Surface;
 use web::extras::mount;
 use web::{attach, history, platform};
@@ -65,10 +67,27 @@ pub fn extras_attach(id: &str, file: File, slot: HtmlElement, removed: Function)
     let id = AttachmentId::new(id);
     future_to_promise(async move {
         let outcome = match id {
-            Ok(id) => attach::preview::attach(id, file, slot, removed).await,
+            Ok(id) => attach::preview::attach(id, file, slot, calls(removed)).await,
             Err(error) => Err(error.to_string()),
         };
         Ok(outcome.map_or_else(|why| JsValue::from_str(&why), |()| JsValue::UNDEFINED))
+    })
+}
+
+/// [`attach::preview::show`]: draws the preview of attachment `id`, already
+/// on the bridge (a photo, or the file `name`), in `slot`; `removed` as for
+/// [`extras_attach`].
+#[wasm_bindgen]
+pub fn extras_attach_show(id: &str, name: Option<String>, slot: &HtmlElement, removed: Function) {
+    if let Ok(id) = AttachmentId::new(id) {
+        attach::preview::show(Kept { id, name }, slot, calls(removed));
+    }
+}
+
+/// Calls `f`, the page's, without arguments.
+fn calls(f: Function) -> Removed {
+    Box::new(move || {
+        let _ = f.call0(&JsValue::NULL);
     })
 }
 

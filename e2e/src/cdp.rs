@@ -387,6 +387,17 @@ fn problem(event: &Value) -> Option<String> {
     }
 }
 
+/// What a finger does ([`Page::touch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Touch {
+    /// It touches the screen.
+    Down,
+    /// It slides, still down.
+    Move,
+    /// It lifts, wherever it was last.
+    Up,
+}
+
 /// One attached tab.
 #[derive(Debug)]
 pub struct Page<'b> {
@@ -463,6 +474,23 @@ impl Page<'_> {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// Puts a finger down at `at`, or moves the one that is down there. The
+    /// browser makes of it what it makes of a real one: pointer and touch
+    /// events, then a tap, a scroll or a long press.
+    pub async fn touch(&self, phase: Touch, at: (f64, f64)) -> Result<(), CdpError> {
+        let (kind, points) = match phase {
+            Touch::Down => ("touchStart", json!([{"x": at.0, "y": at.1}])),
+            Touch::Move => ("touchMove", json!([{"x": at.0, "y": at.1}])),
+            Touch::Up => ("touchEnd", json!([])),
+        };
+        self.call(
+            "Input.dispatchTouchEvent",
+            json!({"type": kind, "touchPoints": points}),
+        )
+        .await
+        .map(drop)
     }
 
     /// Types `text` into the focused element, as an IME commit would.

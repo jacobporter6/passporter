@@ -80,28 +80,54 @@ fn read_gitdir(dot_git: &Path) -> Option<PathBuf> {
 }
 
 fn from_gitfile(dir: &Path, dot_git: &Path) -> RepoLocation {
-    let Some(gitdir) = read_gitdir(dot_git) else {
-        return plain(dir);
-    };
+    match linked(dir, dot_git) {
+        Some(link) => RepoLocation {
+            repo: link.repo,
+            worktree: Some(name(dir)),
+        },
+        None => plain(dir),
+    }
+}
+
+/// Where a linked worktree's `.git` file leads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Link {
+    /// The worktree's own git directory (its `HEAD`, index and logs), in
+    /// the main repository's.
+    pub(crate) gitdir: PathBuf,
+    /// The main checkout's folder, or the bare repository itself.
+    pub(crate) main: PathBuf,
+    /// The main repository's name.
+    repo: String,
+}
+
+/// The [`Link`] of the folder `dir` when it is itself a linked worktree;
+/// `None` for a main checkout, a submodule or no repository. The paths are
+/// what the `.git` file says, resolved lexically: nothing at them is
+/// looked at. Blocking.
+pub(crate) fn linked_worktree(dir: &Path) -> Option<Link> {
+    let dot_git = dir.join(".git");
+    fs::symlink_metadata(&dot_git)
+        .is_ok_and(|meta| meta.is_file())
+        .then(|| linked(dir, &dot_git))
+        .flatten()
+}
+
+fn linked(dir: &Path, dot_git: &Path) -> Option<Link> {
     // Relative gitdirs (`worktree.useRelativePaths`) climb with `..`, which
     // `Path::parent` would treat as a name; resolve them first.
-    let gitdir = normalize(&dir.join(gitdir));
+    let gitdir = normalize(&dir.join(read_gitdir(dot_git)?));
     // <main>/.git/worktrees/<name>, or <repo>.git/worktrees/<name> for a bare repo.
     let admin = gitdir
         .parent()
-        .filter(|p| p.file_name().is_some_and(|n| n == "worktrees"))
-        .and_then(Path::parent);
-    let repo = admin.and_then(|git_dir| match git_dir.file_name()?.to_str()? {
-        ".git" => git_dir.parent().map(name),
-        bare => bare.strip_suffix(".git").map(str::to_owned),
-    });
-    match repo {
-        Some(repo) if !repo.is_empty() => RepoLocation {
-            repo,
-            worktree: Some(name(dir)),
-        },
-        _ => plain(dir),
-    }
+        .filter(|p| p.file_name().is_some_and(|n| n == "worktrees"))?
+        .parent()?;
+    let (main, repo) = match admin.file_name()?.to_str()? {
+        ".git" => (admin.parent()?, name(admin.parent()?)),
+        bare => (admin, bare.strip_suffix(".git")?.to_owned()),
+    };
+    let main = main.to_owned();
+    (!repo.is_empty()).then_some(Link { gitdir, main, repo })
 }
 
 /// Resolves `.` and `..` lexically, without touching the file system.
@@ -325,6 +351,10 @@ mod tests {
         fs::create_dir_all(wt.join("src")).expect("wt");
         fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).expect("gitfile");
         assert_eq!(locate(&wt.join("src")), loc("passporter", Some("agent-1")));
+        let link = linked_worktree(&wt).expect("linked");
+        assert_eq!((link.main, link.gitdir), (main.clone(), admin));
+        assert_eq!(linked_worktree(&main), None, "the main checkout");
+        assert_eq!(linked_worktree(&wt.join("src")), None, "only its root");
     }
 
     #[test]
@@ -335,6 +365,9 @@ mod tests {
         fs::create_dir_all(&wt).expect("wt");
         fs::write(wt.join(".git"), "gitdir: ../home.git/worktrees/heat").expect("gitfile");
         assert_eq!(locate(&wt), loc("home", Some("login")));
+        let link = linked_worktree(&wt).expect("linked");
+        assert_eq!(link.main, tmp.path().join("home.git"));
+        assert_eq!(link.gitdir, tmp.path().join("home.git/worktrees/heat"));
     }
 
     #[test]
@@ -344,6 +377,7 @@ mod tests {
         fs::create_dir_all(&sub).expect("sub");
         fs::write(sub.join(".git"), "gitdir: ../../.git/modules/lib").expect("gitfile");
         assert_eq!(locate(&sub), loc("lib", None));
+        assert_eq!(linked_worktree(&sub), None);
     }
 
     #[test]

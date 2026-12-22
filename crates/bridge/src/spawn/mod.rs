@@ -11,7 +11,9 @@
 //! per-device rate limit for a fresh key (429 `rate_limited`, key
 //! released) → project and kind against the config (422) → policy: a first
 //! prompt starting with `!`, `/` or `#` needs step-up, which the MVP does
-//! not have (403 `step_up_required`) → the project folder must exist →
+//! not have (403 `step_up_required`) → the prompt's attachments must be the
+//! device's own and still stored (422 `unknown_attachment`), and come with a
+//! prompt (400) → the project folder must exist →
 //! audit `execute` line → herdr → audit `result` line.
 //!
 //! In herdr: a tab in the `[spawn] workspace` (made on first use, unfocused)
@@ -22,7 +24,9 @@
 //! native arguments**, so Claude starts in its normal permission mode and
 //! no client input ever reaches a command line. Then wait (boundedly) for
 //! the agent to settle (idle, done or blocked), so its id carries Claude's
-//! session, and with a first prompt send it with `agent.prompt`; a
+//! session, and with a first prompt send it with `agent.prompt`, its
+//! attachments named before it as for any prompt
+//! ([`crate::attachments::prompt_text`]); a
 //! prompt that cannot be sent (the agent asks something first, or is not
 //! ready in time) is reported in the result, never retried blindly. Last,
 //! wait briefly for the registry to list the agent, so the phone can open
@@ -60,7 +64,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json, Router};
 use herdr::{AgentName, ShellWait};
-use protocol::{SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult};
+use protocol::{AgentKind, SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult};
 
 use self::audit::SpawnEntry;
 pub use self::control::SpawnControl;
@@ -72,6 +76,7 @@ use crate::actions::Budget;
 use crate::actions::audit::{AuditLog, Phase};
 use crate::actions::ledger::{Claim, Guard, Idempotent, Ledger};
 use crate::actions::retry_after_secs;
+use crate::attachments::{self, Attached};
 use crate::auth::{RateLimit, RateLimiter};
 use crate::config::{SpawnConfig, SpawnProject};
 use crate::server::{AppState, ClientAddr, Principal};
@@ -252,11 +257,14 @@ impl Spawner {
     /// What the phone may start, looking in the projects root now.
     /// Blocking.
     fn options(&self) -> SpawnOptions {
+        let config = self.settings.config.as_ref();
+        let listed = config.map(projects::list).unwrap_or_default();
         self.settings
             .config
             .as_ref()
             .map_or_else(SpawnOptions::default, |config| SpawnOptions {
-                projects: projects::names(config),
+                projects: listed.projects,
+                worktrees: listed.worktrees,
                 kinds: config.kinds.clone(),
                 can_create: config.create_projects,
                 templates: if config.create_projects {
@@ -479,6 +487,10 @@ async fn decide_and_spawn(
              can't do yet; send it once the agent is open.",
         ));
     }
+    let attached = match attached(state, device, request) {
+        Ok(attached) => attached,
+        Err(refusal) => return Outcome::decided(refusal),
+    };
     if !tokio::fs::metadata(&project.path)
         .await
         .is_ok_and(|meta| meta.is_dir())
@@ -495,7 +507,7 @@ async fn decide_and_spawn(
             wait,
         );
     }
-    let line = SpawnEntry::new(Phase::Execute, device, request, None);
+    let line = SpawnEntry::new(Phase::Execute, device, request, None).attached(&attached);
     if let Err(error) = audit_execute(spawner, &line).await {
         tracing::error!(%error, "cannot write the audit log; refusing to spawn");
         return Outcome::undecided("The audit log is unavailable; nothing was started.");
@@ -516,10 +528,40 @@ async fn decide_and_spawn(
         // Fixed: no native arguments, ever. Claude starts in its normal
         // permission mode, and nothing from the client reaches a command.
         args: Vec::new(),
-        first_prompt: request.prompt.clone(),
+        first_prompt: request.prompt.as_ref().map(|prompt| {
+            attachments::prompt_text(prompt.as_str(), AgentKind::from(request.kind), &attached)
+        }),
         resumes: None,
     })
     .await
+}
+
+/// The stored attachments `request`'s first prompt carries, or the refusal:
+/// one is not `device`'s or no longer stored, or there is no prompt for
+/// them to go with.
+fn attached(
+    state: &AppState,
+    device: &str,
+    request: &SpawnRequest,
+) -> Result<Vec<Attached>, SpawnResult> {
+    if request.prompt.is_none() && !request.attachments.is_empty() {
+        return Err(refused(
+            SpawnRefusal::InvalidRequest,
+            "Attachments need a first prompt to go with.",
+        ));
+    }
+    state
+        .attachments
+        .resolve(device, request.attachments.as_slice())
+        .map_err(|missing| {
+            refused(
+                SpawnRefusal::UnknownAttachment,
+                format!(
+                    "Attachment {missing} is not available (expired, or never uploaded from \
+                     this device); attach it again."
+                ),
+            )
+        })
 }
 
 /// Names the agent after `key` ([`agent_name`]) and launches `plan` with

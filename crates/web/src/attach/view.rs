@@ -7,14 +7,15 @@
 use leptos::html::Div;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use protocol::AttachmentId;
+use protocol::{AgentId, AttachmentId};
 use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
-use web_sys::{File, HtmlInputElement};
+use web_sys::{File, HtmlDivElement, HtmlInputElement};
 
-use super::state::{Attachment, Kind};
+use super::state::{Attachment, Kept, Kind};
 use crate::extras::page::Exports;
 use crate::idgen::random_key;
+use crate::live::Live;
 use crate::ui::AppState;
 use crate::ui::icons::{Icon, Paths};
 
@@ -38,11 +39,13 @@ pub struct Attach {
 }
 
 impl Attach {
-    /// Nothing attached yet. Made in a component, for the app's handles;
-    /// the preview is dropped with it.
+    /// What was kept for `agent` ([`Live::kept_attachment`]: a first
+    /// prompt's that was not sent), else nothing yet. Made in a component,
+    /// for the app's handles; the preview is dropped with it.
     #[must_use]
-    pub fn new(app: AppState) -> Self {
-        let attached = RwSignal::new(None);
+    pub fn new(app: AppState, live: Live, agent: &AgentId) -> Self {
+        let kept = live.kept_attachment(agent);
+        let attached = RwSignal::new(kept.clone().map(Attachment::from));
         let removed = Closure::<dyn Fn()>::new(move || {
             let _ = attached.try_set(None);
         })
@@ -55,12 +58,37 @@ impl Attach {
             app,
         };
         on_cleanup(move || attach.clear());
+        if let Some(kept) = kept {
+            let id = kept.id.clone();
+            attach.slot.on_load(move |slot| attach.show(kept, &slot));
+            // Kept until it is sent, removed or replaced.
+            Effect::new(move |_| {
+                if attached.with(|a| a.as_ref().is_none_or(|a| a.id != id)) {
+                    live.forget_attachment(&id);
+                }
+            });
+        }
         attach
+    }
+
+    /// Draws the preview of `kept` in `slot`.
+    fn show(self, kept: Kept, slot: &HtmlDivElement) {
+        let args = js_sys::Array::of4(
+            &JsValue::from_str(kept.id.as_str()),
+            &kept.name.map_or(JsValue::UNDEFINED, JsValue::from),
+            slot,
+            &self.removed.get_value(),
+        );
+        spawn_local(async move {
+            if let Err(error) = self.exports.call("extras_attach_show", &args).await {
+                crate::platform::log_error("could not show the attachment", &error);
+            }
+        });
     }
 
     /// The user picked `file`: it replaces any attachment, and its preview
     /// and upload start in the extras module.
-    fn pick(self, file: &File) {
+    pub fn pick(self, file: &File) {
         let Some(id) = random_key().and_then(|key| AttachmentId::new(key.as_str()).ok()) else {
             self.app
                 .toast("This browser can't generate secure random ids.");
@@ -111,14 +139,19 @@ impl Attach {
     }
 }
 
-/// The composer's attach button: the phone offers its files, gallery and
-/// (on most phones) camera.
+/// A composer's attach button: the phone offers its files, gallery and
+/// (on most phones) camera, and `on_pick` takes the one picked.
 #[component]
-pub fn AttachButton(attach: Attach) -> impl IntoView {
+pub fn AttachButton(
+    on_pick: impl Fn(&File) + 'static,
+    /// Whether nothing may be picked now.
+    #[prop(optional, into)]
+    disabled: Signal<bool>,
+) -> impl IntoView {
     let on_change = move |ev: leptos::ev::Event| {
         let input: HtmlInputElement = event_target(&ev);
         if let Some(file) = input.files().and_then(|files| files.get(0)) {
-            attach.pick(&file);
+            on_pick(&file);
         }
         // The same file can be picked again after a remove.
         input.set_value("");
@@ -129,6 +162,7 @@ pub fn AttachButton(attach: Attach) -> impl IntoView {
                 type="file"
                 class="visually-hidden"
                 aria-label="Attach a photo or file"
+                disabled=disabled
                 on:change=on_change
             />
             <Icon paths=PAPERCLIP />
