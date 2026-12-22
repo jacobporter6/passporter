@@ -3245,7 +3245,11 @@ details[open] > .tool-summary::before {
   font: inherit;
   font-weight: var(--weight-medium);
   overflow-wrap: anywhere;
+  /* Scrolls under a finger; a long press selects and opens nothing. */
   touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
   transition:
     background var(--dur-1) var(--ease-standard),
     color var(--dur-1) var(--ease-standard);
@@ -3259,6 +3263,53 @@ details[open] > .tool-summary::before {
 
 .option-chip:disabled {
   opacity: 0.45;
+}
+
+/* A project with worktrees: its chip joined to their count. */
+.project-chip {
+  display: flex;
+  max-width: 100%;
+}
+
+.project-chip > [role="radio"] {
+  padding-inline-end: var(--space-3);
+  border-start-end-radius: 0;
+  border-end-end-radius: 0;
+}
+
+.worktree-count {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: var(--tap);
+  margin-inline-start: -1px;
+  padding-inline: var(--space-2) var(--space-3);
+  border-start-start-radius: 0;
+  border-end-start-radius: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.worktree-count .icon {
+  width: 16px;
+  height: 16px;
+  transition: transform var(--dur-1) var(--ease-standard);
+}
+
+.worktree-count[aria-expanded="true"] .icon {
+  transform: rotate(180deg);
+}
+
+/* Its worktrees, on lines of their own right under it. */
+.worktree-chips {
+  flex-basis: 100%;
+  margin-inline-start: var(--space-3);
+  padding-inline-start: var(--space-3);
+  border-inline-start: 2px solid var(--c-hairline-strong);
+}
+
+.worktree-chips:empty {
+  display: none;
 }
 
 .new-agent-composer {

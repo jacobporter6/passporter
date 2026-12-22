@@ -284,6 +284,7 @@ impl Rig {
             codex_dir: Some(&world.codex_dir),
             push: spec.push,
             spawn_projects: &spawn_projects,
+            spawn_root: world.spawn_root.as_deref(),
             runbooks: &runbooks,
         })
         .await
@@ -462,6 +463,27 @@ pub async fn click_text(page: &Page<'_>, selector: &str, text: &str) {
         Value::Bool(true),
         "no {selector} reading {text:?} to click"
     );
+}
+
+/// Where the first element matching `selector` whose text is `text` is:
+/// the middle of it, in CSS pixels.
+///
+/// # Panics
+/// If there is none on the screen.
+pub async fn middle_of(page: &Page<'_>, selector: &str, text: &str) -> (f64, f64) {
+    let at = page
+        .eval(&format!(
+            "(() => {{ const el = [...document.querySelectorAll({})].find(e => e.textContent.trim() === {}); \
+             if (!el) return null; const r = el.getBoundingClientRect(); \
+             const at = [r.x + r.width / 2, r.y + r.height / 2]; \
+             return el.contains(document.elementFromPoint(...at)) ? at : null; }})()",
+            js(selector),
+            js(text)
+        ))
+        .await
+        .expect("evaluates");
+    serde_json::from_value(at)
+        .unwrap_or_else(|_| panic!("no {selector} reading {text:?} on the screen"))
 }
 
 /// The titles of the cards on the triage list, in order.

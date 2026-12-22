@@ -520,13 +520,15 @@ worktree's file), is a real folder rather than a symlink, and its name is a
 valid project name: `My_Repo` or a name over 20 characters is skipped, not
 renamed (list it under `projects` with a name of your choosing instead). A
 listed project of the same name wins, and at most 200 repositories are
-offered.
+offered (main ones before worktrees).
 
 The phone lists projects most recently worked on first and shows five, with
 **More** for the rest. "Worked on" is the newest change git records in the
 repository (a commit, checkout or `git add`), from the phone or your desk,
 so there is nothing to keep or reset; a listed folder that is not a
-repository goes by its own modification time. Everything in the root becomes somewhere an agent may start, so
+repository goes by its own modification time. Worktrees are
+[under their repository](app/new-agents.md#worktrees), and work in one counts
+for it. Everything in the root becomes somewhere an agent may start, so
 keep only repositories you trust there.
 
 `create_projects = true` (it needs `projects_root`) adds **New project…** to

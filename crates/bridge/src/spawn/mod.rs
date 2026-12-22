@@ -257,11 +257,14 @@ impl Spawner {
     /// What the phone may start, looking in the projects root now.
     /// Blocking.
     fn options(&self) -> SpawnOptions {
+        let config = self.settings.config.as_ref();
+        let listed = config.map(projects::list).unwrap_or_default();
         self.settings
             .config
             .as_ref()
             .map_or_else(SpawnOptions::default, |config| SpawnOptions {
-                projects: projects::names(config),
+                projects: listed.projects,
+                worktrees: listed.worktrees,
                 kinds: config.kinds.clone(),
                 can_create: config.create_projects,
                 templates: if config.create_projects {

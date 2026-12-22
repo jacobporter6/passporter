@@ -16,7 +16,14 @@
 //! git records in the repository (a commit or checkout moves
 //! `.git/logs/HEAD`, staging moves `.git/index`), whoever made it, phone or
 //! desk. A new project is newest, so it lists first.
+//!
+//! A linked worktree in the root is a project too, listed after the main
+//! ones and marked as belonging to its repository ([`list`]). Its `.git`
+//! file is read only to group and date it, never to decide what may be
+//! spawned into.
 
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -39,9 +46,11 @@ use crate::actions::Budget;
 use crate::actions::audit::{AuditLog, Phase};
 use crate::actions::retry_after_secs;
 use crate::config::{SpawnConfig, SpawnProject};
+use crate::registry::repo::{Link, linked_worktree};
 use crate::server::{AppState, ClientAddr, Principal};
 
-/// Most repositories listed from the projects root (the most recent).
+/// Most repositories listed from the projects root (the most recent, main
+/// projects before worktrees).
 pub(crate) const MAX_FOUND: usize = 200;
 
 /// Most entries of the projects root looked at, so a huge folder cannot
@@ -54,27 +63,113 @@ const MAX_ERROR_CHARS: usize = 200;
 /// The files git touches as work happens in a repository, under `.git`.
 const ACTIVITY: [&str; 3] = ["logs/HEAD", "index", "HEAD"];
 
-/// Every project the phone may pick, most recently worked on first: the
-/// configured ones and the repositories under the root, without the names
-/// a configured project already has. Ties keep configured projects first,
-/// in config order, then go by name. Blocking (reads the root).
-pub(crate) fn names(config: &SpawnConfig) -> Vec<ProjectName> {
-    let mut listed: Vec<(SystemTime, ProjectName)> = config
+/// What the phone may pick ([`list`]).
+#[derive(Debug, Default)]
+pub(crate) struct Listed {
+    /// Every project: the main ones first, then the worktrees of listed
+    /// projects, each part most recently worked on first.
+    pub(crate) projects: Vec<ProjectName>,
+    /// Those worktrees by project ([`protocol::SpawnOptions::worktrees`]).
+    pub(crate) worktrees: Vec<Vec<ProjectName>>,
+}
+
+/// One project on its way into the list.
+struct Entry {
+    name: ProjectName,
+    path: PathBuf,
+    /// When it was last worked on; a main project's worktrees count.
+    at: SystemTime,
+    /// Named in the config, so never dropped for [`MAX_FOUND`].
+    configured: bool,
+    /// The main repository's folder, when this is a linked worktree.
+    main: Option<PathBuf>,
+}
+
+impl Entry {
+    fn new(name: ProjectName, path: PathBuf, configured: bool) -> Self {
+        let link = linked_worktree(&path);
+        Self {
+            at: last_worked(&path, link.as_ref()),
+            main: link.map(|link| link.main),
+            name,
+            path,
+            configured,
+        }
+    }
+}
+
+/// Every project the phone may pick: the configured ones and the
+/// repositories under the root, without the names a configured project
+/// already has, at most [`MAX_FOUND`] of the latter. A linked worktree
+/// belongs to its main repository when that is listed too (compared by
+/// folder, not name); otherwise it is a main project like any other, so it
+/// stays in reach. Work in a worktree counts as work on its project. Ties
+/// keep configured projects first, in config order, then go by name.
+/// Blocking (reads the root).
+pub(crate) fn list(config: &SpawnConfig) -> Listed {
+    let mut entries: Vec<Entry> = config
         .projects
         .iter()
-        .map(|p| (last_worked(&p.path), p.name.clone()))
+        .map(|p| Entry::new(p.name.clone(), p.path.clone(), true))
         .collect();
     if let Some(root) = &config.projects_root {
-        let configured: Vec<ProjectName> = listed.iter().map(|(_, n)| n.clone()).collect();
-        listed.extend(
-            found(root)
-                .into_iter()
-                .filter(|(_, name)| !configured.contains(name)),
-        );
+        let found = found(root)
+            .into_iter()
+            .filter(|(name, _)| config.projects.iter().all(|p| &p.name != name));
+        entries.extend(found.map(|(name, path)| Entry::new(name, path, false)));
     }
-    // Stable: equal times keep the order above.
-    listed.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-    listed.into_iter().map(|(_, name)| name).collect()
+
+    // Each listed main repository by its real folder; a folder listed twice
+    // keeps its first (configured) name.
+    let mut mains: HashMap<PathBuf, usize> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.main.is_none()
+            && let Ok(path) = std::fs::canonicalize(&entry.path)
+        {
+            mains.entry(path).or_insert(index);
+        }
+    }
+    let mut worktree_of: HashMap<ProjectName, ProjectName> = HashMap::new();
+    for index in 0..entries.len() {
+        let entry = &entries[index];
+        if let Some(&main) = entry
+            .main
+            .as_ref()
+            .and_then(|main| std::fs::canonicalize(main).ok())
+            .and_then(|main| mains.get(&main))
+        {
+            let at = entry.at;
+            worktree_of.insert(entry.name.clone(), entries[main].name.clone());
+            entries[main].at = entries[main].at.max(at);
+        }
+    }
+
+    // Stable: equal times keep the order above. Main projects first, so
+    // the limit drops worktrees before any of them.
+    entries.sort_by_key(|e| (worktree_of.contains_key(&e.name), Reverse(e.at)));
+    let mut room = MAX_FOUND;
+    entries.retain(|entry| {
+        let keep = entry.configured || room > 0;
+        if !entry.configured {
+            room = room.saturating_sub(1);
+        }
+        keep
+    });
+    let projects: Vec<ProjectName> = entries.into_iter().map(|e| e.name).collect();
+    let worktrees = projects
+        .iter()
+        .map(|main| {
+            let trees = projects
+                .iter()
+                .filter(|tree| worktree_of.get(tree) == Some(main));
+            core::iter::once(main).chain(trees).cloned().collect()
+        })
+        .filter(|group: &Vec<_>| group.len() > 1)
+        .collect();
+    Listed {
+        projects,
+        worktrees,
+    }
 }
 
 /// The project called `name`: a configured one, else a repository under
@@ -94,7 +189,7 @@ fn under_root(root: &Path, name: ProjectName) -> Option<SpawnProject> {
 
 /// The project the folder `cwd` lies in (or is): a configured project,
 /// else a repository directly under the root whose name no configured
-/// project has (as [`names`] lists them, so resuming reaches no folder a
+/// project has (as [`list`] lists them, so resuming reaches no folder a
 /// spawn could not). Both sides are compared canonical, so `cwd` should be
 /// canonical; it is not resolved again. `None` when it lies in none.
 /// Blocking.
@@ -115,10 +210,9 @@ pub(crate) fn containing(config: &SpawnConfig, cwd: &Path) -> Option<SpawnProjec
     under_root(&root, name)
 }
 
-/// The repositories directly under `root` with when each was last worked
-/// on, newest first (then by name), at most [`MAX_FOUND`]. An unreadable
-/// root lists none (and says so in the log).
-fn found(root: &Path) -> Vec<(SystemTime, ProjectName)> {
+/// The repositories directly under `root`, by name. An unreadable root
+/// lists none (and says so in the log).
+fn found(root: &Path) -> Vec<(ProjectName, PathBuf)> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) => {
@@ -126,29 +220,30 @@ fn found(root: &Path) -> Vec<(SystemTime, ProjectName)> {
             return Vec::new();
         }
     };
-    let mut found: Vec<(SystemTime, ProjectName)> = entries
+    let mut found: Vec<(ProjectName, PathBuf)> = entries
         .take(MAX_SCANNED)
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let name = ProjectName::new(entry.file_name().to_str()?).ok()?;
             let path = entry.path();
-            is_repo(&path).then(|| (last_worked(&path), name))
+            is_repo(&path).then_some((name, path))
         })
         .collect();
-    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    found.truncate(MAX_FOUND);
+    found.sort();
     found
 }
 
 /// When the repository at `path` was last worked on: the newest change
-/// among git's [`ACTIVITY`] files, `.git` itself and the folder. Nothing
-/// is followed through a symlink. The epoch when none can be read.
-fn last_worked(path: &Path) -> SystemTime {
-    let git = path.join(".git");
+/// among git's [`ACTIVITY`] files (a linked worktree's are in the git
+/// directory its `link` names), `.git` itself and the folder. None of them
+/// is followed if it is a symlink. The epoch when none can be read.
+fn last_worked(path: &Path, link: Option<&Link>) -> SystemTime {
+    let dot_git = path.join(".git");
+    let git = link.map_or(&dot_git, |link| &link.gitdir);
     ACTIVITY
         .iter()
         .map(|file| git.join(file))
-        .chain([git.clone(), path.to_owned()])
+        .chain([dot_git.clone(), path.to_owned()])
         .filter_map(|p| std::fs::symlink_metadata(p).and_then(|m| m.modified()).ok())
         .max()
         .unwrap_or(SystemTime::UNIX_EPOCH)
@@ -569,7 +664,11 @@ mod tests {
     }
 
     fn listed(config: &SpawnConfig) -> Vec<String> {
-        names(config).iter().map(ToString::to_string).collect()
+        list(config)
+            .projects
+            .iter()
+            .map(ToString::to_string)
+            .collect()
     }
 
     #[test]
@@ -667,11 +766,11 @@ mod tests {
         repo(&root, "web");
         let pinned = tmp.path().join("srv/web");
         let config = config(&root, &[("web", pinned.clone())]);
-        assert_eq!(names(&config), [name("web")], "listed once");
+        assert_eq!(listed(&config), ["web"], "listed once");
         assert_eq!(resolve(&config, &name("web")).expect("web").path, pinned);
 
         let gone = self::config(&tmp.path().join("no-such-root"), &[("web", pinned)]);
-        assert_eq!(names(&gone), [name("web")]);
+        assert_eq!(listed(&gone), ["web"]);
         let no_root = SpawnConfig {
             projects_root: None,
             ..gone
@@ -686,10 +785,128 @@ mod tests {
             worked_at(&repo(tmp.path(), &format!("r{n:04}")), 100);
         }
         worked_at(&tmp.path().join("r0200"), 900);
-        let listed = names(&config(tmp.path(), &[]));
-        assert_eq!(listed.len(), MAX_FOUND);
-        assert_eq!(listed[0], name("r0200"), "the newest, though last by name");
-        assert_eq!(listed[1], name("r0000"));
+        let config = config(tmp.path(), &[]);
+        let all = listed(&config);
+        assert_eq!(all.len(), MAX_FOUND);
+        assert_eq!(all[0], "r0200", "the newest, though last by name");
+        assert_eq!(all[1], "r0000");
+
+        // A worktree, however recent, never takes a main project's place;
+        // it still lifts its own.
+        let tree = worktree(&tmp.path().join("r0007"), &tmp.path().join("tree"));
+        worked_at(&tree, 2_000);
+        let all = list(&config);
+        assert_eq!(all.projects.len(), MAX_FOUND);
+        assert_eq!(all.projects[0], name("r0007"));
+        assert!(!all.projects.contains(&name("tree")));
+        assert!(all.worktrees.is_empty(), "only what is listed");
+    }
+
+    /// A linked worktree of the repository `main` at `path`, as `git
+    /// worktree add` leaves it.
+    fn worktree(main: &Path, path: &Path) -> PathBuf {
+        let id = path.file_name().expect("a name");
+        let admin = main.join(".git/worktrees").join(id);
+        fs::create_dir_all(&admin).expect("admin");
+        fs::write(admin.join("HEAD"), "ref: refs/heads/x\n").expect("HEAD");
+        fs::create_dir_all(path).expect("worktree");
+        fs::write(path.join(".git"), format!("gitdir: {}\n", admin.display())).expect(".git");
+        path.to_owned()
+    }
+
+    /// Dates a worktree's own git files, in the main repository.
+    fn committed_at(worktree: &Path, secs: u64) {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let link = linked_worktree(worktree).expect("a linked worktree");
+        fs::File::open(link.gitdir.join("HEAD"))
+            .and_then(|f| f.set_modified(at))
+            .expect("set time");
+    }
+
+    /// Each project with worktrees, then those, space-separated.
+    fn grouped(config: &SpawnConfig) -> Vec<String> {
+        list(config)
+            .worktrees
+            .iter()
+            .map(|group| {
+                let names: Vec<&str> = group.iter().map(ProjectName::as_str).collect();
+                names.join(" ")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn worktrees_follow_the_main_projects_and_lift_their_own() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("git");
+        let web = repo(&root, "web");
+        let old = worktree(&web, &root.join("web-old"));
+        let new = worktree(&web, &root.join("web-new"));
+        for path in [&old, &new, &web] {
+            worked_at(path, 100);
+        }
+        committed_at(&old, 200);
+        worked_at(&repo(&root, "api"), 500);
+        let config = config(&root, &[]);
+        // A commit in a worktree touches only its git directory in `web`.
+        committed_at(&new, 300);
+        assert_eq!(listed(&config), ["api", "web", "web-new", "web-old"]);
+        committed_at(&new, 900);
+        assert_eq!(listed(&config), ["web", "api", "web-new", "web-old"]);
+        assert_eq!(grouped(&config), ["web web-new web-old"]);
+        // Listed or nested, each still resolves to its own folder.
+        assert_eq!(resolve(&config, &name("web-new")).expect("new").path, new);
+    }
+
+    #[test]
+    fn a_worktree_whose_project_is_not_listed_stays_a_project() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("git");
+        // Outside the root, of a bare repository, of one whose name the
+        // phone cannot carry, and of one a configured project shadows.
+        let outside = repo(tmp.path(), "outside");
+        worktree(&outside, &root.join("of-outside"));
+        fs::create_dir_all(root.join("home.git/worktrees/bare")).expect("bare");
+        fs::create_dir_all(root.join("of-bare")).expect("dir");
+        fs::write(
+            root.join("of-bare/.git"),
+            "gitdir: ../home.git/worktrees/bare\n",
+        )
+        .expect(".git");
+        worktree(&repo(&root, "Upper_Case"), &root.join("of-upper"));
+        worktree(&repo(&root, "web"), &root.join("of-shadowed"));
+        let pinned = repo(tmp.path(), "srv/web");
+        let config = config(&root, &[("web", pinned)]);
+        let mut all = listed(&config);
+        all.sort();
+        assert_eq!(
+            all,
+            ["of-bare", "of-outside", "of-shadowed", "of-upper", "web"]
+        );
+        assert_eq!(grouped(&config), Vec::<String>::new());
+    }
+
+    #[test]
+    fn configured_projects_group_by_folder_whatever_their_names() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("git");
+        let garden = repo(tmp.path(), "elsewhere/garden");
+        let tree = worktree(&garden, &tmp.path().join("elsewhere/tree"));
+        worktree(&garden, &root.join("found"));
+        let configured = [("plants", garden), ("pinned", tree.clone())];
+        let grouping = config(&root, &configured);
+        assert_eq!(listed(&grouping)[0], "plants");
+        let [group] = grouped(&grouping).try_into().expect("one group");
+        assert!(group.starts_with("plants "), "{group}");
+        assert!(
+            group.contains("found") && group.contains("pinned"),
+            "{group}"
+        );
+        // On its own, a configured worktree is a main project.
+        let alone = config(&root, &configured[1..]);
+        assert!(listed(&alone).contains(&"pinned".to_owned()));
+        assert_eq!(grouped(&alone), Vec::<String>::new());
+        assert_eq!(resolve(&alone, &name("pinned")).expect("it").path, tree);
     }
 
     /// An executable script at `dir/file` that writes its arguments to

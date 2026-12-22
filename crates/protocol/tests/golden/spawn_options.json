@@ -1,7 +1,14 @@
 [
   {
     "projects": [
-      "passporter"
+      "passporter",
+      "passporter-fix"
+    ],
+    "worktrees": [
+      [
+        "passporter",
+        "passporter-fix"
+      ]
     ],
     "kinds": [
       "claude",
@@ -12,6 +19,7 @@
   },
   {
     "projects": [],
+    "worktrees": [],
     "kinds": [
       "claude"
     ],

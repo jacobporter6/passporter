@@ -673,18 +673,16 @@ fn world(root: &Path) -> std::io::Result<World> {
     let mut world = World {
         agents: Vec::new(),
         workspaces: [PASSPORTER, ACME, WIDGET]
-            .into_iter()
-            .map(|r| {
-                let (n, label) = workspace(r);
-                (format!("w{n}"), label.to_owned())
-            })
-            .collect(),
+            .map(workspace)
+            .map(|(n, label)| (format!("w{n}"), label.to_owned()))
+            .to_vec(),
         projects_dir: root.join("claude-projects"),
         codex_dir: root.join("codex-sessions"),
         spawn_projects: [PASSPORTER, WIDGET, ACME]
             .into_iter()
             .map(|r| (r.to_owned(), root.join("repos").join(r)))
             .collect(),
+        spawn_root: None,
         claude: root.join("fake-claude"),
         heard: format!(" {DICTATED}\n"),
     };

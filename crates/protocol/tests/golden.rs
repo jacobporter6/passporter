@@ -561,13 +561,21 @@ fn golden_spawn_request() {
 fn golden_spawn() {
     let options = vec![
         SpawnOptions {
-            projects: vec![ProjectName::new("passporter").unwrap()],
+            projects: ["passporter", "passporter-fix"]
+                .map(|name| ProjectName::new(name).unwrap())
+                .to_vec(),
+            worktrees: vec![
+                ["passporter", "passporter-fix"]
+                    .map(|name| ProjectName::new(name).unwrap())
+                    .to_vec(),
+            ],
             kinds: SpawnKind::ALL.to_vec(),
             can_create: false,
             templates: Vec::new(),
         },
         SpawnOptions {
             projects: Vec::new(),
+            worktrees: Vec::new(),
             kinds: vec![SpawnKind::Claude],
             can_create: true,
             templates: ProjectTemplate::SCAFFOLDED.to_vec(),
