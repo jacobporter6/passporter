@@ -3481,6 +3481,11 @@ details[open] > .tool-summary::before {
   outline-offset: 2px;
 }
 
+.attach-button:has(input:disabled) {
+  opacity: 0.45;
+  cursor: default;
+}
+
 .attach-slot:empty {
   display: none;
 }

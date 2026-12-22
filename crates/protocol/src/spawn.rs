@@ -30,6 +30,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::attachment::Attachments;
 use crate::error::ValidationError;
 use crate::ids::{AgentId, IdempotencyKey};
 use crate::macros::validated_string;
@@ -239,6 +240,11 @@ pub struct SpawnRequest {
     /// The first prompt, sent once the agent is ready for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<PromptText>,
+    /// Images and files uploaded by the same device
+    /// (`POST /v1/attachments`) to send with the first prompt, which they
+    /// need: without one the request is [`SpawnRefusal::InvalidRequest`].
+    #[serde(default, skip_serializing_if = "Attachments::is_empty")]
+    pub attachments: Attachments,
     /// When the user tapped Start (device clock).
     pub created_at: Timestamp,
 }
@@ -513,6 +519,9 @@ pub enum SpawnRefusal {
     /// A resume named a session that ran outside the allowlisted projects,
     /// and the bridge does not resume those. Permanent.
     OutsideProjects,
+    /// An attachment is not this device's, or no longer stored. Permanent:
+    /// attach it again.
+    UnknownAttachment,
     /// A reason this app predates. Treated as permanent.
     #[serde(other)]
     Other,
@@ -520,7 +529,7 @@ pub enum SpawnRefusal {
 
 impl SpawnRefusal {
     /// Every known reason.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Disabled,
         Self::UnknownProject,
         Self::UnknownKind,
@@ -532,6 +541,7 @@ impl SpawnRefusal {
         Self::UnknownSession,
         Self::SessionLive,
         Self::OutsideProjects,
+        Self::UnknownAttachment,
     ];
 
     /// The reason's wire name, as serde writes it.
@@ -549,6 +559,7 @@ impl SpawnRefusal {
             Self::UnknownSession => "unknown_session",
             Self::SessionLive => "session_live",
             Self::OutsideProjects => "outside_projects",
+            Self::UnknownAttachment => "unknown_attachment",
             Self::Other => "other",
         }
     }

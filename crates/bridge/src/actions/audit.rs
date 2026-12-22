@@ -70,12 +70,25 @@ pub(crate) struct Entry<'a> {
 /// One attachment as audited: what it was, never what it showed.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct AuditAttachment {
+pub(crate) struct AuditAttachment {
     id: String,
     /// A photo's stored type; `None` for a file (whose name is not audited).
     #[serde(skip_serializing_if = "Option::is_none")]
     media_type: Option<&'static str>,
     bytes: u64,
+}
+
+impl From<&Attached> for AuditAttachment {
+    fn from(attached: &Attached) -> Self {
+        Self {
+            id: attached.id.to_string(),
+            media_type: match &attached.content {
+                AttachmentContent::Image { media_type, .. } => Some(media_type.media_type()),
+                AttachmentContent::File { .. } => None,
+            },
+            bytes: attached.bytes,
+        }
+    }
 }
 
 impl<'a> Entry<'a> {
@@ -127,17 +140,7 @@ impl<'a> Entry<'a> {
 
     /// The entry, listing the attachments the prompt carries.
     pub(crate) fn attached(mut self, attached: &[Attached]) -> Self {
-        self.attachments = attached
-            .iter()
-            .map(|a| AuditAttachment {
-                id: a.id.to_string(),
-                media_type: match &a.content {
-                    AttachmentContent::Image { media_type, .. } => Some(media_type.media_type()),
-                    AttachmentContent::File { .. } => None,
-                },
-                bytes: a.bytes,
-            })
-            .collect();
+        self.attachments = attached.iter().map(AuditAttachment::from).collect();
         self
     }
 }

@@ -528,6 +528,7 @@ fn golden_spawn_request() {
             kind: SpawnKind::Claude,
             name: Some(SessionName::new("Flaky stream test").unwrap()),
             prompt: Some(PromptText::new("Fix the flaky stream test").unwrap()),
+            attachments: Attachments::default(),
             created_at: T0,
         },
         SpawnRequest {
@@ -536,6 +537,16 @@ fn golden_spawn_request() {
             kind: SpawnKind::Codex,
             name: None,
             prompt: None,
+            attachments: Attachments::default(),
+            created_at: T0,
+        },
+        SpawnRequest {
+            idempotency_key: IdempotencyKey::new(KEY).unwrap(),
+            project: ProjectName::new("web-2").unwrap(),
+            kind: SpawnKind::Claude,
+            name: None,
+            prompt: Some(PromptText::new("Build this").unwrap()),
+            attachments: Attachments::new(vec![AttachmentId::new(KEY).unwrap()]).unwrap(),
             created_at: T0,
         },
     ];

@@ -8,6 +8,7 @@ sources:
   - crates/bridge/src/spawn/end/mod.rs
   - crates/bridge/src/spawn/mod.rs
   - crates/bridge/src/spawn/projects.rs
+  - crates/bridge/src/attachments/mod.rs
   - crates/bridge/src/config.rs
 ---
 
@@ -26,7 +27,10 @@ bridge config has a `[spawn]` table.
    `-`) and makes an empty git repository by that name in the projects
    folder, then picks it.
 3. Optionally give the session a **Name** (up to 40 characters, one line,
-   say "fix login bug") and type or dictate a first prompt.
+   say "fix login bug") and type or dictate a first prompt. The paperclip
+   attaches a photo or file to it, as in an agent's composer; Start waits
+   for the upload. With an attachment and no words, the prompt asks the
+   agent to look at it.
 4. **Start.** Once the agent appears in the live list, the app opens it.
 
 The name labels the agent's tab in herdr, and the phone lists the agent
@@ -38,7 +42,7 @@ status change or within half a minute; renaming it on the phone
 If the agent asks something before it is ready (Claude's folder-trust
 dialog, say), the first prompt is not sent and the phone says so. Trust the
 project folders in Claude once, on the dev machine, to skip that dialog. The
-first prompt is kept in the new agent's composer: answer the dialog, then send
+first prompt, with its attachment, is kept in the new agent's composer: answer the dialog, then send
 it. A prompt whose delivery was uncertain is kept too; check the agent before
 sending it again.
 
@@ -90,7 +94,7 @@ sequenceDiagram
   participant P as Phone
   participant B as Bridge
   participant H as herdr
-  P->>B: POST /v1/agents {project name, kind, name?, prompt?, request id}
+  P->>B: POST /v1/agents {project name, kind, name?, prompt?, attachments?, request id}
   Note over B: project allowlisted?<br/>kind allowed? rate limit
   Note over B: audit log: spawn
   B->>H: new unfocused tab in the spawn workspace,<br/>labelled with the name (else the project),<br/>shell in the project folder
@@ -105,6 +109,9 @@ sequenceDiagram
   session name only ever becomes a tab label, and has no control or hidden
   characters. A new
   project, likewise, is only a name: the bridge picks the folder.
+- An attachment is uploaded first (`POST /v1/attachments`) and named by its
+  id. The bridge takes only the same device's own, still stored, and points
+  the agent at the file in the first prompt, as for any message.
 - Claude starts in its normal permission mode, never with permission
   checks bypassed.
 - Each device may start 6 agents per 10 minutes. Every spawn is in the audit

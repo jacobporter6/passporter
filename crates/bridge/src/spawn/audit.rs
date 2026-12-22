@@ -13,7 +13,8 @@ use protocol::{
 };
 use serde::Serialize;
 
-use crate::actions::audit::{Phase, excerpt};
+use crate::actions::audit::{AuditAttachment, Phase, excerpt};
+use crate::attachments::Attached;
 
 /// One audit line for a spawn.
 #[derive(Debug, Serialize)]
@@ -34,6 +35,9 @@ pub(crate) struct SpawnEntry<'a> {
     /// Excerpt of the first prompt.
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt: Option<String>,
+    /// The attachments the first prompt carries, for `execute` lines.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<AuditAttachment>,
     /// The past session started again, for a resume.
     #[serde(skip_serializing_if = "Option::is_none")]
     resume: Option<&'a str>,
@@ -64,6 +68,7 @@ impl<'a> SpawnEntry<'a> {
             created_at: request.created_at,
             name: request.name.as_ref().map(protocol::SessionName::as_str),
             prompt: request.prompt.as_ref().map(|p| excerpt(p.as_str())),
+            attachments: Vec::new(),
             resume: None,
             agent_id: spawned(result),
             outcome: result.map(outcome),
@@ -91,10 +96,17 @@ impl<'a> SpawnEntry<'a> {
             created_at: request.created_at,
             name: None,
             prompt: None,
+            attachments: Vec::new(),
             resume: Some(request.session.id.as_str()),
             agent_id: spawned(result),
             outcome: result.map(outcome),
         }
+    }
+
+    /// The line, listing the attachments the first prompt carries.
+    pub(crate) fn attached(mut self, attached: &[Attached]) -> Self {
+        self.attachments = attached.iter().map(AuditAttachment::from).collect();
+        self
     }
 }
 

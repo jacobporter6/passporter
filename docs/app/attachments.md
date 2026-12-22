@@ -41,6 +41,10 @@ sequenceDiagram
    [outbox](replies.md#the-outbox) like any other, naming the attachment by
    id, so a dead zone after the upload costs nothing.
 
+The first prompt of a [new agent](new-agents.md) takes an attachment the
+same way: the paperclip is beside the prompt in the **New agent** sheet, and
+Start waits for the upload.
+
 One attachment per message from the composer (the API takes up to four).
 A photo this phone's browser can't decode (HEIC on some phones) goes as a
 file, unshrunk.

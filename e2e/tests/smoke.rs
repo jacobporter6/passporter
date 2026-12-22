@@ -686,15 +686,11 @@ async fn app_dictation(page: &Page<'_>, bridge: &Bridge) {
 /// What the photo scenario types with its picture.
 const PHOTO_PROMPT: &str = "What is on this board?";
 
-/// A photo from the composer: a picture drawn in the page is handed to
-/// the attach button's file input (as the phone's picker would), its
-/// preview shows it uploading and then attached while Send waits, and
-/// Send delivers a line naming the stored file, a JPEG in the bridge's
-/// private attachments dir, then the typed words.
-async fn photo(page: &Page<'_>, bridge: &Bridge, herdr: &FakeHerdr, state_dir: &Path) {
-    type_draft(page, PHOTO_PROMPT).await;
+/// Hands the attach button in `composer` a picture drawn in the page, as
+/// the phone's picker would.
+async fn pick_photo(page: &Page<'_>, composer: &str) {
     page.eval(
-        "new Promise((ok) => {
+        &"new Promise((ok) => {
             const canvas = document.createElement('canvas');
             canvas.width = 3000;
             canvas.height = 2000;
@@ -704,17 +700,28 @@ async fn photo(page: &Page<'_>, bridge: &Bridge, herdr: &FakeHerdr, state_dir: &
             g.fillStyle = '#ffd54f';
             g.fillRect(400, 300, 900, 600);
             canvas.toBlob((blob) => {
-                const input = document.querySelector('.attach-button input[type=file]');
+                const input = document.querySelector('COMPOSER .attach-button input[type=file]');
                 const files = new DataTransfer();
                 files.items.add(new File([blob], 'board.png', { type: 'image/png' }));
                 input.files = files.files;
                 input.dispatchEvent(new Event('change', { bubbles: true }));
                 ok(true);
             }, 'image/png');
-        })",
+        })"
+        .replace("COMPOSER", composer),
     )
     .await
     .expect("picks a photo");
+}
+
+/// A photo from the composer: a picture drawn in the page is handed to
+/// the attach button's file input (as the phone's picker would), its
+/// preview shows it uploading and then attached while Send waits, and
+/// Send delivers a line naming the stored file, a JPEG in the bridge's
+/// private attachments dir, then the typed words.
+async fn photo(page: &Page<'_>, bridge: &Bridge, herdr: &FakeHerdr, state_dir: &Path) {
+    type_draft(page, PHOTO_PROMPT).await;
+    pick_photo(page, ".composer").await;
     expect(
         page,
         bridge,
@@ -971,7 +978,45 @@ async fn phone_secure() {
     rig.assert_no_problems();
 }
 
-/// A startup dialog must keep the first prompt through the extras module,
+/// Attaches a photo in the "New agent" sheet: its thumbnail shows, and
+/// Start waits for the upload.
+async fn photo_on_sheet(page: &Page<'_>, bridge: &Bridge) {
+    pick_photo(page, ".new-agent-sheet").await;
+    expect(
+        page,
+        bridge,
+        &format!(
+            "{} && !!document.querySelector('.new-agent-sheet .attach-preview canvas') \
+             && !document.querySelector('.new-agent-start').disabled",
+            visible(".new-agent-sheet .attach-status", "Photo attached", true)
+        ),
+        "the photo is on the sheet",
+    )
+    .await;
+    fits_narrow(page, bridge, "new agent sheet with a photo").await;
+}
+
+/// Goes back to the agent list and opens the agent in `pane` again, from
+/// the Done tab.
+async fn leave_and_reopen(page: &Page<'_>, bridge: &Bridge, agent_pane: &str) {
+    click(page, ".agent-header .back-link").await;
+    expect(page, bridge, "location.pathname === '/'", "back to agents").await;
+    click(page, "#tab-done").await;
+    expect(
+        page,
+        bridge,
+        &format!("!!document.querySelector('a[href^=\"/agent/{agent_pane}\"]')"),
+        "ready agent is on the Done tab",
+    )
+    .await;
+    page.eval(&format!(
+        "document.querySelector('a[href^=\"/agent/{agent_pane}\"]').click()"
+    ))
+    .await
+    .expect("reopen agent");
+}
+
+/// A startup dialog must keep the first prompt and its photo through the extras module,
 /// opening the agent, and leaving and returning before explicitly sending.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Chromium and a web build: run `just e2e`"]
@@ -991,6 +1036,7 @@ async fn phone_startup_trust_keeps_the_prompt() {
     page.insert_text(NEW_AGENT_PROMPT)
         .await
         .expect("types first prompt");
+    photo_on_sheet(&page, bridge).await;
     click(&page, ".new-agent-start").await;
     expect(
         &page,
@@ -1007,6 +1053,7 @@ async fn phone_startup_trust_keeps_the_prompt() {
         rig.herdr.prompted().is_empty(),
         "no prompt typed into a trust dialog"
     );
+    let kept_photo = visible(".reply .attach-status", "Photo attached", true);
     // Answering the trust dialog makes the agent ready for its prompt.
     rig.herdr.set_status(&agent.pane, Status::Idle);
     expect(
@@ -1019,25 +1066,14 @@ async fn phone_startup_trust_keeps_the_prompt() {
         "the original prompt is in the composer after trust",
     )
     .await;
-    click(&page, ".agent-header .back-link").await;
-    expect(&page, bridge, "location.pathname === '/'", "back to agents").await;
-    click(&page, "#tab-done").await;
     expect(
         &page,
         bridge,
-        &format!(
-            "!!document.querySelector('a[href^=\"/agent/{}\"]')",
-            agent.pane
-        ),
-        "ready agent is on the Done tab",
+        &kept_photo,
+        "the photo is in the composer too",
     )
     .await;
-    page.eval(&format!(
-        "document.querySelector('a[href^=\"/agent/{}\"]').click()",
-        agent.pane
-    ))
-    .await
-    .expect("reopen agent");
+    leave_and_reopen(&page, bridge, &agent.pane).await;
     expect(
         &page,
         bridge,
@@ -1046,6 +1082,13 @@ async fn phone_startup_trust_keeps_the_prompt() {
             js(NEW_AGENT_PROMPT)
         ),
         "the prompt survives leaving the agent",
+    )
+    .await;
+    expect(
+        &page,
+        bridge,
+        &kept_photo,
+        "the photo survives leaving the agent",
     )
     .await;
     assert!(
@@ -1057,7 +1100,16 @@ async fn phone_startup_trust_keeps_the_prompt() {
         rig.herdr.prompted().len() == 1
     })
     .await;
-    assert_eq!(rig.herdr.prompted()[0].text, NEW_AGENT_PROMPT);
+    let sent = rig.herdr.prompted()[0].text.clone();
+    let path = attached_path(&sent, "Attached image: ", NEW_AGENT_PROMPT);
+    assert!(path.is_file(), "names the stored photo: {sent}");
+    expect(
+        &page,
+        bridge,
+        "!document.querySelector('.attach-preview')",
+        "the sent photo leaves the composer",
+    )
+    .await;
     rig.assert_no_problems();
 }
 
@@ -1327,5 +1379,89 @@ async fn phone_renames_an_agent() {
     click(&page, ".agent-header .back-link").await;
     expect(&page, bridge, "location.pathname === '/'", "back to agents").await;
     segment_lists(&page, bridge, "working", RENAMED).await;
+    rig.assert_no_problems();
+}
+
+/// The file the new agent is started with.
+const NEW_AGENT_FILE: &str = "sketch.txt";
+
+/// A new agent takes an attachment as a message in a thread does: a file
+/// picked in the sheet shows its name, can be removed and picked again, and
+/// is named in the first prompt, which says to look at it when nothing is
+/// typed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chromium and a web build: run `just e2e`"]
+async fn phone_starts_an_agent_with_a_file() {
+    let Some(rig) = Rig::start(RigSpec::default()).await else {
+        return;
+    };
+    let page = rig.page().await;
+    let bridge = &rig.bridge;
+    connect(&page, bridge).await;
+    click(&page, ".new-agent-button").await;
+    expect(
+        &page,
+        bridge,
+        "!!document.querySelector('#new-agent-prompt') && !document.querySelector('.new-agent-start').disabled",
+        "new agent form loaded",
+    )
+    .await;
+    let attached = visible(
+        ".new-agent-sheet .attach-status",
+        &format!("{NEW_AGENT_FILE} attached"),
+        true,
+    );
+    let pick = format!(
+        "(() => {{
+            const input = document.querySelector('.new-agent-sheet .attach-button input[type=file]');
+            const files = new DataTransfer();
+            files.items.add(new File(['a box'], {}, {{ type: 'text/plain' }}));
+            input.files = files.files;
+            input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            return true;
+        }})()",
+        js(NEW_AGENT_FILE)
+    );
+    page.eval(&pick).await.expect("picks a file");
+    expect(&page, bridge, &attached, "the file uploads").await;
+    page.eval("document.querySelector('.new-agent-sheet .attach-preview button').click()")
+        .await
+        .expect("removes it");
+    expect(
+        &page,
+        bridge,
+        "!document.querySelector('.attach-preview') && !document.querySelector('.new-agent-start').disabled",
+        "the file is off the sheet",
+    )
+    .await;
+    page.eval(&pick).await.expect("picks it again");
+    expect(&page, bridge, &attached, "the file uploads again").await;
+    click(&page, ".new-agent-start").await;
+    expect(
+        &page,
+        bridge,
+        "location.pathname.startsWith('/agent/') && !document.querySelector('.new-agent-sheet')",
+        "the new agent opens",
+    )
+    .await;
+    until(bridge, "the first prompt reaches the new agent", || {
+        rig.herdr.prompted().len() == 1
+    })
+    .await;
+    let sent = rig.herdr.prompted()[0].text.clone();
+    let path = attached_path(
+        &sent,
+        "Attached file: ",
+        "Please look at the attached file.",
+    );
+    assert!(path.to_string_lossy().ends_with(NEW_AGENT_FILE), "{sent}");
+    assert_eq!(std::fs::read(&path).expect("the stored file"), b"a box");
+    expect(
+        &page,
+        bridge,
+        "!document.querySelector('.attach-preview')",
+        "nothing is left in the composer",
+    )
+    .await;
     rig.assert_no_problems();
 }

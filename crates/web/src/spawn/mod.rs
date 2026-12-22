@@ -3,7 +3,8 @@
 //! A `+` beside the triage segments, in thumb reach, opens a bottom sheet:
 //! pick a project from the bridge's allowlist (`GET /v1/projects`), the
 //! agent kind, and optionally a first prompt, typed or dictated with the
-//! same dictation as the composer. Start sends one request; once the
+//! same dictation as the composer, with a photo or file attached as there
+//! ([`crate::attach`]). Start sends one request; once the
 //! bridge answers with the new agent and the live list shows it, the app
 //! opens it. The phone never sends a path or a flag: only a project name
 //! and a kind the bridge offered.
@@ -93,15 +94,23 @@ thread_local! {
     static DICTATION: RefCell<Option<SheetDictation>> = const { RefCell::new(None) };
 }
 
-/// Keeps an unsent first prompt before opening the new agent, once the
+/// Keeps an unsent first prompt and its attachment before opening the new agent, once the
 /// live list shows it (never waiting long). Toasts its note and closes the sheet.
 pub(crate) async fn open_agent(app: AppState, live: Live, nav: Nav, opened: sheet::Opened) {
-    let sheet::Opened { agent, note, draft } = opened;
+    let sheet::Opened {
+        agent,
+        note,
+        draft,
+        attachment,
+    } = opened;
     if let Some(draft) = draft {
         live.set_draft(
             &agent,
             append_transcript(&live.draft(&agent), draft.as_str()),
         );
+    }
+    if let Some(attachment) = attachment {
+        live.keep_attachment(&agent, attachment);
     }
     // The bridge waits for its own list first, so the stream usually has
     // the agent already.

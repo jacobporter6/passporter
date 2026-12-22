@@ -21,12 +21,12 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 crate="$here/.."
 dist="${1:-$crate/dist}"
-wasm_budget="${WASM_BUDGET:-442368}" # 432 KiB: the main app, with the read-only view of past sessions, Rename and the find in a chat
+wasm_budget="${WASM_BUDGET:-445440}" # 435 KiB: the main app, with the read-only view of past sessions, Rename, the find in a chat and an unsent first prompt's attachment
 js_budget="${JS_BUDGET:-20480}"      # 20 KiB
 notice_budget="${NOTICE_BUDGET:-81920}" # 80 KiB
 voice_budget="${VOICE_BUDGET:-114688}"  # 112 KiB: queue + the app's native recorder layer
 pair_budget="${PAIR_BUDGET:-122880}"    # 120 KiB: its own Leptos runtime
-extras_budget="${EXTRAS_BUDGET:-205824}" # 201 KiB: its own Leptos runtime, the search of past sessions and resume, a new session's name, the rename field, the find bar
+extras_budget="${EXTRAS_BUDGET:-214016}" # 209 KiB: its own Leptos runtime, the search of past sessions and resume, a new session's name, the rename field, the find bar, a new agent's attachment
 terminal_budget="${TERMINAL_BUDGET:-106496}" # 104 KiB: its own Leptos runtime
 
 fail=0
