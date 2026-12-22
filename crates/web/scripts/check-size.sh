@@ -26,7 +26,7 @@ js_budget="${JS_BUDGET:-20480}"      # 20 KiB
 notice_budget="${NOTICE_BUDGET:-81920}" # 80 KiB
 voice_budget="${VOICE_BUDGET:-114688}"  # 112 KiB: queue + the app's native recorder layer
 pair_budget="${PAIR_BUDGET:-122880}"    # 120 KiB: its own Leptos runtime
-extras_budget="${EXTRAS_BUDGET:-205824}" # 201 KiB: its own Leptos runtime, the search of past sessions and resume, a new session's name, the rename field, the find bar
+extras_budget="${EXTRAS_BUDGET:-215040}" # 210 KiB: its own Leptos runtime, the search of past sessions and resume, a new session's name, the rename field, the find bar, worktrees nested under their project
 terminal_budget="${TERMINAL_BUDGET:-106496}" # 104 KiB: its own Leptos runtime
 
 fail=0

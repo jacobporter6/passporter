@@ -199,6 +199,52 @@ const CODEX_CWD: &str = "/work/codex-probe";
 const CODEX_SCREEN: &str =
     include_str!("../../crates/bridge/src/pending/fixtures/codex_0_166_command_approval.txt");
 
+/// The projects without worktrees in [`World::worktrees`], oldest first.
+pub const SINGLES: [&str; 5] = ["anvil", "bellows", "crucible", "forge", "loom"];
+/// The project with many worktrees in [`World::worktrees`]: `orchard-01`
+/// and so on, [`ORCHARD_TREES`] of them.
+pub const ORCHARD: &str = "orchard";
+/// How many worktrees [`ORCHARD`] has: more than fit on the phone at once.
+pub const ORCHARD_TREES: usize = 30;
+/// The worktree of [`ORCHARD`] last worked in.
+pub const ORCHARD_LATEST: &str = "orchard-07";
+/// The project with one worktree in [`World::worktrees`].
+pub const KILN: &str = "kiln";
+/// The worktree of [`KILN`].
+pub const KILN_TREE: &str = "kiln-glaze";
+
+/// An empty commit, by nobody in particular.
+const COMMIT: [&str; 10] = [
+    "-c",
+    "user.name=e2e",
+    "-c",
+    "user.email=e2e@example.com",
+    "-c",
+    "commit.gpgsign=false",
+    "commit",
+    "--quiet",
+    "--allow-empty",
+    "--message=work",
+];
+
+/// Runs `git args` in `folder`, whatever repository the tests run in.
+fn git(folder: &Path, args: &[&str]) -> std::io::Result<()> {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(folder)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(std::io::Error::other(format!(
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    )))
+}
+
 /// The fixture world under one scratch directory: repos (agent cwds), a
 /// Claude projects dir and a Codex sessions dir with their transcripts.
 #[derive(Debug)]
@@ -214,6 +260,9 @@ pub struct World {
     /// The projects the phone may start new agents in: name and folder.
     /// The rig's runbook runs in the first.
     pub spawn_projects: Vec<(String, PathBuf)>,
+    /// The folder whose git repositories it may start them in too
+    /// (`[spawn] projects_root`).
+    pub spawn_root: Option<PathBuf>,
     /// The fake `claude` executable to give the bridge.
     pub claude: PathBuf,
     /// What the fake `whisper-server` hears in every clip, in its wire
@@ -237,6 +286,7 @@ impl World {
             projects_dir: root.join("claude-projects"),
             codex_dir: root.join("codex-sessions"),
             spawn_projects: vec![(SPAWN_PROJECT.to_owned(), repos.join(SPAWN_PROJECT))],
+            spawn_root: None,
             claude: root.join("fake-claude"),
             heard: WHISPER_TEXT.to_owned(),
         };
@@ -414,6 +464,36 @@ impl World {
             .open(world.transcript_file(&past))?
             .set_modified(SystemTime::now() - Duration::from_hours(24))?;
         world.agents.push(long);
+        Ok(world)
+    }
+
+    /// The everyday world plus a projects root of real git repositories:
+    /// [`SINGLES`], older than [`ORCHARD`] with its [`ORCHARD_TREES`] linked
+    /// worktrees and [`KILN`] with one, [`KILN_TREE`]. The latest work is a
+    /// commit in [`ORCHARD_LATEST`], so its project comes first. `kiln` and
+    /// `orchard` are the only projects with worktrees.
+    pub fn worktrees(root: &Path) -> std::io::Result<Self> {
+        let mut world = Self::create(root)?;
+        let git_root = root.join("git");
+        for name in SINGLES.into_iter().chain([KILN, ORCHARD]) {
+            let repo = git_root.join(name);
+            std::fs::create_dir_all(&repo)?;
+            git(&repo, &["init", "--quiet"])?;
+            git(&repo, &COMMIT)?;
+        }
+        git(
+            &git_root.join(KILN),
+            &["worktree", "add", "--quiet", &format!("../{KILN_TREE}")],
+        )?;
+        for n in 1..=ORCHARD_TREES {
+            let path = format!("../{ORCHARD}-{n:02}");
+            git(
+                &git_root.join(ORCHARD),
+                &["worktree", "add", "--quiet", &path],
+            )?;
+        }
+        git(&git_root.join(ORCHARD_LATEST), &COMMIT)?;
+        world.spawn_root = Some(git_root);
         Ok(world)
     }
 

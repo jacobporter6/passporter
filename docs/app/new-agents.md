@@ -20,7 +20,9 @@ bridge config has a `[spawn]` table.
 
 ## Using it
 
-1. Tap `+`. A sheet lists the projects the bridge offers, by name.
+1. Tap `+`. A sheet lists the projects the bridge offers, by name, the
+   most recently worked on first ([worktrees](#worktrees) are under their
+   project).
 2. Pick a project and the agent kind (Claude or Codex). If the bridge
    allows it, **New project…** takes a name (lowercase letters, digits and
    `-`) and makes an empty git repository by that name in the projects
@@ -81,6 +83,25 @@ answer. Every rename is in the audit log before the tab is relabelled.
 Agents you started yourself show no pencil: their title is their herdr
 name or terminal title, not their tab, and their tabs are yours. Rename
 those in herdr.
+
+## Worktrees
+
+A linked git worktree in the projects folder is not listed as a project of
+its own: it belongs to its repository, whose chip says how many it has.
+
+- **Tap** the project: picks the main repository.
+- **Hold** it: its worktrees open under it, most recently worked on first.
+  Letting go does nothing more, so you can scroll through them; tap one to
+  pick it. The count beside the name opens and closes them too, with a
+  single tap (or by keyboard or screen reader).
+- **Tap the project again** while they show: hides them. It picks nothing: a
+  worktree you had picked stays picked, and stays in sight.
+
+Work in a worktree counts as work on its project, so it moves the project up
+the list. A worktree whose repository the bridge does not offer (it is
+elsewhere, or bare) is listed as a project. Only worktrees directly in the
+projects folder, or named in the config, are offered: not those inside a
+repository, such as `.claude/worktrees/`.
 
 ## What happens on the dev machine
 

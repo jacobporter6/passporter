@@ -262,26 +262,87 @@ pub fn next(outcome: Result<SpawnResult, ApiError>, prompt: Option<PromptText>) 
     }
 }
 
+/// A project the sheet lists, with its worktrees nested under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Project {
+    /// The main repository's name (or a worktree's whose repository the
+    /// bridge does not list).
+    pub name: ProjectName,
+    /// Its worktrees, most recently worked on first.
+    pub worktrees: Vec<ProjectName>,
+}
+
+impl Project {
+    /// A project without worktrees.
+    #[must_use]
+    pub const fn new(name: ProjectName) -> Self {
+        Self {
+            name,
+            worktrees: Vec::new(),
+        }
+    }
+
+    /// Whether `name` is this project or one of its worktrees.
+    #[must_use]
+    pub fn has(&self, name: &ProjectName) -> bool {
+        &self.name == name || self.worktrees.contains(name)
+    }
+
+    /// The worktrees to show under it: all when `open`, else only the
+    /// picked one, if any (what Start would send must stay in sight).
+    #[must_use]
+    pub fn shown_worktrees(&self, picked: Option<&ProjectName>, open: bool) -> Vec<ProjectName> {
+        self.worktrees
+            .iter()
+            .filter(|name| open || picked == Some(name))
+            .cloned()
+            .collect()
+    }
+}
+
+/// The bridge's projects, in its order (main projects first), each
+/// worktree under its main project. A name no listed project claims is a
+/// project of its own, so everything the bridge offers can be picked.
+#[must_use]
+pub fn grouped(options: &SpawnOptions) -> Vec<Project> {
+    let mut listed: Vec<Project> = Vec::new();
+    for name in &options.projects {
+        if listed.iter().any(|project| project.has(name)) {
+            continue;
+        }
+        let group = options.worktrees.iter().find(|g| g.first() == Some(name));
+        listed.push(Project {
+            name: name.clone(),
+            worktrees: group.map(|g| g[1..].to_vec()).unwrap_or_default(),
+        });
+    }
+    listed
+}
+
 /// How many projects the sheet lists before "More": the bridge sends them
 /// most recently worked on first, so these are the likely picks.
 pub const SHORT_LIST: usize = 5;
 
 /// The projects to list as chips, and how many "More" would add. Folded,
-/// the first [`SHORT_LIST`], plus the picked one if it is further down (a
-/// reopened sheet's pending request must still show what it sends).
+/// the first [`SHORT_LIST`], plus the picked one (or the one whose worktree
+/// is picked) if it is further down: a reopened sheet's pending request
+/// must still show what it sends.
 #[must_use]
 pub fn shown_projects(
-    all: &[ProjectName],
+    all: &[Project],
     picked: Option<&ProjectName>,
     expanded: bool,
-) -> (Vec<ProjectName>, usize) {
+) -> (Vec<Project>, usize) {
     if expanded || all.len() <= SHORT_LIST {
         return (all.to_vec(), 0);
     }
-    let mut shown = all[..SHORT_LIST].to_vec();
-    if let Some(picked) = picked.filter(|p| !shown.contains(p) && all.contains(p)) {
-        shown.push(picked.clone());
-    }
+    let (first, rest) = all.split_at(SHORT_LIST);
+    let mut shown = first.to_vec();
+    shown.extend(
+        rest.iter()
+            .find(|project| picked.is_some_and(|name| project.has(name)))
+            .cloned(),
+    );
     let hidden = all.len() - shown.len();
     (shown, hidden)
 }
@@ -373,6 +434,7 @@ mod tests {
     fn options(projects: &[&str], kinds: &[SpawnKind]) -> SpawnOptions {
         SpawnOptions {
             projects: projects.iter().map(|p| name(p)).collect(),
+            worktrees: Vec::new(),
             kinds: kinds.to_vec(),
             can_create: false,
             templates: Vec::new(),
@@ -381,20 +443,75 @@ mod tests {
 
     #[test]
     fn the_short_list_is_the_first_five_plus_whatever_is_picked() {
-        let few: Vec<ProjectName> = ["a", "b", "c"].map(name).to_vec();
+        let project = |s| Project::new(name(s));
+        let few = ["a", "b", "c"].map(project).to_vec();
         assert_eq!(shown_projects(&few, None, false), (few.clone(), 0));
-        let many: Vec<ProjectName> = ["a", "b", "c", "d", "e", "f", "g", "h"].map(name).to_vec();
+        let mut many = ["a", "b", "c", "d", "e", "f", "g", "h"]
+            .map(project)
+            .to_vec();
         let (shown, hidden) = shown_projects(&many, None, false);
         assert_eq!(shown, many[..SHORT_LIST]);
         assert_eq!(hidden, 3);
         // Picked further down: listed too, one fewer behind "More".
         let (shown, hidden) = shown_projects(&many, Some(&name("g")), false);
-        assert_eq!(shown.last(), Some(&name("g")));
+        assert_eq!(shown.last(), Some(&project("g")));
         assert_eq!((shown.len(), hidden), (SHORT_LIST + 1, 2));
         // Picked among the five, or not listed at all: nothing extra.
         assert_eq!(shown_projects(&many, Some(&name("b")), false).1, 3);
         assert_eq!(shown_projects(&many, Some(&name("zz")), false).1, 3);
         assert_eq!(shown_projects(&many, None, true), (many.clone(), 0));
+        // A picked worktree brings its project along.
+        many[6].worktrees = vec![name("g-fix")];
+        let (shown, hidden) = shown_projects(&many, Some(&name("g-fix")), false);
+        assert_eq!(shown.last(), Some(&many[6]));
+        assert_eq!(hidden, 2);
+    }
+
+    #[test]
+    fn worktrees_are_nested_under_their_project_in_the_bridges_order() {
+        let mut listed = options(&["web", "api", "web-new", "tree", "web-old"], &[]);
+        let flat = grouped(&listed);
+        assert_eq!(flat.len(), 5, "an older bridge groups nothing");
+        assert!(flat.iter().all(|p| p.worktrees.is_empty()));
+        let group = |names: &[&str]| names.iter().map(|n| name(n)).collect::<Vec<_>>();
+        listed.worktrees = vec![
+            group(&["web", "web-new", "web-old"]),
+            group(&["not-listed", "tree"]),
+        ];
+        let web = Project {
+            name: name("web"),
+            worktrees: vec![name("web-new"), name("web-old")],
+        };
+        let all = grouped(&listed);
+        assert_eq!(
+            all,
+            [
+                web.clone(),
+                Project::new(name("api")),
+                Project::new(name("tree")),
+            ]
+        );
+        assert!(web.has(&name("web")) && web.has(&name("web-old")) && !web.has(&name("api")));
+        // Nothing the bridge offers gets lost, whatever it says.
+        listed.worktrees = vec![group(&["web", "api"]), group(&["api", "web"]), Vec::new()];
+        let all = grouped(&listed);
+        assert!(listed.projects.iter().all(|n| all.iter().any(|p| p.has(n))));
+    }
+
+    #[test]
+    fn a_closed_project_still_shows_its_picked_worktree() {
+        let web = Project {
+            name: name("web"),
+            worktrees: vec![name("web-new"), name("web-old")],
+        };
+        assert_eq!(web.shown_worktrees(None, false), []);
+        assert_eq!(web.shown_worktrees(Some(&name("web")), false), []);
+        let old = name("web-old");
+        assert_eq!(
+            web.shown_worktrees(Some(&old), false),
+            core::slice::from_ref(&old)
+        );
+        assert_eq!(web.shown_worktrees(Some(&old), true), web.worktrees);
     }
 
     #[test]

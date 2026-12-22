@@ -10,10 +10,12 @@
 //!
 //! - [`sheet`]: what is picked, the request, retries with the same key,
 //!   and what each answer means (host-tested).
+//! - [`hold`]: a press and hold on a project, for its worktrees (host-tested).
 //! - [`view`](mod@view): the sheet, drawn by the extras module ([`crate::extras`]).
 //! - this module: the button, and the page's part of the sheet: opening
 //!   the new agent and the prompt's dictation.
 
+pub mod hold;
 pub mod sheet;
 pub mod view;
 

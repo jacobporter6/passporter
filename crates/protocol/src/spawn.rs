@@ -253,9 +253,20 @@ pub struct SpawnRequest {
 #[serde(rename_all = "camelCase", from = "SpawnOptionsWire")]
 pub struct SpawnOptions {
     /// The allowlisted projects (the configured ones and the repositories
-    /// found under the projects root), most recently worked on first.
+    /// found under the projects root): main projects, then the worktrees
+    /// of listed ones, each part most recently worked on first (an app that
+    /// predates [`Self::worktrees`] shows them flat, in this order).
     /// Empty when the bridge has no `[spawn]` table: starting agents is off.
     pub projects: Vec<ProjectName>,
+    /// Which of [`Self::projects`] are linked git worktrees of another:
+    /// one list per main project that has any, its own name and then its
+    /// worktrees', most recently worked on first (`["web", "web-fix"]`).
+    /// Empty from a bridge that predates it.
+    ///
+    /// Plain lists rather than a map or a struct each: they parse with
+    /// next to no code of their own (the app's WASM size budget).
+    #[serde(default)]
+    pub worktrees: Vec<Vec<ProjectName>>,
     /// The kinds the bridge allows, in display order.
     pub kinds: Vec<SpawnKind>,
     /// Whether this device may make a new project (`POST /v1/projects`).
@@ -275,6 +286,8 @@ struct SpawnOptionsWire {
     #[serde(default)]
     projects: Vec<String>,
     #[serde(default)]
+    worktrees: Vec<Vec<String>>,
+    #[serde(default)]
     kinds: Vec<String>,
     #[serde(default)]
     can_create: bool,
@@ -282,13 +295,28 @@ struct SpawnOptionsWire {
     templates: Vec<String>,
 }
 
+/// The project names among `names`, skipping any this app cannot parse.
+fn project_names(names: Vec<String>) -> Vec<ProjectName> {
+    names
+        .into_iter()
+        .filter_map(|name| ProjectName::new(name).ok())
+        .collect()
+}
+
 impl From<SpawnOptionsWire> for SpawnOptions {
     fn from(wire: SpawnOptionsWire) -> Self {
         Self {
-            projects: wire
-                .projects
+            projects: project_names(wire.projects),
+            worktrees: wire
+                .worktrees
                 .into_iter()
-                .filter_map(|name| ProjectName::new(name).ok())
+                // Without a readable main project, the rest belong to none.
+                .filter(|group| {
+                    group
+                        .first()
+                        .is_some_and(|main| ProjectName::new(main.as_str()).is_ok())
+                })
+                .map(project_names)
                 .collect(),
             kinds: wire
                 .kinds
@@ -680,6 +708,14 @@ mod tests {
         assert_eq!(options.kinds, [SpawnKind::Codex]);
         assert!(!options.can_create, "off unless the bridge says so");
         assert_eq!(options.templates, []);
+        assert!(options.worktrees.is_empty(), "an older bridge");
+        let grouped: SpawnOptions = serde_json::from_str(
+            r#"{"projects":["web","web-fix"],
+                "worktrees":[["web","Bad Name","web-fix"],["/srv","x"],[]]}"#,
+        )
+        .unwrap();
+        let web = |name| ProjectName::new(name).unwrap();
+        assert_eq!(grouped.worktrees, [vec![web("web"), web("web-fix")]],);
         let templated: SpawnOptions = serde_json::from_str(
             r#"{"projects":[],"kinds":[],"canCreate":true,"templates":["python","cobol","empty"]}"#,
         )
