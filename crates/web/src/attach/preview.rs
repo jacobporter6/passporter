@@ -16,7 +16,7 @@ use protocol::AttachmentId;
 use wasm_bindgen::JsCast;
 use web_sys::{File, HtmlCanvasElement, HtmlElement};
 
-use super::state::{Kept, Kind, Outcome, Phase};
+use super::state::{Attachment, Kept, Kind, Outcome, Phase};
 use super::{claims, upload, video};
 use crate::extras::mount::Mounted;
 use crate::ui::icons::{self, Icon};
@@ -93,12 +93,15 @@ pub async fn attach(id: AttachmentId, file: File, slot: HtmlElement, removed: Re
     outcome
 }
 
-/// Draws `kept` in `slot` (after any others) where its upload is, or as on
-/// the bridge if it isn't known here: with an icon, for the picked file is
+/// Draws `kept` in `slot` (after any others) where its upload is, or as it
+/// was kept if it isn't known here: with an icon, for the picked file is
 /// gone. `removed` as for [`attach`].
 pub fn show(kept: Kept, slot: &HtmlElement, removed: Removed) {
-    let phase = phase_of(&kept.id).unwrap_or_else(|| ArcRwSignal::new(Phase::Ready));
-    draw(kept.id, kept.kind, phase, false, slot, removed);
+    let Attachment {
+        id, kind, phase, ..
+    } = kept.into();
+    let phase = phase_of(&id).unwrap_or_else(|| ArcRwSignal::new(phase));
+    draw(id, kind, phase, false, slot, removed);
 }
 
 /// Draws the preview of attachment `id`, a `kind` at `phase`, in `slot`,
@@ -163,6 +166,13 @@ fn abandon(id: &AttachmentId, failed: bool) {
     claims::forget(id);
     let id = id.clone();
     spawn_local(async move { video::discard(&id).await });
+}
+
+/// This device was forgotten, and what it uploaded with it: every upload
+/// stops.
+pub fn forget_all() {
+    claims::clear();
+    JOBS.take();
 }
 
 /// Attachment `id` was sent.

@@ -60,6 +60,13 @@ pub fn mount(root: HtmlElement) -> Mounted {
     )
 }
 
+/// This device was forgotten: so is what it had picked and uploaded.
+pub fn forget() {
+    preview::forget_all();
+    ATTEMPT.take();
+    FORM.with(|form| form.set(Form::default()));
+}
+
 /// What the sheet's Start is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -378,7 +385,10 @@ fn pick(form: RwSignal<Form>, file: &File, slot: HtmlDivElement) -> bool {
 
 /// What the remove button of attachment `id`'s preview does.
 fn removes(id: AttachmentId) -> preview::Removed {
-    Box::new(move || FORM.with(|form| form.update(|f| f.attached.retain(|a| a.id != id))))
+    Box::new(move || {
+        ATTEMPT.with_borrow_mut(|attempt| attempt.removed(&id));
+        FORM.with(|form| form.update(|f| f.attached.retain(|a| a.id != id)));
+    })
 }
 
 /// "New project…": a name and what it starts with, then Create, which

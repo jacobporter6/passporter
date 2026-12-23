@@ -249,6 +249,9 @@ pub struct Kept {
     pub id: AttachmentId,
     /// What it is.
     pub kind: Kind,
+    /// Why its upload failed, if it did.
+    #[serde(default)]
+    pub failed: Option<String>,
 }
 
 impl Kept {
@@ -264,6 +267,7 @@ impl From<&Attachment> for Kept {
         Self {
             id: attached.id.clone(),
             kind: attached.kind.clone(),
+            failed: attached.failure().map(str::to_owned),
         }
     }
 }
@@ -273,7 +277,7 @@ impl From<Kept> for Attachment {
         Self {
             id: kept.id,
             kind: kept.kind,
-            phase: Phase::Ready,
+            phase: kept.failed.map_or(Phase::Ready, Phase::Failed),
             said: None,
         }
     }
@@ -539,6 +543,13 @@ mod tests {
             let back: Kept = serde_json::from_str(&json).unwrap();
             assert_eq!(Attachment::from(back), attached);
         }
+    }
+
+    #[test]
+    fn a_failed_one_comes_back_failed() {
+        let mut failed = [Attachment::new(id(A), pdf())];
+        settle(&mut failed, &id(A), Err("No.".into()));
+        assert_eq!(Attachment::from(Kept::from(&failed[0])), failed[0]);
     }
 
     #[test]

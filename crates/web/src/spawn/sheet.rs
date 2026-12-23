@@ -5,9 +5,9 @@
 use core::fmt;
 
 use protocol::{
-    AgentId, Attachments, CreateProjectResult, IdempotencyKey, ProjectName, ProjectTemplate,
-    PromptText, SessionName, SpawnKind, SpawnOptions, SpawnRefusal, SpawnRequest, SpawnResult,
-    Timestamp, ValidationError,
+    AgentId, AttachmentId, Attachments, CreateProjectResult, IdempotencyKey, ProjectName,
+    ProjectTemplate, PromptText, SessionName, SpawnKind, SpawnOptions, SpawnRefusal, SpawnRequest,
+    SpawnResult, Timestamp, ValidationError,
 };
 
 use crate::api::ApiError;
@@ -175,6 +175,11 @@ impl Attempt {
         self.last = Some(request.clone());
         self.attached.clone_from(&form.attached);
         Ok(request)
+    }
+
+    /// The user removed attachment `id`: a reopened sheet is without it.
+    pub fn removed(&mut self, id: &AttachmentId) {
+        self.attached.retain(|a| &a.id != id);
     }
 
     /// The bridge decided: the next send is a new request.
@@ -697,6 +702,18 @@ mod tests {
         let other = attempt.request(&bare, || Some(key(2)), T1).unwrap();
         assert_ne!(other.idempotency_key, sent.idempotency_key);
         assert_eq!(attempt.pending_form().unwrap().attached, [photo()]);
+    }
+
+    #[test]
+    fn an_attachment_removed_after_no_answer_stays_removed() {
+        let mut attempt = Attempt::default();
+        let form = with("look", vec![photo(), notes()]);
+        let key = || IdempotencyKey::new("9ca09978-ef89-46fd-9a85-118b84bee7b4").ok();
+        attempt
+            .request(&form, key, Timestamp::from_unix_millis(1))
+            .unwrap();
+        attempt.removed(&photo().id);
+        assert_eq!(attempt.pending_form().unwrap().attached, [notes()]);
     }
 
     #[test]

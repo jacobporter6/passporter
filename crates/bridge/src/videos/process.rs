@@ -23,7 +23,7 @@ use axum::body::Bytes;
 use protocol::{VideoFailure, VideoSummary};
 
 use super::VideoSettings;
-use super::ffmpeg::{Container, SAMPLE_RATE, ToolError};
+use super::ffmpeg::{Container, SAMPLE_RATE, ToolError, Tools};
 use super::notes::{self, Frame, Notes, Said};
 use crate::audio::{Recognized, TranscribeError};
 
@@ -98,10 +98,12 @@ pub(super) async fn run(
         .await
         .map_err(|e| failed(&e))?
         .ok_or(VideoFailure::Unsupported)?;
-    if probed.duration > settings.max_duration {
+    let too_long = |duration: Option<Duration>| duration.is_some_and(|d| d > settings.max_duration);
+    if too_long(probed.duration) {
         return Err(VideoFailure::TooLong);
     }
-    let limit = settings.max_duration;
+    // A little over, so the copy of one that did not say shows it.
+    let limit = settings.max_duration + Duration::from_secs(2);
 
     let made = work.join("made");
     let stills = work.join("stills");
@@ -119,13 +121,22 @@ pub(super) async fn run(
         })
         .await?;
     }
-    let video = format!("video.{}", container.extension());
-    let clean = made.join(&video);
-    tools
-        .clean(source, container, limit, &clean)
-        .await
-        .map_err(|e| failed(&e))?;
-    let window = window_secs(probed.duration);
+    let video = copy(&tools, source, container, limit, &made).await?;
+    let clean = made.join(video);
+    let duration = match probed.duration {
+        Some(duration) => duration,
+        // The copy was written whole, so it says.
+        None => tools
+            .probe(&clean, container)
+            .await
+            .map_err(|e| failed(&e))?
+            .and_then(|copy| copy.duration)
+            .ok_or(VideoFailure::Unsupported)?,
+    };
+    if too_long(Some(duration)) {
+        return Err(VideoFailure::TooLong);
+    }
+    let window = window_secs(duration);
     let per_window = (PER_WINDOW, u32::try_from(window).unwrap_or(u32::MAX));
     tools
         .frames(&clean, container, limit, per_window, &stills)
@@ -139,27 +150,15 @@ pub(super) async fn run(
         return Err(VideoFailure::Unsupported);
     }
     let speech = if probed.has_audio {
-        let sound = work.join("sound");
-        tools
-            .sound(&clean, container, limit, &sound)
-            .await
-            .map_err(|e| failed(&e))?;
-        match transcribe(settings, &sound).await {
-            Ok(speech) => Some(speech),
-            Err(error) => {
-                // The frames are still worth having.
-                tracing::warn!(%error, "cannot transcribe a video");
-                None
-            }
-        }
+        listen(settings, &clean, container, limit, &work.join("sound")).await
     } else {
         Some(Vec::new())
     };
     let page = Notes {
         name,
         folder,
-        video: &video,
-        duration: probed.duration,
+        video,
+        duration,
         frames: &frames,
         speech: speech.as_deref(),
     }
@@ -174,10 +173,52 @@ pub(super) async fn run(
     })
     .await?;
     Ok(VideoSummary {
-        duration_ms: u64::try_from(probed.duration.as_millis()).unwrap_or(u64::MAX),
+        duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
         frames: u32::try_from(frames.len()).unwrap_or(u32::MAX),
         transcript: speech.as_deref().map(notes::transcript),
     })
+}
+
+/// What is said in `video`, its sound put in `sound` on the way. `None`,
+/// logged, if that cannot be told: the frames are still worth having.
+async fn listen(
+    settings: &VideoSettings,
+    video: &Path,
+    container: Container,
+    limit: Duration,
+    sound: &Path,
+) -> Option<Vec<Said>> {
+    let read = settings.tools().sound(video, container, limit, sound).await;
+    if let Err(error) = read {
+        tracing::warn!(%error, "cannot read the sound of a video");
+        return None;
+    }
+    transcribe(settings, sound)
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "cannot transcribe a video"))
+        .ok()
+}
+
+/// Copies `source` without its metadata into `made`, in the first file
+/// format that takes it; the copy's name.
+async fn copy(
+    tools: &Tools,
+    source: &Path,
+    container: Container,
+    limit: Duration,
+    made: &Path,
+) -> Result<&'static str, VideoFailure> {
+    let mut last = VideoFailure::Processing;
+    for name in container.copies() {
+        let to = made.join(name);
+        match tools.clean(source, container, limit, &to).await {
+            Ok(()) => return Ok(name),
+            Err(error) => last = failed(&error),
+        }
+        // What it wrote before it gave up; there may be nothing.
+        let _ = tokio::fs::remove_file(&to).await;
+    }
+    Err(last)
 }
 
 /// Makes the files in `dir` readable by the bridge's user alone.

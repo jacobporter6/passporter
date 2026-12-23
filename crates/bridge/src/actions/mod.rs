@@ -375,6 +375,7 @@ async fn decide_and_execute_on(
             "The audit log is unavailable; nothing was sent.",
         ));
     }
+    state.attachments.sent(&attached);
     if action.pending_id().is_none() {
         return Outcome::decided(execute(state, &agent, action, dialog.as_ref(), &attached).await);
     }

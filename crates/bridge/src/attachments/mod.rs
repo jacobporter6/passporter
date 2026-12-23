@@ -480,6 +480,13 @@ impl Attachments {
             .collect()
     }
 
+    /// A prompt carrying `attached` is on its way to an agent.
+    pub(crate) fn sent(&self, attached: &[Attached]) {
+        for video in attached.iter().filter(|a| a.content == Content::Video) {
+            self.videos.sent(&video.id);
+        }
+    }
+
     /// Runs [`Self::sweep`] every [`AttachmentSettings::sweep_every`] until
     /// `shutdown`.
     pub fn spawn_sweeper(self: &Arc<Self>, mut shutdown: Shutdown) -> JoinHandle<()> {

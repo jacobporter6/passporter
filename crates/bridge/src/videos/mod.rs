@@ -487,42 +487,36 @@ impl Videos {
         device: &str,
         id: &AttachmentId,
     ) -> Result<(), VideoError> {
-        {
+        let busy = {
             let mut held = self.lock();
             let video = owned(&mut held, device, id)?;
             if video.record.used {
                 return Ok(());
             }
             video.doomed = true;
-            if video.busy {
-                return Ok(());
-            }
-            video.busy = true;
-        }
+            std::mem::replace(&mut video.busy, true)
+        };
         let this = Arc::clone(self);
         let id = id.clone();
-        detached(async move { this.delete(&id).await })
-            .await
-            .map_err(io::Error::other)?;
+        detached(async move {
+            if busy {
+                this.on_disk(move |this| this.store.unrecord(&id)).await
+            } else {
+                this.delete(&id).await;
+                Ok(())
+            }
+        })
+        .await
+        .map_err(io::Error::other)??;
         Ok(())
     }
 
-    /// `device`'s video `id` for a prompt to carry, if it is ready. From
-    /// then on it is kept until retention deletes it.
-    pub(crate) fn resolve(self: &Arc<Self>, device: &str, id: &AttachmentId) -> Option<Attached> {
+    /// `device`'s video `id` for a prompt to carry, if it is ready.
+    pub(crate) fn resolve(&self, device: &str, id: &AttachmentId) -> Option<Attached> {
         let mut held = self.lock();
         let video = owned(&mut held, device, id).ok()?;
         if !matches!(video.record.state, Phase::Ready { .. }) {
             return None;
-        }
-        if !video.record.used {
-            video.record.used = true;
-            let (this, id, record) = (Arc::clone(self), id.clone(), video.record.clone());
-            tokio::task::spawn_blocking(move || {
-                if let Err(error) = this.store.save(&id, &record) {
-                    tracing::warn!(%id, %error, "cannot record that a video was sent");
-                }
-            });
         }
         Some(Attached {
             id: id.clone(),
@@ -530,6 +524,22 @@ impl Videos {
             content: Content::Video,
             bytes: video.record.total_bytes,
         })
+    }
+
+    /// A prompt carrying video `id` is on its way to an agent: from now on
+    /// only retention deletes it.
+    pub(crate) fn sent(self: &Arc<Self>, id: &AttachmentId) {
+        let mut held = self.lock();
+        let Some(video) = held.get_mut(id).filter(|v| !v.record.used && !v.doomed) else {
+            return;
+        };
+        video.record.used = true;
+        let (this, id, record) = (Arc::clone(self), id.clone(), video.record.clone());
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = this.store.save(&id, &record) {
+                tracing::warn!(%id, %error, "cannot record that a video was sent");
+            }
+        });
     }
 
     /// Starts the worker and retention, until `shutdown`.
@@ -610,6 +620,10 @@ impl Videos {
         let (saving, saved) = (id.clone(), record.clone());
         let stored = self
             .on_disk(move |this| {
+                // Removed meanwhile: [`Self::release`] deletes the rest.
+                if this.lock().get(&saving).is_none_or(|v| v.doomed) {
+                    return Ok(());
+                }
                 this.store.save(&saving, &saved)?;
                 this.store.tidy(&saving, keep_source)
             })

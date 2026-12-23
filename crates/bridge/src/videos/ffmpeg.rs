@@ -72,11 +72,12 @@ impl Container {
         }
     }
 
-    /// The extension of a clean copy, without the dot.
-    pub(super) const fn extension(self) -> &'static str {
+    /// The names a clean copy may have, the preferred first: MP4 holds
+    /// less than MOV does (not the sound of many a 3GP).
+    pub(super) const fn copies(self) -> &'static [&'static str] {
         match self {
-            Self::Mov => "mp4",
-            Self::Matroska => "mkv",
+            Self::Mov => &["video.mp4", "video.mov"],
+            Self::Matroska => &["video.mkv"],
         }
     }
 }
@@ -84,7 +85,8 @@ impl Container {
 /// What a video holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Probed {
-    pub(super) duration: Duration,
+    /// `None` if it does not say, as one written while it was streamed.
+    pub(super) duration: Option<Duration>,
     pub(super) has_audio: bool,
 }
 
@@ -116,7 +118,7 @@ struct Format {
     duration: Option<String>,
 }
 
-/// What `ffprobe`'s JSON says, if it is a video of a sane size and length.
+/// What `ffprobe`'s JSON says, if it is a video of a sane size.
 fn parse_probe(json: &[u8]) -> Option<Probed> {
     let probe: Probe = serde_json::from_slice(json).ok()?;
     let of = |kind: &str| {
@@ -130,9 +132,11 @@ fn parse_probe(json: &[u8]) -> Option<Probed> {
     if !sane(picture.width) || !sane(picture.height) {
         return None;
     }
-    let seconds: f64 = probe.format.as_ref()?.duration.as_ref()?.parse().ok()?;
-    let duration = Duration::try_from_secs_f64(seconds).ok()?;
-    (!duration.is_zero()).then(|| Probed {
+    let said = probe.format.as_ref().and_then(|f| f.duration.as_ref());
+    let duration = said
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds.parse().ok()?).ok())
+        .filter(|duration| !duration.is_zero());
+    Some(Probed {
         duration,
         has_audio: of("audio").is_some(),
     })
@@ -310,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn a_probe_needs_a_picture_of_a_sane_size_and_a_length() {
+    fn a_probe_needs_a_picture_of_a_sane_size() {
         let probe = |streams: &str, duration: &str| {
             parse_probe(
                 format!(r#"{{"streams":[{streams}],"format":{{"duration":"{duration}"}}}}"#)
@@ -322,14 +326,14 @@ mod tests {
         assert_eq!(
             probe(&format!("{sound},{picture}"), "2.500000"),
             Some(Probed {
-                duration: Duration::from_millis(2500),
+                duration: Some(Duration::from_millis(2500)),
                 has_audio: true
             })
         );
         assert!(!probe(picture, "1").unwrap().has_audio);
         assert_eq!(probe(sound, "2"), None);
         for length in ["0", "-1", "N/A", "inf"] {
-            assert_eq!(probe(picture, length), None, "{length}");
+            assert_eq!(probe(picture, length).unwrap().duration, None, "{length}");
         }
         let vast = r#"{"codec_type":"video","width":100000,"height":10}"#;
         assert_eq!(probe(vast, "2"), None);

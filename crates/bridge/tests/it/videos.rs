@@ -254,6 +254,62 @@ async fn an_unfinished_video_is_not_for_a_prompt() {
     assert_eq!(f.prompts(), [] as [String; 0]);
 }
 
+#[tokio::test]
+async fn a_refused_prompt_does_not_keep_its_video() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tmp");
+    let f = videos(|settings| settings.videos.transcriber = Hears::new(false)).await;
+    let done = upload(&f, "a.mp4", &filmed(tmp.path(), "a.mp4", false)).await;
+    assert_eq!(done.state, VideoState::Ready);
+    // The other attachment is gone, so nothing is sent.
+    let (code, _) = f.prompt(PHONE, KEY1, "look", &[CLIP, KEY2], "app").await;
+    assert_eq!(code, 422);
+    assert_eq!(delete(&f, PHONE).await.status, 204);
+    assert_eq!(get(&f, PHONE).await.status, 404);
+}
+
+/// Codecs MP4 cannot hold (as in many a 3GP), and a recording that never
+/// says how long it is (as browsers make).
+#[tokio::test]
+async fn unusual_recordings_are_read_too() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let old = ["-c:v", "h263", "-c:a", "adpcm_ima_qt", "-ar", "8000"];
+    let live = ["-c:v", "libvpx", "-an"];
+    let formats = [
+        ("old.3gp", old.as_slice(), "mov"),
+        ("live.webm", &live, "webm"),
+    ];
+    for (name, codecs, format) in formats {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let path = tmp.path().join(name);
+        let mut command = Command::new("ffmpeg");
+        command
+            .args(["-nostdin", "-v", "error"])
+            .args(["-f", "lavfi", "-i", "testsrc2=s=352x288:r=10:d=6"])
+            .args(["-f", "lavfi", "-i", "sine=f=300:d=6"])
+            .args(codecs)
+            .args(["-f", format]);
+        // Through a pipe, it cannot go back to write the length.
+        let video = if format == "webm" {
+            command.arg("-").output().expect("ffmpeg runs").stdout
+        } else {
+            assert!(command.arg(&path).status().expect("ffmpeg runs").success());
+            std::fs::read(&path).expect("the video")
+        };
+        let f = videos(|settings| settings.videos.transcriber = Hears::new(false)).await;
+        let done = upload(&f, name, &video).await;
+        let summary = done
+            .summary
+            .unwrap_or_else(|| panic!("{name}: {:?}", done.failure));
+        assert_eq!(summary.frames, 3, "{name}");
+        assert!((5_900..=6_200).contains(&summary.duration_ms), "{name}");
+    }
+}
+
 /// Playlists make `ffmpeg` open the files they name; one called a video
 /// never gets that far.
 #[tokio::test]

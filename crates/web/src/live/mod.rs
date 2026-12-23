@@ -193,6 +193,16 @@ impl Live {
         new
     }
 
+    /// Takes every attachment off every composer.
+    pub fn forget_attached(&self) {
+        let all: Vec<_> = self
+            .attached
+            .with_value(|all| all.values().copied().collect());
+        for attached in all {
+            attached.set(Vec::new());
+        }
+    }
+
     /// Applies one stream event.
     fn apply(self, event: AgentEvent) {
         self.fresh_at.set(Some(format::now()));

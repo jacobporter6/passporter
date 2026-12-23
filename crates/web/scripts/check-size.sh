@@ -21,7 +21,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 crate="$here/.."
 dist="${1:-$crate/dist}"
-wasm_budget="${WASM_BUDGET:-451584}" # 441 KiB: the main app, with the read-only view of past sessions, Rename, the find in a chat, each agent's attachments kept while its screen is gone and what videos say
+wasm_budget="${WASM_BUDGET:-452608}" # 442 KiB: the main app, with the read-only view of past sessions, Rename, the find in a chat, each agent's attachments kept while its screen is gone and what videos say
 js_budget="${JS_BUDGET:-20480}"      # 20 KiB
 notice_budget="${NOTICE_BUDGET:-81920}" # 80 KiB
 voice_budget="${VOICE_BUDGET:-114688}"  # 112 KiB: queue + the app's native recorder layer

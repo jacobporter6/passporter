@@ -145,6 +145,15 @@ impl Store {
         crate::private::write_atomically(&self.home(id).join(RECORD), &json)
     }
 
+    /// Deletes the record of a video still being worked on: should the
+    /// bridge stop before the rest is deleted, [`Self::load`] does it.
+    pub(super) fn unrecord(&self, id: &AttachmentId) -> io::Result<()> {
+        match std::fs::remove_file(self.home(id).join(RECORD)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
     /// Writes `chunk` at byte `offset` of the source, cutting off whatever
     /// a chunk that failed half-way left there.
     pub(super) fn write_at(&self, id: &AttachmentId, offset: u64, chunk: &[u8]) -> io::Result<()> {
@@ -184,5 +193,34 @@ impl Store {
     /// Deletes everything of video `id`.
     pub(super) fn remove(&self, id: &AttachmentId) -> io::Result<()> {
         remove_dir(&self.home(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_video_removed_while_it_was_worked_on_does_not_come_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("videos")).unwrap();
+        let id = AttachmentId::new("00000000-0000-4000-8000-0000000000a1").unwrap();
+        let record = Record {
+            owner: "phone".to_owned(),
+            name: FileName::new("a.mp4").unwrap(),
+            total_bytes: 3,
+            created_ms: 1,
+            used: false,
+            state: Phase::Processing,
+        };
+        store.save(&id, &record).unwrap();
+        store.write_at(&id, 0, b"abc").unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!((loaded[0].offset, &loaded[0].record), (3, &record));
+        assert!(store.write_at(&id, 4, b"a hole").is_err());
+
+        store.unrecord(&id).unwrap();
+        assert_eq!(store.load().unwrap().len(), 0);
+        assert!(!store.source(&id).exists());
     }
 }

@@ -128,6 +128,13 @@ pub fn forget(id: &AttachmentId) {
     change(|claims| claims.forget(id.as_str()));
 }
 
+/// This device was forgotten: under its next name the ids are refused.
+pub fn clear() {
+    if let Some(storage) = storage() {
+        let _ = storage.remove_item(KEY);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

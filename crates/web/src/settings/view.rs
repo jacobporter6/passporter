@@ -169,7 +169,10 @@ fn BridgeGroup(snapshot: ReadSignal<Snapshot>) -> impl IntoView {
             .map_or("Forgotten", |forget| forget.done);
         spawn_local(async move {
             match mount::ask_outcome(Ask::Forget).await {
-                Ok(()) => mount::toast(done),
+                Ok(()) => {
+                    crate::spawn::view::forget();
+                    mount::toast(done);
+                }
                 Err(message) => mount::toast(&message),
             }
         });

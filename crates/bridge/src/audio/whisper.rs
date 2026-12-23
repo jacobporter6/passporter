@@ -189,8 +189,10 @@ struct Reply {
     text: Option<String>,
     /// Seconds of decoded audio.
     duration: Option<f64>,
+    /// [`ReplySegment`]s, read one by one: only videos need them, and the
+    /// text stands without.
     #[serde(default)]
-    segments: Vec<ReplySegment>,
+    segments: serde_json::Value,
     error: Option<String>,
 }
 
@@ -215,8 +217,11 @@ fn parse_reply(body: &[u8]) -> Result<Recognized, TranscribeError> {
         .and_then(|secs| Duration::try_from_secs_f64(secs).ok());
     let segments = reply
         .segments
+        .as_array()
         .into_iter()
+        .flatten()
         .filter_map(|segment| {
+            let segment = ReplySegment::deserialize(segment).ok()?;
             Some(Segment {
                 start: Duration::try_from_secs_f64(segment.start).ok()?,
                 text: segment.text,
@@ -447,6 +452,16 @@ mod tests {
         assert!(!TranscribeError::Status(StatusCode::INTERNAL_SERVER_ERROR).is_transient());
         assert!(!TranscribeError::Server("bad audio".into()).is_transient());
         assert!(!TranscribeError::Timeout(Duration::from_secs(1)).is_transient());
+    }
+
+    #[test]
+    fn text_stands_without_readable_segments() {
+        for segments in ["null", "7", r#"[{"start": null, "text": "a"}, {}]"#] {
+            let reply = format!(r#"{{"text": " yes", "segments": {segments}}}"#);
+            let heard = parse_reply(reply.as_bytes()).unwrap();
+            assert_eq!(heard.text, " yes");
+            assert_eq!(heard.segments, []);
+        }
     }
 
     #[test]

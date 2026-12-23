@@ -110,8 +110,7 @@ impl Notes<'_> {
             let mut words = String::new();
             // A piece that continues a word stays with the word.
             while let Some(said) = speech.next_if(|said| {
-                until.is_none_or(|until| said.at < until)
-                    || (!words.is_empty() && !said.text.starts_with(char::is_whitespace))
+                until.is_none_or(|until| said.at < until) || continues(&words, &said.text)
             }) {
                 words.push_str(&said.text);
             }
@@ -124,6 +123,14 @@ impl Notes<'_> {
         }
         page
     }
+}
+
+/// Whether `next` carries on the last word of `words`. Only in scripts with
+/// letter case: others (Japanese, Thai) put no spaces between words, so
+/// every piece would seem to.
+fn continues(words: &str, next: &str) -> bool {
+    let of_word = |c: char| c.is_lowercase() || c.is_uppercase() || c.is_ascii_digit();
+    words.ends_with(of_word) && next.starts_with(|c: char| of_word(c) || c.is_ascii_punctuation())
 }
 
 #[cfg(test)]
@@ -176,6 +183,19 @@ mod tests {
         assert_eq!(
             transcript(&speech),
             "This wall is four metres. The light goes here."
+        );
+    }
+
+    #[test]
+    fn speech_without_spaces_is_spread_over_the_frames() {
+        let page = page(Some(&[said(0, "この壁は"), said(6, "照明はここ")]));
+        assert!(
+            page.contains("`frames/00m01s.jpg`: \"この壁は\"\n"),
+            "{page}"
+        );
+        assert!(
+            page.contains("`frames/00m05s.jpg`: \"照明はここ\"\n"),
+            "{page}"
         );
     }
 

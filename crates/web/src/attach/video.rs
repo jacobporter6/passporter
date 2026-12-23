@@ -5,12 +5,13 @@
 //! The bridge's answer to every request is where the video is, and the
 //! next request follows from it ([`next`]), so a dropped connection, a lost
 //! answer, a locked phone or a restart of either side only means asking
-//! again. It gives up once nothing has moved for [`STALLED_MS`].
+//! again. It gives up after waiting [`STALLED_MS`] in vain.
 
 use protocol::{AttachmentId, FileName, NewVideo, VideoFailure, VideoState, VideoStatus};
 use wasm_bindgen::JsValue;
 use web_sys::File;
 
+use super::claims;
 use super::state::{Outcome, Phase, failure_text};
 use crate::api::{HttpResponse, RawRequest, TokenSource, fetch_raw};
 use crate::extras::mount::{self, HostToken};
@@ -27,8 +28,9 @@ const TIMEOUT_MS: u32 = 20_000;
 const POLL_MS: i32 = 2_000;
 /// Waits after requests that got nowhere, the last one repeated.
 const RETRY_MS: [i32; 5] = [1_000, 2_000, 4_000, 8_000, 15_000];
-/// How long to go on while nothing moves.
-const STALLED_MS: f64 = 10.0 * 60.0 * 1000.0;
+/// How long to wait in all, between requests that get nowhere, before
+/// giving up. Not by the clock: a locked phone's time does not count.
+const STALLED_MS: i32 = 10 * 60 * 1000;
 
 /// What to do about a video.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,8 +41,8 @@ enum Step {
     Wait,
     /// A prompt may carry it.
     Done { said: Option<String> },
-    /// It could not be used.
-    Fail(&'static str),
+    /// It could not be used; whether trying again may help.
+    Fail { why: &'static str, again: bool },
 }
 
 /// What follows from `status`.
@@ -54,15 +56,27 @@ fn next(status: &VideoStatus) -> Step {
         VideoState::Ready => Step::Done {
             said: status.summary.as_ref().and_then(|s| s.transcript.clone()),
         },
-        VideoState::Failed => Step::Fail(match status.failure {
-            Some(VideoFailure::Unsupported) => "That isn't a video the bridge can read.",
-            Some(VideoFailure::TooLong) => "That video is too long: an hour at most.",
-            Some(VideoFailure::Unavailable) => {
-                "The bridge can't read videos: ffmpeg isn't installed there."
-            }
-            _ => "The bridge couldn't read the video. Attach it again to retry.",
-        }),
-        VideoState::Unknown => Step::Fail("This app is older than the bridge. Reload it."),
+        VideoState::Failed => {
+            let (why, again) = match status.failure {
+                Some(VideoFailure::Unsupported) => {
+                    ("That isn't a video the bridge can read.", false)
+                }
+                Some(VideoFailure::TooLong) => ("That video is too long: an hour at most.", false),
+                Some(VideoFailure::Unavailable) => (
+                    "The bridge can't read videos: ffmpeg isn't installed there.",
+                    true,
+                ),
+                _ => (
+                    "The bridge couldn't read the video. Attach it again to retry.",
+                    true,
+                ),
+            };
+            Step::Fail { why, again }
+        }
+        VideoState::Unknown => Step::Fail {
+            why: "This app is older than the bridge. Reload it.",
+            again: true,
+        },
     }
 }
 
@@ -133,7 +147,7 @@ pub async fn upload(id: &AttachmentId, file: &File, show: impl Fn(Phase) -> bool
     let mut awake = Some(Awake::new());
     // The last answer; `None` to declare it (again).
     let mut known: Option<VideoStatus> = None;
-    let mut moved = js_sys::Date::now();
+    let mut waited = 0;
     let mut retries = 0;
     loop {
         let step = known.as_ref().map(next);
@@ -156,7 +170,14 @@ pub async fn upload(id: &AttachmentId, file: &File, show: impl Fn(Phase) -> bool
                 }
                 return Ok(said);
             }
-            Some(Step::Fail(why)) => return Err(why.to_owned()),
+            Some(Step::Fail { why, again }) => {
+                if !again {
+                    // It would only take up room there.
+                    claims::forget(id);
+                    discard(id).await;
+                }
+                return Err(why.to_owned());
+            }
         };
         let status = answer
             .as_ref()
@@ -176,21 +197,27 @@ pub async fn upload(id: &AttachmentId, file: &File, show: impl Fn(Phase) -> bool
             match refusal(answer.status) {
                 Refusal::Transient => {}
                 Refusal::Gone => known = None,
-                Refusal::Final(why) => return Err(why.to_owned()),
+                Refusal::Final(why) => {
+                    // Picked again, it starts over under another id: this
+                    // one may be a phone's that was since paired anew.
+                    claims::forget(id);
+                    return Err(why.to_owned());
+                }
             }
         }
         if !got_nowhere {
-            moved = js_sys::Date::now();
+            waited = 0;
             retries = 0;
             continue;
         }
-        if js_sys::Date::now() - moved > STALLED_MS {
+        if waited > STALLED_MS {
             return Err(
                 "The upload stopped: no connection to the bridge. Attach it again to carry on."
                     .to_owned(),
             );
         }
         sleep(RETRY_MS[retries]).await;
+        waited += RETRY_MS[retries];
         retries = (retries + 1).min(RETRY_MS.len() - 1);
         if !show(known.as_ref().map_or(Phase::Uploading, phase)) {
             return Ok(None);
@@ -281,18 +308,25 @@ mod tests {
         });
         let said = Some("Hello.".to_owned());
         assert_eq!(next(&ready), Step::Done { said });
-        for failure in [
-            None,
-            Some(VideoFailure::Unsupported),
-            Some(VideoFailure::TooLong),
-            Some(VideoFailure::Unavailable),
-            Some(VideoFailure::Processing),
+        for (failure, retry) in [
+            (None, true),
+            (Some(VideoFailure::Unsupported), false),
+            (Some(VideoFailure::TooLong), false),
+            (Some(VideoFailure::Unavailable), true),
+            (Some(VideoFailure::Processing), true),
         ] {
             let mut failed = at(VideoState::Failed, 0);
             failed.failure = failure;
-            assert!(matches!(next(&failed), Step::Fail(why) if why.ends_with('.')));
+            let Step::Fail { why, again } = next(&failed) else {
+                panic!("{failure:?} is a failure");
+            };
+            assert!(why.ends_with('.'));
+            assert_eq!(again, retry, "{failure:?}");
         }
-        assert!(matches!(next(&at(VideoState::Unknown, 0)), Step::Fail(_)));
+        assert!(matches!(
+            next(&at(VideoState::Unknown, 0)),
+            Step::Fail { .. }
+        ));
     }
 
     #[test]
