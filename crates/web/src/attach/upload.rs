@@ -10,7 +10,9 @@
 //!
 //! A file goes as it is, named in the [`ATTACHMENT_NAME_HEADER`].
 
-use js_sys::{Promise, Reflect};
+use core::cell::RefCell;
+
+use js_sys::{Function, Promise, Reflect};
 use protocol::{ATTACHMENT_NAME_HEADER, AttachmentId, IDEMPOTENCY_KEY_HEADER};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -27,6 +29,36 @@ use crate::extras::mount::HostToken;
 const UPLOAD_TIMEOUT_MS: u32 = 120_000;
 /// Waits before retrying an upload the network dropped.
 const RETRY_DELAYS_MS: [i32; 2] = [1_000, 4_000];
+
+thread_local! {
+    /// Settles once the latest upload to ask for a [`turn`] is over.
+    static LAST: RefCell<Option<Promise>> = const { RefCell::new(None) };
+}
+
+/// An upload's turn, over when dropped.
+#[derive(Debug)]
+pub struct Turn(Option<Function>);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if let Some(done) = &self.0 {
+            let _ = done.call0(&JsValue::UNDEFINED);
+        }
+    }
+}
+
+/// Waits for the uploads that asked before to be over. One at a time: a
+/// camera photo takes some 50 MB decoded, and ten uploads sharing a slow
+/// link could all run out of time.
+pub async fn turn() -> Turn {
+    let mut done = None;
+    let over = Promise::new(&mut |resolve, _| done = Some(resolve));
+    let turn = Turn(done);
+    if let Some(before) = LAST.replace(Some(over)) {
+        let _ = JsFuture::from(before).await;
+    }
+    turn
+}
 
 /// Attaches `file`, a `kind`, as attachment `id`, drawing a photo's
 /// thumbnail into `thumb`. Runs in the extras module, for

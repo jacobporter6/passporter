@@ -6,7 +6,7 @@ the Tauri shell (design §3, §7).
 
 ```sh
 just web-build    # release build into crates/web/dist
-just web-size     # build, then fail if the gzipped WASM is over 435 KiB
+just web-size     # build, then fail if the gzipped WASM is over 437 KiB
 just web-serve    # serve on 127.0.0.1:8080 with the production CSP
 ```
 
@@ -178,10 +178,10 @@ What each part means for this crate:
 
 ## Smoothness budget
 
-- WASM under **435 KiB gzipped** and JS glue under **20 KiB gzipped**
+- WASM under **437 KiB gzipped** and JS glue under **20 KiB gzipped**
   (the push wake's `notice_bg.wasm` under 80 KiB, the on-demand
   `voice_bg.wasm` under 112 KiB, `pair_bg.wasm` under 120 KiB,
-  `extras_bg.wasm` under 218 KiB and `terminal_bg.wasm` under 104 KiB),
+  `extras_bg.wasm` under 220 KiB and `terminal_bg.wasm` under 104 KiB),
   enforced in `just gate` by `just web-size` (`scripts/check-size.sh`). The
   same script fails if `Trunk.toml`'s `wasm_bindgen` version differs from
   the `wasm-bindgen` crate in `Cargo.lock`.

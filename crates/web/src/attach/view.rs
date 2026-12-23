@@ -1,5 +1,5 @@
-//! The page's side of an attachment: the attach button, the slot its
-//! preview is drawn into, and the state Send depends on. The preview itself
+//! The page's side of attachments: the attach button, the slot their
+//! previews are drawn into, and the state Send depends on. A preview itself
 //! (the thumbnail or file name, the upload's progress, the remove button)
 //! and the work behind it run in the extras module ([`super::preview`],
 //! [`super::upload`]), keeping them out of the app's WASM.
@@ -12,7 +12,7 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
 use web_sys::{File, HtmlDivElement, HtmlInputElement};
 
-use super::state::{Attachment, Kept, Kind};
+use super::state::{Attachment, Kept, Kind, full_text, has_room, settle};
 use crate::extras::page::Exports;
 use crate::idgen::random_key;
 use crate::live::Live;
@@ -24,30 +24,31 @@ const PAPERCLIP: Paths = &[
     "M20 11.5l-7.8 7.8a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8",
 ];
 
-/// One reply bar's attachment: its state, the slot its preview is drawn
-/// in, and the module that draws and sends it.
+/// One reply bar's attachments: their state, the slot their previews are
+/// drawn in, and the module that draws and sends them.
 #[derive(Debug, Clone, Copy)]
 pub struct Attach {
-    /// The attached photo or file, if any.
-    pub attached: RwSignal<Option<Attachment>>,
-    /// Where the extras module draws the preview.
+    /// The attached photos and files, in the order they were picked.
+    pub attached: RwSignal<Vec<Attachment>>,
+    /// Where the extras module draws the previews.
     pub slot: NodeRef<Div>,
-    /// What the preview's remove button calls.
+    /// What a preview's remove button calls, with the attachment's id.
     removed: StoredValue<JsValue, LocalStorage>,
     exports: Exports,
     app: AppState,
 }
 
 impl Attach {
-    /// What was kept for `agent` ([`Live::kept_attachment`]: a first
+    /// What was kept for `agent` ([`Live::kept_attachments`]: a first
     /// prompt's that was not sent), else nothing yet. Made in a component,
-    /// for the app's handles; the preview is dropped with it.
+    /// for the app's handles; the previews are dropped with it.
     #[must_use]
     pub fn new(app: AppState, live: Live, agent: &AgentId) -> Self {
-        let kept = live.kept_attachment(agent);
-        let attached = RwSignal::new(kept.clone().map(Attachment::from));
-        let removed = Closure::<dyn Fn()>::new(move || {
-            let _ = attached.try_set(None);
+        let kept = live.kept_attachments(agent);
+        let attached: RwSignal<Vec<_>> =
+            RwSignal::new(kept.iter().cloned().map(Attachment::from).collect());
+        let removed = Closure::<dyn Fn(String)>::new(move |id: String| {
+            let _ = attached.try_update(|all| all.retain(|a| a.id.as_str() != id));
         })
         .into_js_value();
         let attach = Self {
@@ -57,15 +58,24 @@ impl Attach {
             exports: Exports::current(),
             app,
         };
-        on_cleanup(move || attach.clear());
-        if let Some(kept) = kept {
-            let id = kept.id.clone();
-            attach.slot.on_load(move |slot| attach.show(kept, &slot));
-            // Kept until it is sent, removed or replaced.
-            Effect::new(move |_| {
-                if attached.with(|a| a.as_ref().is_none_or(|a| a.id != id)) {
-                    live.forget_attachment(&id);
+        on_cleanup(move || {
+            let ids = attached.try_with_untracked(|all| all.iter().map(|a| a.id.clone()).collect());
+            attach.clear(&ids.unwrap_or_else(Vec::new));
+        });
+        if !kept.is_empty() {
+            let ids: Vec<_> = kept.iter().map(|k| k.id.clone()).collect();
+            attach.slot.on_load(move |slot| {
+                for kept in kept {
+                    attach.show(kept, &slot);
                 }
+            });
+            // Each is kept until it is sent or removed.
+            Effect::new(move |_| {
+                attached.with(|all| {
+                    for id in ids.iter().filter(|id| all.iter().all(|a| &a.id != *id)) {
+                        live.forget_attachment(id);
+                    }
+                });
             });
         }
         attach
@@ -86,19 +96,26 @@ impl Attach {
         });
     }
 
-    /// The user picked `file`: it replaces any attachment, and its preview
-    /// and upload start in the extras module.
-    pub fn pick(self, file: &File) {
+    /// The user picked `file`: it joins the attachments, and its preview
+    /// and upload start in the extras module. False if it could not be
+    /// taken (the user is told why).
+    #[must_use]
+    pub fn pick(self, file: &File) -> bool {
+        if !self.attached.with_untracked(|all| has_room(all)) {
+            self.app.toast(full_text());
+            return false;
+        }
         let Some(id) = random_key().and_then(|key| AttachmentId::new(key.as_str()).ok()) else {
             self.app
                 .toast("This browser can't generate secure random ids.");
-            return;
+            return false;
         };
         let Some(slot) = self.slot.get_untracked() else {
-            return;
+            return false;
         };
         let kind = Kind::of(&file.type_(), &file.name());
-        self.attached.set(Some(Attachment::new(id.clone(), kind)));
+        self.attached
+            .update(|all| all.push(Attachment::new(id.clone(), kind)));
         let args = js_sys::Array::of4(
             &JsValue::from_str(id.as_str()),
             file,
@@ -113,55 +130,59 @@ impl Attach {
                     Err("Couldn't start the upload. Check the connection and try again.".to_owned())
                 }
             };
-            self.attached.try_update(|attached| {
-                if let Some(attached) = attached {
-                    attached.settle(&id, outcome);
-                }
-            });
+            self.attached.try_update(|all| settle(all, &id, outcome));
         });
+        true
     }
 
-    /// Attachment `id` is safe in the outbox: off the composer, unless
-    /// another one replaced it meanwhile.
-    pub fn sent(self, id: &AttachmentId) {
-        let same = self
-            .attached
-            .try_with_untracked(|attached| attached.as_ref().is_some_and(|a| &a.id == id));
-        if same == Some(true) {
-            let _ = self.attached.try_set(None);
-            self.clear();
+    /// Attachments `ids` are safe in the outbox: off the composer, which
+    /// keeps any picked since.
+    pub fn sent(self, ids: &[AttachmentId]) {
+        if ids.is_empty() {
+            return;
         }
+        let _ = self
+            .attached
+            .try_update(|all| all.retain(|a| !ids.contains(&a.id)));
+        self.clear(ids);
     }
 
-    /// Removes the preview, if the extras module drew one.
-    fn clear(self) {
-        self.exports.call_loaded("extras_attach_clear");
+    /// Removes the previews of `ids`, those the extras module drew.
+    fn clear(self, ids: &[AttachmentId]) {
+        for id in ids {
+            let args = js_sys::Array::of1(&JsValue::from_str(id.as_str()));
+            self.exports.call_loaded("extras_attach_clear", &args);
+        }
     }
 }
 
 /// A composer's attach button: the phone offers its files, gallery and
-/// (on most phones) camera, and `on_pick` takes the one picked.
+/// (on most phones) camera, and `on_pick` takes each one picked, in order,
+/// until it answers false (it could not take that one).
 #[component]
 pub fn AttachButton(
-    on_pick: impl Fn(&File) + 'static,
+    on_pick: impl Fn(&File) -> bool + 'static,
     /// Whether nothing may be picked now.
     #[prop(optional, into)]
     disabled: Signal<bool>,
 ) -> impl IntoView {
     let on_change = move |ev: leptos::ev::Event| {
         let input: HtmlInputElement = event_target(&ev);
-        if let Some(file) = input.files().and_then(|files| files.get(0)) {
-            on_pick(&file);
+        if let Some(files) = input.files() {
+            let _ = (0..files.length())
+                .filter_map(|i| files.get(i))
+                .all(|file| on_pick(&file));
         }
         // The same file can be picked again after a remove.
         input.set_value("");
     };
     view! {
-        <label class="icon-button attach-button" title="Attach a photo or file">
+        <label class="icon-button attach-button" title="Attach photos or files">
             <input
                 type="file"
+                multiple
                 class="visually-hidden"
-                aria-label="Attach a photo or file"
+                aria-label="Attach photos or files"
                 disabled=disabled
                 on:change=on_change
             />

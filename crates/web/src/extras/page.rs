@@ -215,11 +215,11 @@ impl Exports {
         })
     }
 
-    /// Calls export `name` without arguments if the module is loaded
+    /// Calls export `name` with `args` if the module is loaded
     /// (else there is nothing for it to act on), ignoring what it returns.
-    pub fn call_loaded(self, name: &str) {
+    pub fn call_loaded(self, name: &str, args: &Array) {
         if let Some(module) = EXTRAS.with(LazyModule::get) {
-            let _ = lazy::call(&module, name, &Array::new());
+            let _ = lazy::call(&module, name, args);
         }
     }
 

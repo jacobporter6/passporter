@@ -25,8 +25,8 @@ pub struct Form {
     pub name: String,
     /// The first prompt, as typed or dictated; blank means none.
     pub prompt: String,
-    /// The photo or file to send with the first prompt.
-    pub attached: Option<Attachment>,
+    /// The photos and files to send with the first prompt.
+    pub attached: Vec<Attachment>,
     /// What a project made with "New project…" starts with. Not part of
     /// the spawn request.
     pub template: ProjectTemplate,
@@ -56,15 +56,14 @@ impl Form {
         }
     }
 
-    /// The first prompt, `None` when blank; blank with an attachment, it
-    /// says to look at that.
+    /// The first prompt, `None` when blank; blank with attachments, it
+    /// says to look at them.
     fn prompt(&self) -> Result<Option<PromptText>, FormError> {
         let text = self.prompt.trim();
-        let kind = self.attached.as_ref().map(|a| &a.kind);
-        if text.is_empty() && kind.is_none() {
+        if text.is_empty() && self.attached.is_empty() {
             return Ok(None);
         }
-        attach::prompt_text(text, kind)
+        attach::prompt_text(text, &self.attached)
             .map(Some)
             .map_err(|e| match e {
                 ValidationError::TooLong { .. } => FormError::TooLong,
@@ -72,8 +71,8 @@ impl Form {
             })
     }
 
-    /// Whether Start may go: a project and a kind are picked, and an
-    /// attachment, if any, is on the bridge.
+    /// Whether Start may go: a project and a kind are picked, and the
+    /// attachments, if any, are on the bridge.
     #[must_use]
     pub fn is_ready(&self) -> bool {
         self.project.is_some() && self.kind.is_some() && self.attachments().is_ok()
@@ -81,14 +80,13 @@ impl Form {
 
     /// The attachments the first prompt carries.
     fn attachments(&self) -> Result<Attachments, FormError> {
-        let attached = self.attached.as_ref();
         if matches!(
-            attach::gate(&self.prompt, attached),
+            attach::gate(&self.prompt, &self.attached),
             Gate::Waiting | Gate::Blocked
         ) {
             return Err(FormError::Attachment);
         }
-        let ids = attached.map(|a| a.id.clone()).into_iter().collect();
+        let ids = self.attached.iter().map(|a| a.id.clone()).collect();
         Attachments::new(ids).map_err(|_| FormError::Attachment)
     }
 }
@@ -108,7 +106,7 @@ pub enum FormError {
     /// The prompt is over 16 KiB (`protocol::text::MAX_PROMPT_BYTES`, UTF-8 bytes, so fewer
     /// characters when they are accented, non-Latin or emoji).
     TooLong,
-    /// The attachment is still uploading, or could not be.
+    /// An attachment is still uploading, or could not be.
     Attachment,
     /// The browser could not make a random idempotency key.
     NoRandom,
@@ -124,7 +122,7 @@ impl fmt::Display for FormError {
             Self::TooLong => f.write_str(
                 "The prompt is over 16 KiB (accents and emoji take more room); shorten it.",
             ),
-            Self::Attachment => f.write_str("Wait for the attachment to upload, or remove it."),
+            Self::Attachment => f.write_str("Wait for the attachments to upload, or remove them."),
             Self::NoRandom => f.write_str("This browser can't make a request id."),
         }
     }
@@ -137,8 +135,8 @@ impl fmt::Display for FormError {
 #[derive(Debug, Clone, Default)]
 pub struct Attempt {
     last: Option<SpawnRequest>,
-    /// What `last` carries, for the reopened sheet's preview.
-    attached: Option<Attachment>,
+    /// What `last` carries, for the reopened sheet's previews.
+    attached: Vec<Attachment>,
 }
 
 impl Attempt {
@@ -219,8 +217,8 @@ pub struct Opened {
     pub note: Option<String>,
     /// Text to keep in the composer for explicit sending after the dialog.
     pub draft: Option<PromptText>,
-    /// The attachment that goes with `draft`, kept the same way.
-    pub attachment: Option<Kept>,
+    /// The attachments that go with `draft`, kept the same way.
+    pub attachments: Vec<Kept>,
 }
 
 /// What the sheet does with a bridge answer.
@@ -250,7 +248,7 @@ impl Next {
 pub fn next(
     outcome: Result<SpawnResult, ApiError>,
     prompt: Option<PromptText>,
-    attached: Option<&Attachment>,
+    attached: &[Attachment],
 ) -> Next {
     match outcome {
         Ok(SpawnResult::Spawned {
@@ -260,7 +258,11 @@ pub fn next(
         }) => Next::Open(Opened {
             agent: agent_id,
             draft: prompt_error.as_ref().and(prompt),
-            attachment: prompt_error.as_ref().and(attached).and_then(Kept::of),
+            attachments: if prompt_error.is_some() {
+                attached.iter().filter_map(Kept::of).collect()
+            } else {
+                Vec::new()
+            },
             note: prompt_error
                 .map(|why| "Agent started. Prompt kept in the composer: ".to_owned() + &why),
         }),
@@ -445,7 +447,7 @@ mod tests {
     use crate::attach::state::{Kind, Phase};
 
     fn next(outcome: Result<SpawnResult, ApiError>) -> Next {
-        super::next(outcome, None, None)
+        super::next(outcome, None, &[])
     }
 
     #[test]
@@ -461,14 +463,16 @@ mod tests {
                         prompt_error: prompt_error.map(str::to_owned),
                     }),
                     Some(prompt.clone()),
-                    Some(&photo()),
+                    &[photo(), notes()],
                 ) else {
                     panic!("opens");
                 };
                 assert_eq!(opened.draft, prompt_error.map(|_| prompt));
                 assert_eq!(
-                    opened.attachment,
-                    prompt_error.and_then(|_| Kept::of(&photo()))
+                    opened.attachments,
+                    prompt_error.map_or_else(Vec::new, |_| {
+                        [photo(), notes()].iter().filter_map(Kept::of).collect()
+                    })
                 );
                 let encoded = serde_json::to_string(&opened).unwrap();
                 assert_eq!(serde_json::from_str::<Opened>(&encoded).unwrap(), opened);
@@ -627,7 +631,7 @@ mod tests {
             kind: Some(SpawnKind::Claude),
             name: String::new(),
             prompt: prompt.to_owned(),
-            attached: None,
+            attached: Vec::new(),
             template: ProjectTemplate::Empty,
         }
     }
@@ -639,14 +643,25 @@ mod tests {
         photo
     }
 
+    /// A file on the bridge.
+    fn notes() -> Attachment {
+        Attachment {
+            id: AttachmentId::new("00000000-0000-4000-8000-0000000000b2").unwrap(),
+            kind: Kind::File {
+                name: "notes.txt".to_owned(),
+            },
+            phase: Phase::Ready,
+        }
+    }
+
     fn uploading() -> Attachment {
         let id = "00000000-0000-4000-8000-0000000000a1";
         Attachment::new(AttachmentId::new(id).unwrap(), Kind::Photo)
     }
 
-    fn with(prompt: &str, attached: Attachment) -> Form {
+    fn with(prompt: &str, attached: Vec<Attachment>) -> Form {
         Form {
-            attached: Some(attached),
+            attached,
             ..form("web", prompt)
         }
     }
@@ -657,37 +672,37 @@ mod tests {
         let mut failed = uploading();
         failed.phase = Phase::Failed("Too big.".into());
         for unsent in [uploading(), failed] {
-            let form = with("build this", unsent);
+            let form = with("build this", vec![photo(), unsent]);
             assert!(!form.is_ready());
             assert_eq!(
                 attempt.request(&form, || panic!("no key"), T0),
                 Err(FormError::Attachment)
             );
         }
-        let form = with("build this", photo());
+        let form = with("build this", vec![notes(), photo()]);
         assert!(form.is_ready());
         let sent = attempt.request(&form, || Some(key(1)), T0).unwrap();
-        assert_eq!(sent.attachments.as_slice(), [photo().id]);
-        // Undecided: a reopened sheet shows it, and resends it as it was.
+        assert_eq!(sent.attachments.as_slice(), [notes().id, photo().id]);
+        // Undecided: a reopened sheet shows them, and resends them as they were.
         let shown = attempt.pending_form().expect("undecided");
-        assert_eq!(shown.attached, Some(photo()));
+        assert_eq!(shown.attached, [notes(), photo()]);
         let again = attempt.request(&shown, || panic!("no new key"), T1);
         assert_eq!(again.unwrap(), sent);
-        // Without it, it is another request.
+        // Without one, it is another request.
         let bare = Form {
-            attached: None,
+            attached: vec![photo()],
             ..shown
         };
         let other = attempt.request(&bare, || Some(key(2)), T1).unwrap();
         assert_ne!(other.idempotency_key, sent.idempotency_key);
-        assert_eq!(attempt.pending_form().unwrap().attached, None);
+        assert_eq!(attempt.pending_form().unwrap().attached, [photo()]);
     }
 
     #[test]
     fn an_attachment_alone_still_makes_a_first_prompt() {
         let mut attempt = Attempt::default();
         let sent = attempt
-            .request(&with(" ", photo()), || Some(key(1)), T0)
+            .request(&with(" ", vec![photo()]), || Some(key(1)), T0)
             .unwrap();
         assert_eq!(
             sent.prompt.as_ref().map(PromptText::as_str),
@@ -833,7 +848,7 @@ mod tests {
                 agent: "w2:p1".parse().unwrap(),
                 note: None,
                 draft: None,
-                attachment: None,
+                attachments: Vec::new(),
             })
         );
         let Next::Open(Opened {

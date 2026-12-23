@@ -1,8 +1,8 @@
-//! The extras module's preview of the composer's attachment: a photo's
+//! The extras module's previews of the composer's attachments: each a photo's
 //! thumbnail (or a file's icon and name), the upload's progress and a
 //! remove button, drawn into the slot the page hands over
 //! ([`super::view::Attach`]) or the "New agent" sheet's own
-//! ([`crate::spawn::view`]). One attachment at a time.
+//! ([`crate::spawn::view`]), one under the other in the order picked.
 
 use core::cell::RefCell;
 
@@ -16,7 +16,7 @@ use super::upload;
 use crate::extras::mount::Mounted;
 use crate::ui::icons::{self, Icon};
 
-/// The preview on screen.
+/// A preview on screen.
 struct Preview {
     id: AttachmentId,
     phase: RwSignal<Phase>,
@@ -29,12 +29,13 @@ struct Preview {
 pub type Removed = Box<dyn Fn()>;
 
 thread_local! {
-    static PREVIEW: RefCell<Option<Preview>> = const { RefCell::new(None) };
+    static PREVIEWS: RefCell<Vec<Preview>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Draws attachment `id`'s preview in `slot` (replacing any other), then
-/// uploads `file` (a photo shrunk first). `removed` is called if the user
-/// removes it.
+/// Draws attachment `id`'s preview in `slot` (after any others), then
+/// uploads `file` (a photo shrunk first) once the uploads before it are
+/// over. `removed` is called if the user removes it; if its preview is gone
+/// before its turn, nothing is uploaded.
 ///
 /// # Errors
 ///
@@ -55,13 +56,17 @@ pub async fn attach(
         removed,
     );
     let thumb: Option<HtmlCanvasElement> = slot
-        .query_selector("canvas")
-        .ok()
-        .flatten()
+        .last_element_child()
+        .and_then(|preview| preview.query_selector("canvas").ok().flatten())
         .and_then(|canvas| canvas.dyn_into().ok());
+    let turn = upload::turn().await;
+    if !PREVIEWS.with_borrow(|all| all.iter().any(|p| p.id == id)) {
+        return Ok(());
+    }
     let outcome = upload::attach(&id, &file, &kind, thumb.as_ref()).await;
-    PREVIEW.with_borrow(|preview| {
-        if let Some(preview) = preview.as_ref().filter(|p| p.id == id) {
+    drop(turn);
+    PREVIEWS.with_borrow(|all| {
+        if let Some(preview) = all.iter().find(|p| p.id == id) {
             preview.phase.set(
                 outcome
                     .clone()
@@ -72,8 +77,8 @@ pub async fn attach(
     outcome
 }
 
-/// Draws `kept`, already on the bridge, in `slot` (replacing any other
-/// preview): with an icon, for the picked file is gone. `removed` as for
+/// Draws `kept`, already on the bridge, in `slot` (after any others):
+/// with an icon, for the picked file is gone. `removed` as for
 /// [`attach`].
 pub fn show(kept: Kept, slot: &HtmlElement, removed: Removed) {
     let Attachment { id, kind, phase } = kept.into();
@@ -90,11 +95,11 @@ fn draw(
     slot: &HtmlElement,
     removed: Removed,
 ) {
-    clear();
     let phase = RwSignal::new(phase);
+    let this = id.clone();
     let remove = move |_| {
         removed();
-        clear();
+        clear(&this);
     };
     let view = Mounted::new(
         slot.clone(),
@@ -119,25 +124,28 @@ fn draw(
         },
         |_| false,
     );
-    PREVIEW.set(Some(Preview {
+    let preview = Preview {
         id,
         phase,
         slot: slot.clone(),
         _view: view,
-    }));
+    };
+    PREVIEWS.with_borrow_mut(|all| all.push(preview));
 }
 
-/// Removes the preview drawn in `slot`, if it is still the one on screen
-/// (another composer may have drawn its own since).
+/// Removes the previews drawn in `slot`.
 pub fn clear_in(slot: &HtmlElement) {
-    if PREVIEW.with_borrow(|preview| preview.as_ref().is_some_and(|p| &p.slot == slot)) {
-        clear();
-    }
+    take(|preview| &preview.slot == slot);
 }
 
-/// Removes the preview, if one is on screen.
-pub fn clear() {
+/// Removes attachment `id`'s preview, if it is on screen.
+pub fn clear(id: &AttachmentId) {
+    take(|preview| &preview.id == id);
+}
+
+/// Removes the previews `gone` picks.
+fn take(gone: impl Fn(&Preview) -> bool) {
     // Dropped outside the borrow: unmounting may run arbitrary code.
-    let preview = PREVIEW.take();
-    drop(preview);
+    let taken: Vec<_> = PREVIEWS.with_borrow_mut(|all| all.extract_if(.., |p| gone(p)).collect());
+    drop(taken);
 }
