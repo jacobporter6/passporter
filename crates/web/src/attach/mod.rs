@@ -1,6 +1,6 @@
 //! Attachments from a composer (design §5), the reply bar's or the "New
-//! agent" sheet's: pick a photo or any file from the phone, see its
-//! preview, and send it with the prompt.
+//! agent" sheet's: pick photos or any files from the phone, see
+//! their previews, and send them with the prompt.
 //!
 //! - [`state`]: photo or file, the upload, the Send gate and what the
 //!   prompt carries; pure, tested on the host.

@@ -25,7 +25,7 @@ use crate::error::ValidationError;
 use crate::ids::AttachmentId;
 
 /// Most attachments one prompt may carry.
-pub const MAX_ATTACHMENTS: usize = 4;
+pub const MAX_ATTACHMENTS: usize = 10;
 
 /// The header carrying an upload's [`AttachmentId`].
 pub const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
@@ -283,7 +283,7 @@ mod tests {
             })
         );
         let many: Vec<_> = (0..=MAX_ATTACHMENTS)
-            .map(|i| id(&format!("00000000-0000-4000-8000-00000000000{i}")))
+            .map(|i| id(&format!("00000000-0000-4000-8000-{i:012}")))
             .collect();
         assert!(matches!(
             Attachments::new(many),

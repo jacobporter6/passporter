@@ -79,8 +79,8 @@ pub struct Live {
     resyncs: RwSignal<u64>,
     save_pending: StoredValue<bool>,
     drafts: StoredValue<HashMap<AgentId, String>>,
-    /// The attachment of a new agent's first prompt that was not sent.
-    kept_attachment: StoredValue<Option<(AgentId, Kept)>>,
+    /// The attachments of a new agent's first prompt that was not sent.
+    kept_attachments: StoredValue<Option<(AgentId, Vec<Kept>)>>,
     app: StoredValue<AppState>,
 }
 
@@ -99,7 +99,7 @@ impl Live {
             resyncs: RwSignal::new(0),
             save_pending: StoredValue::new(false),
             drafts: StoredValue::new(HashMap::new()),
-            kept_attachment: StoredValue::new(None),
+            kept_attachments: StoredValue::new(None),
             app: StoredValue::new(app),
         }
     }
@@ -175,29 +175,30 @@ impl Live {
         });
     }
 
-    /// The attachment kept with `id`'s draft, if any
-    /// ([`Self::keep_attachment`]).
+    /// The attachments kept with `id`'s draft, if any
+    /// ([`Self::keep_attachments`]).
     #[must_use]
-    pub fn kept_attachment(&self, id: &AgentId) -> Option<Kept> {
-        self.kept_attachment.with_value(|kept| {
+    pub fn kept_attachments(&self, id: &AgentId) -> Vec<Kept> {
+        self.kept_attachments.with_value(|kept| {
             kept.as_ref()
                 .filter(|(agent, _)| agent == id)
                 .map(|(_, kept)| kept.clone())
+                .unwrap_or_default()
         })
     }
 
-    /// Keeps `attachment` with `id`'s draft, for its composer to offer: only
-    /// the latest one, of the agent started last.
-    pub fn keep_attachment(&self, id: &AgentId, attachment: Kept) {
-        self.kept_attachment
-            .set_value(Some((id.clone(), attachment)));
+    /// Keeps `attachments` with `id`'s draft, for its composer to offer:
+    /// only those of the agent started last.
+    pub fn keep_attachments(&self, id: &AgentId, attachments: Vec<Kept>) {
+        self.kept_attachments
+            .set_value(Some((id.clone(), attachments)));
     }
 
-    /// `attachment` was sent, removed or replaced: it is not kept any more.
+    /// `attachment` was sent or removed: it is not kept any more.
     pub fn forget_attachment(&self, attachment: &AttachmentId) {
-        self.kept_attachment.update_value(|kept| {
-            if kept.as_ref().is_some_and(|(_, k)| &k.id == attachment) {
-                *kept = None;
+        self.kept_attachments.update_value(|kept| {
+            if let Some((_, kept)) = kept {
+                kept.retain(|k| &k.id != attachment);
             }
         });
     }

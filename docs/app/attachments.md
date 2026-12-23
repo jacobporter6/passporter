@@ -1,5 +1,5 @@
 ---
-description: Sending a photo or any file with a prompt. Photos are shrunk on the phone and re-encoded on the bridge with every bit of metadata dropped; files go as they are. Either way the agent gets a file path.
+description: Sending photos or any files with a prompt. Photos are shrunk on the phone and re-encoded on the bridge with every bit of metadata dropped; files go as they are. Either way the agent gets a file path.
 sidebar:
   order: 6
 sources:
@@ -10,7 +10,7 @@ sources:
 
 # Attachments
 
-The composer's paperclip sends a photo or a file with a prompt: a
+The composer's paperclip sends photos and files with a prompt: a
 screenshot of an error, a whiteboard, a PDF datasheet, a log file, a CSV.
 Nothing to configure.
 
@@ -33,8 +33,8 @@ sequenceDiagram
 
 ## Using it
 
-1. Tap the paperclip and pick a photo or a file (or take a photo, where the
-   phone's picker offers the camera).
+1. Tap the paperclip and pick one or more photos or files (or take a photo,
+   where the phone's picker offers the camera).
 2. A photo shows its thumbnail, a file its name; the upload starts at once,
    while you type.
 3. Send. The prompt waits for the upload, then goes through the
@@ -45,7 +45,11 @@ The first prompt of a [new agent](new-agents.md) takes an attachment the
 same way: the paperclip is beside the prompt in the **New agent** sheet, and
 Start waits for the upload.
 
-One attachment per message from the composer (the API takes up to four).
+Up to ten attachments per message, picked together or a few at a time; each
+has its own preview and remove button, and the agent gets them in the order
+they were picked. They upload one after another, and Send waits for all of
+them. If one fails, remove it to send the rest.
+
 A photo this phone's browser can't decode (HEIC on some phones) goes as a
 file, unshrunk.
 
@@ -73,7 +77,7 @@ writes with a symlink.
   location survives.
 - A file is stored byte for byte: whatever metadata it carries (a PDF's
   author, a document's revision history) reaches the agent.
-- 25 MiB per upload, 30 uploads per device per 10 minutes, at most 512
+- 25 MiB per upload, 60 uploads per device per 10 minutes, at most 512
   stored at once.
 - Each attachment is deleted 7 days after upload; a prompt naming it after
   that is refused, and the phone says to attach it again.

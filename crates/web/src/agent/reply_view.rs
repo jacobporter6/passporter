@@ -117,7 +117,7 @@ struct Sender {
     note: RwSignal<Option<FollowUp>>,
     /// Saved drafts, for notes given back once this bar is gone.
     live: Live,
-    /// The composer's attachment.
+    /// The composer's attachments.
     attach: Attach,
 }
 
@@ -132,12 +132,12 @@ impl Sender {
     /// key and the right current seq for its kind, into the outbox. The
     /// action, if the outbox took it as new.
     fn submit(&self, draft: &Draft) -> Option<Action> {
-        self.submit_with(draft, None)
+        self.submit_with(draft, &[])
     }
 
-    /// [`Self::submit`], a prompt carrying `attached` (once it is on the
-    /// bridge); the attachment leaves the composer with the text.
-    fn submit_with(&self, draft: &Draft, attached: Option<&Attachment>) -> Option<Action> {
+    /// [`Self::submit`], a prompt carrying `attached` (once they are on the
+    /// bridge); the attachments leave the composer with the text.
+    fn submit_with(&self, draft: &Draft, attached: &[Attachment]) -> Option<Action> {
         // Interrupts never wait: they are the emergency control.
         let answers = matches!(draft, Draft::Keys(_) | Draft::Choose { .. });
         if answers && self.busy() {
@@ -178,11 +178,9 @@ impl Sender {
         };
         let sender = self.clone();
         let decided = action.clone();
-        let attached = attached.map(|attached| attached.id.clone());
+        let attached: Vec<_> = attached.iter().map(|a| a.id.clone()).collect();
         let queued = Box::new(move || {
-            if let Some(attached) = &attached {
-                sender.attach.sent(attached);
-            }
+            sender.attach.sent(&attached);
             // Safe in the outbox now. Only clear what was sent, not what
             // was typed since.
             let text = sender.text;
@@ -661,7 +659,7 @@ fn Composer(
     let text = sender.text;
     let attach = sender.attach;
     let invalid = RwSignal::new(None::<String>);
-    let gate = move || text.with(|t| attach.attached.with(|a| attach::state::gate(t, a.as_ref())));
+    let gate = move || text.with(|t| attach.attached.with(|a| attach::state::gate(t, a)));
     let submit = {
         let sender = sender.clone();
         move || {
@@ -669,11 +667,10 @@ fn Composer(
                 return;
             }
             let attached = attach.attached.get_untracked();
-            let kind = attached.as_ref().map(|a| &a.kind);
-            match attach::state::prompt_text(&text.get_untracked(), kind) {
+            match attach::state::prompt_text(&text.get_untracked(), &attached) {
                 Ok(prompt) => {
                     invalid.set(None);
-                    sender.submit_with(&Draft::Prompt(prompt), attached.as_ref());
+                    sender.submit_with(&Draft::Prompt(prompt), &attached);
                 }
                 Err(e) => invalid.set(Some(format!("Can't send this: {e}"))),
             }

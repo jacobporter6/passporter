@@ -854,6 +854,126 @@ async fn file(page: &Page<'_>, bridge: &Bridge, herdr: &FakeHerdr, state_dir: &P
     .await;
 }
 
+/// What the scenario with several attachments types with them.
+const SEVERAL_PROMPT: &str = "Compare all of these";
+
+/// Hands the composer's attach button `files` (script making an array of
+/// `File`s) in one go, as the phone's picker does when several are chosen.
+async fn pick_several(page: &Page<'_>, files: &str) {
+    page.eval(&format!(
+        "(async () => {{
+            const board = (colour, name) => new Promise((ok) => {{
+                const canvas = document.createElement('canvas');
+                canvas.width = 3000;
+                canvas.height = 2000;
+                const g = canvas.getContext('2d');
+                g.fillStyle = colour;
+                g.fillRect(0, 0, 3000, 2000);
+                canvas.toBlob((blob) => ok(new File([blob], name, {{ type: 'image/png' }})), 'image/png');
+            }});
+            const note = (name) => new File([name], name, {{ type: 'text/plain' }});
+            const input = document.querySelector('.composer .attach-button input[type=file]');
+            const picked = new DataTransfer();
+            for (const file of {files}) picked.items.add(file);
+            input.files = picked.files;
+            input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            return input.multiple;
+        }})()"
+    ))
+    .await
+    .map(|multiple| assert_eq!(multiple, serde_json::Value::Bool(true), "the picker offers several"))
+    .expect("picks several");
+}
+
+/// Several attachments on one message: two photos and two files picked
+/// together, then another picked after, each get their own preview; one
+/// can be removed alone; and Send names the rest in the order they were
+/// picked. More than a message takes is refused, keeping the first ten.
+async fn several(page: &Page<'_>, bridge: &Bridge, herdr: &FakeHerdr) {
+    let previews = |n: usize| {
+        format!(
+            "document.querySelectorAll('.attach-preview').length === {n} \
+             && document.querySelectorAll('.attach-uploading, .attach-failed').length === 0"
+        )
+    };
+    type_draft(page, SEVERAL_PROMPT).await;
+    pick_several(
+        page,
+        "[await board('#1b5e20', 'a.png'), note('one.txt'), await board('#b71c1c', 'b.png'), note('two.txt')]",
+    )
+    .await;
+    pick_several(page, "[note('three.txt')]").await;
+    expect(page, bridge, &previews(5), "all five upload").await;
+    expect(
+        page,
+        bridge,
+        "(() => {
+            const pixel = (at) => {
+                const canvas = document.querySelectorAll('.attach-preview')[at].querySelector('canvas');
+                return [...canvas.getContext('2d').getImageData(5, 5, 1, 1).data.slice(0, 3)].join();
+            };
+            return pixel(0) === '27,94,32' && pixel(2) === '183,28,28';
+        })()",
+        "each photo has its own thumbnail",
+    )
+    .await;
+    fits_narrow(page, bridge, "several attachments").await;
+    page.eval("document.querySelectorAll('.attach-preview')[1].querySelector('button').click()")
+        .await
+        .expect("removes one.txt");
+    expect(page, bridge, &previews(4), "only that one goes").await;
+    click(page, ".send-button").await;
+    let sent = sent_with(bridge, herdr, SEVERAL_PROMPT).await;
+    let (lines, _) = sent.split_once("\n\n").expect("lines, then the words");
+    let kinds: Vec<_> = lines
+        .lines()
+        .map(|line| {
+            let (what, path) = line.split_once(": ").expect("an attachment line");
+            let path = path.trim_start_matches('@');
+            assert!(Path::new(path).is_file(), "a stored file: {sent}");
+            (what, path.rsplit("--").next().unwrap_or_default())
+        })
+        .collect();
+    assert!(
+        matches!(
+            kinds.as_slice(),
+            [
+                ("Attached image", _),
+                ("Attached image", _),
+                ("Attached file", "two.txt"),
+                ("Attached file", "three.txt"),
+            ]
+        ),
+        "in the order picked: {sent}"
+    );
+    expect(
+        page,
+        bridge,
+        "!document.querySelector('.attach-preview')",
+        "all leave the composer",
+    )
+    .await;
+    pick_several(
+        page,
+        "Array.from({ length: 12 }, (_, i) => note(`n${i}.txt`))",
+    )
+    .await;
+    expect(page, bridge, &previews(10), "the first ten are taken").await;
+    expect(
+        page,
+        bridge,
+        "document.body.textContent.includes('A message takes at most 10 attachments.')",
+        "and the user is told why",
+    )
+    .await;
+    page.eval(
+        "document.querySelectorAll('.attach-preview button').forEach((remove) => remove.click())",
+    )
+    .await
+    .expect("removes them all");
+    expect(page, bridge, &previews(0), "the composer is empty again").await;
+}
+
 /// Terminal mode on the finished agent, whose reply asks for a `!`
 /// command in its session and offers a decoy for another terminal: both
 /// show as chips, in order; tapping the `!` one and confirming "Run here
@@ -973,6 +1093,7 @@ async fn phone_secure() {
     app_dictation(&page, bridge).await;
     photo(&page, bridge, &rig.herdr, &rig.state_dir).await;
     file(&page, bridge, &rig.herdr, &rig.state_dir).await;
+    several(&page, bridge, &rig.herdr).await;
     command_from_message(&page, bridge, &rig.herdr).await;
     assert_eq!(rig.whisper.served(), 1, "the take was transcribed once");
     rig.assert_no_problems();

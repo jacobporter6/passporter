@@ -58,8 +58,8 @@ pub fn extras_unmount(surface: &str) {
 }
 
 /// [`attach::preview::attach`]: draws attachment `id`'s preview in `slot`,
-/// then uploads `file` (a photo shrunk first); `removed` is called if the
-/// user removes it.
+/// then uploads `file` (a photo shrunk first); `removed` is called
+/// with `id` if the user removes it.
 /// A promise of `undefined` once it is on the bridge, or of the failure's
 /// text.
 #[wasm_bindgen]
@@ -67,7 +67,10 @@ pub fn extras_attach(id: &str, file: File, slot: HtmlElement, removed: Function)
     let id = AttachmentId::new(id);
     future_to_promise(async move {
         let outcome = match id {
-            Ok(id) => attach::preview::attach(id, file, slot, calls(removed)).await,
+            Ok(id) => {
+                let removed = calls(removed, &id);
+                attach::preview::attach(id, file, slot, removed).await
+            }
             Err(error) => Err(error.to_string()),
         };
         Ok(outcome.map_or_else(|why| JsValue::from_str(&why), |()| JsValue::UNDEFINED))
@@ -80,14 +83,16 @@ pub fn extras_attach(id: &str, file: File, slot: HtmlElement, removed: Function)
 #[wasm_bindgen]
 pub fn extras_attach_show(id: &str, name: Option<String>, slot: &HtmlElement, removed: Function) {
     if let Ok(id) = AttachmentId::new(id) {
-        attach::preview::show(Kept { id, name }, slot, calls(removed));
+        let removed = calls(removed, &id);
+        attach::preview::show(Kept { id, name }, slot, removed);
     }
 }
 
-/// Calls `f`, the page's, without arguments.
-fn calls(f: Function) -> Removed {
+/// Calls `f`, the page's, with `id`.
+fn calls(f: Function, id: &AttachmentId) -> Removed {
+    let id = JsValue::from_str(id.as_str());
     Box::new(move || {
-        let _ = f.call0(&JsValue::NULL);
+        let _ = f.call1(&JsValue::NULL, &id);
     })
 }
 
@@ -99,10 +104,12 @@ pub fn extras_resume(kind: String, id: String) -> Promise {
     future_to_promise(async move { Ok(history::resume::run_named(&kind, &id).await) })
 }
 
-/// [`attach::preview::clear`]: removes the attachment's preview.
+/// [`attach::preview::clear`]: removes attachment `id`'s preview.
 #[wasm_bindgen]
-pub fn extras_attach_clear() {
-    attach::preview::clear();
+pub fn extras_attach_clear(id: &str) {
+    if let Ok(id) = AttachmentId::new(id) {
+        attach::preview::clear(&id);
+    }
 }
 
 fn main() {}

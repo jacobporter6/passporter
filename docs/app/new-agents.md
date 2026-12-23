@@ -30,7 +30,7 @@ bridge config has a `[spawn]` table.
    folder, then picks it.
 3. Optionally give the session a **Name** (up to 40 characters, one line,
    say "fix login bug") and type or dictate a first prompt. The paperclip
-   attaches a photo or file to it, as in an agent's composer; Start waits
+   attaches photos or files to it, as in an agent's composer; Start waits
    for the upload. With an attachment and no words, the prompt asks the
    agent to look at it.
 4. **Start.** Once the agent appears in the live list, the app opens it.

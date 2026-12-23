@@ -19,7 +19,7 @@ use web_sys::{File, HtmlDivElement, HtmlElement};
 use super::hold::{HOLD_MS, Hold};
 use super::sheet::{self, Attempt, Form, Made, Next, Project};
 use crate::attach::preview;
-use crate::attach::state::{Attachment, Kept, Kind};
+use crate::attach::state::{Attachment, Kept, Kind, full_text, has_room, settle};
 use crate::attach::view::AttachButton;
 use crate::extras::mount::{self, Mounted};
 use crate::extras::{Ask, Surface};
@@ -129,7 +129,7 @@ fn Sheet(form: RwSignal<Form>) -> impl IntoView {
             let next = sheet::next(
                 mount::api().spawn(&request).await,
                 request.prompt.clone(),
-                attached.as_ref(),
+                &attached,
             );
             if next.is_final() {
                 ATTEMPT.with_borrow_mut(Attempt::settle);
@@ -213,7 +213,7 @@ fn SpawnForm(options: SpawnOptions, form: RwSignal<Form>, phase: RwSignal<Phase>
         }
     });
     let preview = NodeRef::<leptos::html::Div>::new();
-    show_attachment(form, preview);
+    show_attachments(form, preview);
     // A project made here joins the list without redrawing the rest (the
     // prompt's dictation keeps going).
     let projects = RwSignal::new(sheet::grouped(&options));
@@ -286,9 +286,7 @@ fn SpawnForm(options: SpawnOptions, form: RwSignal<Form>, phase: RwSignal<Phase>
                 <AttachButton
                     disabled=Signal::derive(busy)
                     on_pick=move |file| {
-                        if let Some(slot) = preview.get_untracked() {
-                            pick(form, file, slot);
-                        }
+                        preview.get_untracked().is_some_and(|slot| pick(form, file, slot))
                     }
                 />
                 <textarea
@@ -306,15 +304,17 @@ fn SpawnForm(options: SpawnOptions, form: RwSignal<Form>, phase: RwSignal<Phase>
     }
 }
 
-/// Draws the attachment of an undecided request shown again in `slot`, and
-/// removes whatever preview is there when the sheet closes.
-fn show_attachment(form: RwSignal<Form>, slot: NodeRef<leptos::html::Div>) {
+/// Draws the attachments of an undecided request shown again in `slot`, and
+/// removes whatever previews are there when the sheet closes.
+fn show_attachments(form: RwSignal<Form>, slot: NodeRef<leptos::html::Div>) {
     let drawn = StoredValue::new_local(None::<HtmlDivElement>);
     slot.on_load(move |slot| {
         drawn.set_value(Some(slot.clone()));
-        let kept = form.with_untracked(|f| f.attached.as_ref().and_then(Kept::of));
-        if let Some(kept) = kept {
-            preview::show(kept, &slot, Box::new(move || remove_attachment(form)));
+        let kept: Vec<_> =
+            form.with_untracked(|f| f.attached.iter().filter_map(Kept::of).collect());
+        for kept in kept {
+            let removed = removes(form, kept.id.clone());
+            preview::show(kept, &slot, removed);
         }
     });
     on_cleanup(move || {
@@ -324,31 +324,35 @@ fn show_attachment(form: RwSignal<Form>, slot: NodeRef<leptos::html::Div>) {
     });
 }
 
-/// The user picked `file` for the first prompt: it replaces any other, its
-/// preview is drawn in `slot` and its upload starts.
-fn pick(form: RwSignal<Form>, file: &File, slot: HtmlDivElement) {
+/// The user picked `file` for the first prompt: it joins any others, its
+/// preview is drawn in `slot` and its upload starts. False if it could not
+/// be taken (the user is told why).
+fn pick(form: RwSignal<Form>, file: &File, slot: HtmlDivElement) -> bool {
+    if !form.with_untracked(|f| has_room(&f.attached)) {
+        mount::toast(&full_text());
+        return false;
+    }
     let Some(id) = random_key().and_then(|key| AttachmentId::new(key.as_str()).ok()) else {
         mount::toast("This browser can't generate secure random ids.");
-        return;
+        return false;
     };
     let kind = Kind::of(&file.type_(), &file.name());
-    form.update(|f| f.attached = Some(Attachment::new(id.clone(), kind)));
+    form.update(|f| f.attached.push(Attachment::new(id.clone(), kind)));
     let file = file.clone();
     spawn_local(async move {
-        let removed = Box::new(move || remove_attachment(form));
+        let removed = removes(form, id.clone());
         let outcome = preview::attach(id.clone(), file, slot.into(), removed).await;
         // The sheet may have closed meanwhile.
-        let _ = form.try_update(|f| {
-            if let Some(attached) = &mut f.attached {
-                attached.settle(&id, outcome);
-            }
-        });
+        let _ = form.try_update(|f| settle(&mut f.attached, &id, outcome));
     });
+    true
 }
 
-/// The user removed the attachment from its preview.
-fn remove_attachment(form: RwSignal<Form>) {
-    let _ = form.try_update(|f| f.attached = None);
+/// What the remove button of attachment `id`'s preview does.
+fn removes(form: RwSignal<Form>, id: AttachmentId) -> preview::Removed {
+    Box::new(move || {
+        let _ = form.try_update(|f| f.attached.retain(|a| a.id != id));
+    })
 }
 
 /// "New project…": a name and what it starts with, then Create, which

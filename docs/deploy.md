@@ -812,10 +812,10 @@ with a symlink.
 ### Limits and retention
 
 - 25 MiB per upload (`413` beyond it), two minutes to send it;
-- 30 uploads per device per 10 minutes (`429` with `Retry-After`; replays
+- 60 uploads per device per 10 minutes (`429` with `Retry-After`; replays
   are free);
 - at most 512 stored at once (`507` beyond it);
-- up to 4 attachments per prompt; prompts with attachments are refused from
+- up to 10 attachments per prompt; prompts with attachments are refused from
   the car (`403` `car_policy`);
 - each attachment is deleted 7 days after upload by a sweep that runs every
   10 minutes; a prompt naming it after that is refused (`unknown_attachment`),

@@ -3537,6 +3537,14 @@ details[open] > .tool-summary::before {
   cursor: default;
 }
 
+/* Two previews and a bit of the third: more scroll, so a full message
+   never pushes the thread off the screen. */
+.attach-slot {
+  max-height: 170px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
 .attach-slot:empty {
   display: none;
 }

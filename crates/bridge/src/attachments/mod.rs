@@ -125,7 +125,7 @@ pub struct AttachmentSettings {
 
 impl AttachmentSettings {
     /// Defaults for `dir`: 25 MiB per upload with two minutes to send it,
-    /// 512 stored, 30 uploads per device per 10 minutes, kept 7 days and
+    /// 512 stored, 60 uploads per device per 10 minutes, kept 7 days and
     /// swept every 10 minutes; two decodes at a time, waited for up to 30
     /// seconds.
     #[must_use]
@@ -136,7 +136,7 @@ impl AttachmentSettings {
             upload_timeout: Duration::from_mins(2),
             max_stored: 512,
             rate: RateLimit {
-                requests: 30,
+                requests: 60,
                 window: Duration::from_mins(10),
             },
             retention: Duration::from_hours(7 * 24),

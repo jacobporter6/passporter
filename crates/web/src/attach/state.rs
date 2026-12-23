@@ -1,8 +1,10 @@
-//! The composer's attachment, pure so it is tested on the host: whether it
-//! is a photo or a file, where its upload is, whether Send may go, and
+//! The composer's attachments, pure so they are tested on the host: whether
+//! each is a photo or a file, where its upload is, whether Send may go, and
 //! what the prompt carries.
 
-use protocol::{Action, ActionKind, AttachmentId, Attachments, PromptText, ValidationError};
+use protocol::{
+    Action, ActionKind, AttachmentId, Attachments, MAX_ATTACHMENTS, PromptText, ValidationError,
+};
 
 /// Longest edge of the image the phone uploads, in pixels: plenty for an
 /// agent to read a screenshot or see a board, small over mobile data.
@@ -13,8 +15,12 @@ pub const JPEG_QUALITY: f64 = 0.85;
 pub const THUMB_EDGE: u32 = 56;
 /// What a photo sent without words says, so the agent knows to look.
 pub const PHOTO_ONLY_TEXT: &str = "Please look at the attached image.";
+/// What several photos sent without words say.
+pub const PHOTOS_ONLY_TEXT: &str = "Please look at the attached images.";
 /// What a file sent without words says.
 pub const FILE_ONLY_TEXT: &str = "Please look at the attached file.";
+/// What several attachments, not all photos, sent without words say.
+pub const FILES_ONLY_TEXT: &str = "Please look at the attached files.";
 /// Declared types the browser decodes, so they go as photos: shrunk to
 /// [`MAX_EDGE`] and re-encoded as JPEG. Anything else goes as a file.
 const PHOTO_TYPES: [&str; 6] = [
@@ -94,7 +100,7 @@ impl Phase {
     }
 }
 
-/// The photo or file attached to the composer.
+/// A photo or file attached to the composer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attachment {
     /// Its id, picked here: also the upload's idempotency key.
@@ -116,15 +122,6 @@ impl Attachment {
         }
     }
 
-    /// The upload of attachment `id` ended with `outcome` (a failure's text).
-    /// Ignored unless this is still that photo: a removed or replaced
-    /// photo's late answer changes nothing.
-    pub fn settle(&mut self, id: &AttachmentId, outcome: Result<(), String>) {
-        if &self.id == id {
-            self.phase = outcome.map_or_else(Phase::Failed, |()| Phase::Ready);
-        }
-    }
-
     /// The failure's text, if the upload failed.
     #[must_use]
     pub fn failure(&self) -> Option<&str> {
@@ -132,6 +129,27 @@ impl Attachment {
             Phase::Failed(why) => Some(why),
             Phase::Uploading | Phase::Ready => None,
         }
+    }
+}
+
+/// What to say when more is picked than [`has_room`] allows.
+#[must_use]
+pub fn full_text() -> String {
+    format!("A message takes at most {MAX_ATTACHMENTS} attachments.")
+}
+
+/// Whether a message carrying `attached` may take one more.
+#[must_use]
+pub const fn has_room(attached: &[Attachment]) -> bool {
+    attached.len() < MAX_ATTACHMENTS
+}
+
+/// The upload of attachment `id` ended with `outcome` (a failure's text).
+/// Ignored unless it is still among `attached`: a removed one's late
+/// answer changes nothing.
+pub fn settle(attached: &mut [Attachment], id: &AttachmentId, outcome: Result<(), String>) {
+    if let Some(attachment) = attached.iter_mut().find(|a| &a.id == id) {
+        attachment.phase = outcome.map_or_else(Phase::Failed, |()| Phase::Ready);
     }
 }
 
@@ -176,9 +194,9 @@ impl From<Kept> for Attachment {
 pub enum Gate {
     /// Nothing to send.
     Empty,
-    /// The attachment is still uploading.
+    /// An attachment is still uploading.
     Waiting,
-    /// The attachment failed: remove it (or attach it again) first.
+    /// An attachment failed: remove it (or attach it again) first.
     Blocked,
     /// Send.
     Ready,
@@ -186,39 +204,46 @@ pub enum Gate {
 
 /// Whether the composer's `text` and `attached` may be sent now.
 #[must_use]
-pub fn gate(text: &str, attached: Option<&Attachment>) -> Gate {
-    match attached.map(|attached| &attached.phase) {
-        None if text.trim().is_empty() => Gate::Empty,
-        None | Some(Phase::Ready) => Gate::Ready,
-        Some(Phase::Uploading) => Gate::Waiting,
-        Some(Phase::Failed(_)) => Gate::Blocked,
+pub fn gate(text: &str, attached: &[Attachment]) -> Gate {
+    if attached.is_empty() && text.trim().is_empty() {
+        Gate::Empty
+    } else if attached.iter().any(|a| a.failure().is_some()) {
+        Gate::Blocked
+    } else if attached.iter().any(|a| a.phase == Phase::Uploading) {
+        Gate::Waiting
+    } else {
+        Gate::Ready
     }
 }
 
-/// The prompt text for the composer's `text`: as typed, or
-/// [`PHOTO_ONLY_TEXT`] or [`FILE_ONLY_TEXT`] when only an attachment of
-/// `kind` goes.
+/// The prompt text for the composer's `text`: as typed, or words asking
+/// to look at what is `attached` when only that goes.
 ///
 /// # Errors
 ///
 /// The text is not a valid prompt (too long, a control character), or
 /// empty without an attachment.
-pub fn prompt_text(text: &str, kind: Option<&Kind>) -> Result<PromptText, ValidationError> {
+pub fn prompt_text(text: &str, attached: &[Attachment]) -> Result<PromptText, ValidationError> {
     let text = text.trim_end();
-    match kind {
-        Some(Kind::Photo) if text.trim().is_empty() => PromptText::new(PHOTO_ONLY_TEXT),
-        Some(Kind::File { .. }) if text.trim().is_empty() => PromptText::new(FILE_ONLY_TEXT),
-        _ => PromptText::new(text),
+    if !text.is_empty() {
+        return PromptText::new(text);
     }
+    PromptText::new(match attached {
+        [] => text,
+        [one] if one.kind.is_photo() => PHOTO_ONLY_TEXT,
+        [_] => FILE_ONLY_TEXT,
+        many if many.iter().all(|a| a.kind.is_photo()) => PHOTOS_ONLY_TEXT,
+        _ => FILES_ONLY_TEXT,
+    })
 }
 
-/// `action` carrying `attached`, if it is a prompt and the attachment is
-/// on the bridge; otherwise `action` as it was.
+/// `action` carrying `attached` in order, if it is a prompt and they are
+/// all on the bridge; otherwise `action` as it was.
 #[must_use]
-pub fn attach(mut action: Action, attached: Option<&Attachment>) -> Action {
-    if let (ActionKind::Prompt(prompt), Some(attached)) = (&mut action.kind, attached)
-        && attached.phase == Phase::Ready
-        && let Ok(attachments) = Attachments::new(vec![attached.id.clone()])
+pub fn attach(mut action: Action, attached: &[Attachment]) -> Action {
+    if let ActionKind::Prompt(prompt) = &mut action.kind
+        && attached.iter().all(|a| a.phase == Phase::Ready)
+        && let Ok(attachments) = Attachments::new(attached.iter().map(|a| a.id.clone()).collect())
     {
         prompt.attachments = attachments;
     }
@@ -297,17 +322,42 @@ mod tests {
 
     #[test]
     fn send_waits_for_the_upload() {
-        assert_eq!(gate("", None), Gate::Empty);
-        assert_eq!(gate("  \n", None), Gate::Empty);
-        assert_eq!(gate("hi", None), Gate::Ready);
-        let mut photo = Attachment::new(id(A), Kind::Photo);
-        assert_eq!(gate("", Some(&photo)), Gate::Waiting);
-        assert_eq!(gate("hi", Some(&photo)), Gate::Waiting);
-        photo.settle(&id(A), Ok(()));
-        assert_eq!(gate("", Some(&photo)), Gate::Ready);
-        photo.settle(&id(A), Err("no".into()));
-        assert_eq!(gate("hi", Some(&photo)), Gate::Blocked);
-        assert_eq!(photo.failure(), Some("no"));
+        assert_eq!(gate("", &[]), Gate::Empty);
+        assert_eq!(gate("  \n", &[]), Gate::Empty);
+        assert_eq!(gate("hi", &[]), Gate::Ready);
+        let mut photo = [Attachment::new(id(A), Kind::Photo)];
+        assert_eq!(gate("", &photo), Gate::Waiting);
+        assert_eq!(gate("hi", &photo), Gate::Waiting);
+        settle(&mut photo, &id(A), Ok(()));
+        assert_eq!(gate("", &photo), Gate::Ready);
+        settle(&mut photo, &id(A), Err("no".into()));
+        assert_eq!(gate("hi", &photo), Gate::Blocked);
+        assert_eq!(photo[0].failure(), Some("no"));
+    }
+
+    #[test]
+    fn send_waits_for_every_upload_and_one_failure_blocks_it() {
+        let mut two = [
+            Attachment::new(id(A), Kind::Photo),
+            Attachment::new(id(B), pdf()),
+        ];
+        settle(&mut two, &id(B), Ok(()));
+        assert_eq!(two[0].phase, Phase::Uploading);
+        assert_eq!(gate("hi", &two), Gate::Waiting);
+        settle(&mut two, &id(A), Ok(()));
+        assert_eq!(gate("hi", &two), Gate::Ready);
+        settle(&mut two, &id(B), Err("no".into()));
+        assert_eq!(gate("hi", &two), Gate::Blocked);
+        assert_eq!(attach(prompt("see"), &two), prompt("see"));
+    }
+
+    #[test]
+    fn a_message_has_room_for_as_many_as_a_prompt_may_carry() {
+        let mut attached = vec![ready(A); MAX_ATTACHMENTS - 1];
+        assert!(has_room(&attached));
+        attached.push(ready(B));
+        assert!(!has_room(&attached));
+        assert!(full_text().contains(&MAX_ATTACHMENTS.to_string()));
     }
 
     #[test]
@@ -341,10 +391,10 @@ mod tests {
 
     #[test]
     fn a_late_answer_for_another_photo_changes_nothing() {
-        let mut photo = Attachment::new(id(B), Kind::Photo);
-        photo.settle(&id(A), Ok(()));
-        assert_eq!(photo.phase, Phase::Uploading);
-        assert_eq!(photo.failure(), None);
+        let mut photo = [Attachment::new(id(B), Kind::Photo)];
+        settle(&mut photo, &id(A), Ok(()));
+        assert_eq!(photo[0].phase, Phase::Uploading);
+        assert_eq!(photo[0].failure(), None);
     }
 
     #[test]
@@ -361,32 +411,41 @@ mod tests {
 
     #[test]
     fn an_attachment_alone_says_to_look_at_it() {
-        let photo = Some(&Kind::Photo);
-        assert_eq!(prompt_text("", photo).unwrap().as_str(), PHOTO_ONLY_TEXT);
-        assert_eq!(prompt_text("  ", photo).unwrap().as_str(), PHOTO_ONLY_TEXT);
+        let said = |text, attached: &[Attachment]| {
+            prompt_text(text, attached).map(|said| said.as_str().to_owned())
+        };
+        let photo = [ready(A)];
+        let file = Attachment {
+            kind: pdf(),
+            ..ready(B)
+        };
+        assert_eq!(said("", &photo).unwrap(), PHOTO_ONLY_TEXT);
+        assert_eq!(said("  ", &photo).unwrap(), PHOTO_ONLY_TEXT);
         assert_eq!(
-            prompt_text("", Some(&pdf())).unwrap().as_str(),
+            said("", std::slice::from_ref(&file)).unwrap(),
             FILE_ONLY_TEXT
         );
-        assert_eq!(prompt_text("why?\n", photo).unwrap().as_str(), "why?");
-        assert_eq!(prompt_text("why?  ", None).unwrap().as_str(), "why?");
-        assert!(prompt_text("", None).is_err());
-        assert!(prompt_text("\u{1b}[A", photo).is_err());
+        assert_eq!(said("", &[ready(A), ready(B)]).unwrap(), PHOTOS_ONLY_TEXT);
+        assert_eq!(said("", &[ready(A), file]).unwrap(), FILES_ONLY_TEXT);
+        assert_eq!(said("why?\n", &photo).unwrap(), "why?");
+        assert_eq!(said("why?  ", &[]).unwrap(), "why?");
+        assert!(said("", &[]).is_err());
+        assert!(said("\u{1b}[A", &photo).is_err());
     }
 
     #[test]
-    fn only_a_ready_photo_rides_on_a_prompt() {
-        let carried = attach(prompt("see"), Some(&ready(A)));
+    fn only_ready_attachments_ride_on_a_prompt_in_order() {
+        let carried = attach(prompt("see"), &[ready(B), ready(A)]);
         let ActionKind::Prompt(payload) = &carried.kind else {
             panic!("a prompt");
         };
-        assert_eq!(payload.attachments.as_slice(), [id(A)]);
-        let uploading = attach(prompt("see"), Some(&Attachment::new(id(A), pdf())));
+        assert_eq!(payload.attachments.as_slice(), [id(B), id(A)]);
+        let uploading = attach(prompt("see"), &[ready(B), Attachment::new(id(A), pdf())]);
         assert_eq!(uploading, prompt("see"));
-        assert_eq!(attach(prompt("see"), None), prompt("see"));
+        assert_eq!(attach(prompt("see"), &[]), prompt("see"));
         let mut interrupt = prompt("x");
         interrupt.kind = ActionKind::Interrupt(protocol::InterruptPayload {});
-        assert_eq!(attach(interrupt.clone(), Some(&ready(A))), interrupt);
+        assert_eq!(attach(interrupt.clone(), &[ready(A)]), interrupt);
     }
 
     #[test]
