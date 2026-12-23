@@ -37,8 +37,9 @@
 //! A prompt's `attachments` must all belong to the sending device and
 //! still exist ([`Attachments::resolve`]; otherwise `unknown_attachment`).
 //! Each adds one line before the text ([`prompt_text`]), naming the file by
-//! its absolute path (`Attached image:` for a photo, `Attached file:` for
-//! anything else):
+//! its absolute path (`Attached image:` for a photo, `Attached video:` for
+//! the page of a video ([`crate::videos`]), `Attached file:` for anything
+//! else):
 //!
 //! - Claude Code: `Attached image: @/abs/path.jpg`. An `@` mention attaches
 //!   the image to the message itself, with no tool call and no permission
@@ -79,7 +80,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use protocol::{
     ATTACHMENT_NAME_HEADER, AgentKind, AttachmentContent, AttachmentId, AttachmentReceipt,
-    FileName, IDEMPOTENCY_KEY_HEADER,
+    FileName, IDEMPOTENCY_KEY_HEADER, ImageType,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
@@ -91,6 +92,7 @@ use crate::actions::{Budget, retry_after_secs};
 use crate::auth::{RateLimit, RateLimiter};
 use crate::server::{AppState, ClientAddr, Principal};
 use crate::shutdown::Shutdown;
+use crate::videos::Videos;
 
 /// The attachments directory's name in the state dir.
 pub const DIR: &str = "attachments";
@@ -153,8 +155,28 @@ pub(crate) struct Attached {
     pub(crate) id: AttachmentId,
     /// The stored file's absolute path.
     pub(crate) path: PathBuf,
-    pub(crate) content: AttachmentContent,
+    pub(crate) content: Content,
     pub(crate) bytes: u64,
+}
+
+/// What a prompt carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Content {
+    /// A photo, re-encoded by the bridge.
+    Image(ImageType),
+    /// A file, stored as sent.
+    File,
+    /// A video, taken apart by [`crate::videos`]: the path is its page.
+    Video,
+}
+
+impl From<&AttachmentContent> for Content {
+    fn from(content: &AttachmentContent) -> Self {
+        match content {
+            AttachmentContent::Image { media_type, .. } => Self::Image(*media_type),
+            AttachmentContent::File { .. } => Self::File,
+        }
+    }
 }
 
 /// One stored attachment, in memory.
@@ -178,6 +200,8 @@ struct Inner {
 pub struct Attachments {
     settings: AttachmentSettings,
     store: Store,
+    /// Videos, which prompts carry the same way.
+    videos: Arc<Videos>,
     inner: Mutex<Inner>,
     limit: RateLimiter<Budget>,
     /// [`AttachmentSettings::max_decodes`] permits; one is held for each
@@ -274,8 +298,9 @@ impl Drop for Uploading<'_> {
 
 impl Attachments {
     /// Opens the directory (creating it `0700`) and indexes what is
-    /// stored, deleting leftovers. Blocking.
-    pub fn open(settings: AttachmentSettings) -> io::Result<Self> {
+    /// stored, deleting leftovers. A prompt may carry `videos` too.
+    /// Blocking.
+    pub fn open(settings: AttachmentSettings, videos: Arc<Videos>) -> io::Result<Self> {
         let store = Store::open(&settings.dir)?;
         let stored = store
             .load()?
@@ -295,6 +320,7 @@ impl Attachments {
             decodes: Arc::new(Semaphore::new(settings.max_decodes)),
             settings,
             store,
+            videos,
             inner: Mutex::new(Inner {
                 stored,
                 uploading: HashSet::new(),
@@ -445,12 +471,20 @@ impl Attachments {
                 Some(held) if held.record.owner == device => Ok(Attached {
                     id: id.clone(),
                     path: self.store.data_path(id, &held.record.content),
-                    content: held.record.content.clone(),
+                    content: Content::from(&held.record.content),
                     bytes: held.record.bytes,
                 }),
-                _ => Err(id.clone()),
+                Some(_) => Err(id.clone()),
+                None => self.videos.resolve(device, id).ok_or_else(|| id.clone()),
             })
             .collect()
+    }
+
+    /// A prompt carrying `attached` is on its way to an agent.
+    pub(crate) fn sent(&self, attached: &[Attached]) {
+        for video in attached.iter().filter(|a| a.content == Content::Video) {
+            self.videos.sent(&video.id);
+        }
     }
 
     /// Runs [`Self::sweep`] every [`AttachmentSettings::sweep_every`] until
@@ -523,8 +557,9 @@ pub(crate) fn prompt_text(text: &str, kind: AgentKind, attached: &[Attached]) ->
         let mention = at_mentions && !path.contains(char::is_whitespace);
         let at = if mention { "@" } else { "" };
         let what = match attachment.content {
-            AttachmentContent::Image { .. } => "image",
-            AttachmentContent::File { .. } => "file",
+            Content::Image(_) => "image",
+            Content::File => "file",
+            Content::Video => "video",
         };
         let _ = writeln!(out, "Attached {what}: {at}{path}");
     }
@@ -620,6 +655,8 @@ mod tests {
 
     use super::image::fixtures;
     use super::*;
+    use crate::audio::{TranscribeFuture, Transcriber};
+    use crate::videos::VideoSettings;
 
     const A: &str = "00000000-0000-4000-8000-0000000000a1";
     const B: &str = "00000000-0000-4000-8000-0000000000b2";
@@ -628,6 +665,16 @@ mod tests {
 
     fn id(s: &str) -> AttachmentId {
         AttachmentId::new(s).expect("id")
+    }
+
+    /// Nothing here is transcribed.
+    #[derive(Debug)]
+    struct NoWhisper;
+
+    impl Transcriber for NoWhisper {
+        fn transcribe(&self, _: Bytes) -> TranscribeFuture<'_> {
+            unreachable!("no video is processed")
+        }
     }
 
     fn budget(device: &str) -> Budget {
@@ -640,7 +687,9 @@ mod tests {
     ) -> Arc<Attachments> {
         let mut settings = AttachmentSettings::new(dir.join("attachments"));
         adjust(&mut settings);
-        Arc::new(Attachments::open(settings).expect("open"))
+        let videos = VideoSettings::new(dir.with_extension("videos"), Arc::new(NoWhisper));
+        let videos = Arc::new(Videos::open(videos).expect("videos"));
+        Arc::new(Attachments::open(settings, videos).expect("open"))
     }
 
     fn photo() -> Bytes {
@@ -922,11 +971,7 @@ mod tests {
         let attached = |path: &str| Attached {
             id: id(A),
             path: PathBuf::from(path),
-            content: AttachmentContent::Image {
-                media_type: ImageType::Jpeg,
-                width: 1,
-                height: 1,
-            },
+            content: Content::Image(ImageType::Jpeg),
             bytes: 1,
         };
         let one = [attached("/state/attachments/a.jpg")];
@@ -949,9 +994,7 @@ mod tests {
             "Attached image: /state/attachments/a.jpg\n\nx"
         );
         let pdf = Attached {
-            content: AttachmentContent::File {
-                name: FileName::new("a.pdf").expect("name"),
-            },
+            content: Content::File,
             ..attached("/s/x--a.pdf")
         };
         assert_eq!(

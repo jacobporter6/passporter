@@ -23,7 +23,12 @@ impl FakeWhisper {
     pub async fn serve(text: &str) -> std::io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
-        let body = serde_json::json!({"text": text, "duration": 1.5}).to_string();
+        let body = serde_json::json!({
+            "text": text,
+            "duration": 1.5,
+            "segments": [{"start": 0.0, "end": 1.5, "text": text}],
+        })
+        .to_string();
         let served = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&served);
         let task = tokio::spawn(async move {

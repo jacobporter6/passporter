@@ -69,6 +69,10 @@ version.
 | POST | `/v1/terminals/:pane/keys` | session | Allowlisted keys into a terminal this device's run opened. |
 | GET | `/v1/terminals/:pane/screen` | session | The last lines of a terminal this device's run opened, while its pane still runs that terminal. |
 | GET | `/v1/version` | **public** | The bridge's build. |
+| POST | `/v1/videos` | session | With a JSON `NewVideo` declares one: `201` and its `VideoStatus`, or `200` if this device declared it before (carry on from its `offset`; one whose processing failed is tried again). |
+| GET | `/v1/videos/:id` | session | The status. |
+| PATCH | `/v1/videos/:id` | session | With `Upload-Offset: <n>` and raw bytes appends a chunk at `n`: `200` and the status. |
+| DELETE | `/v1/videos/:id` | session | Deletes it, unless a prompt has carried it: `204` either way. |
 
-41 routes. Each description is the first sentence that the handler's doc comment, or its
+45 routes. Each description is the first sentence that the handler's doc comment, or its
 module's, gives for the route.

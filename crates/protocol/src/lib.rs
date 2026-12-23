@@ -85,6 +85,7 @@ pub mod tldr;
 pub mod tolerant;
 pub mod transcript;
 pub mod version;
+pub mod video;
 
 pub use action::{
     Action, ActionKind, ChoosePayload, InterruptPayload, KeysPayload, Origin, PromptPayload,
@@ -157,3 +158,4 @@ pub use tldr::Tldr;
 pub use tolerant::Lenient;
 pub use transcript::Transcript;
 pub use version::BridgeVersion;
+pub use video::{NewVideo, VideoFailure, VideoState, VideoStatus, VideoSummary};

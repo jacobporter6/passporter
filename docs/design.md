@@ -179,6 +179,7 @@ POST /v1/agents/:id/car-reply         → CarReply           (Android Auto's utt
 POST /v1/audio                        → { audioId }        (chunked/resumable upload)
 GET  /v1/audio/:id/transcript         → Transcript
 POST /v1/attachments                  → AttachmentReceipt  (one photo, re-encoded and metadata stripped; or one named file, stored as sent)
+POST /v1/videos                       → VideoStatus        (declare a video; PATCH /v1/videos/:id sends it in chunks, GET says how far it is, DELETE drops an unsent one; it becomes stills and a transcript)
 GET  /v1/projects                     → SpawnOptions       (project names an agent may start in: [spawn] projects, plus the git repos under projects_root, most recent first; which are worktrees of which)
 POST /v1/agents                       → SpawnResult        (start an agent in a project, by name only; an optional session name labels its tab; an optional first prompt may carry attachments)
 POST /v1/projects                     → CreateProjectResult (opt-in: a new git repo in projects_root, by name, empty or from a Rust/Python template)

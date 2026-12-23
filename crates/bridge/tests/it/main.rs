@@ -33,4 +33,5 @@ mod suggestions;
 mod summarise;
 mod tldr;
 mod tls;
+mod videos;
 mod views;

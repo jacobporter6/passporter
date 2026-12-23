@@ -57,11 +57,13 @@ pub fn SettingsPage() -> impl IntoView {
     }
 }
 
-/// Forgets this device's credential, and the agents it showed.
+/// Forgets this device's credential, the agents it showed and what was
+/// attached for them (the bridge keeps that for this device alone).
 pub(crate) async fn forget(app: AppState, live: Live) -> Result<(), String> {
     session::forget(app).await?;
     live.agents.set(Vec::new());
     live.fresh_at.set(None);
+    live.forget_attached();
     Ok(())
 }
 

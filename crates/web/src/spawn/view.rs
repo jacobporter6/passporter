@@ -18,9 +18,11 @@ use web_sys::{File, HtmlDivElement, HtmlElement};
 
 use super::hold::{HOLD_MS, Hold};
 use super::sheet::{self, Attempt, Form, Made, Next, Project};
-use crate::attach::preview;
-use crate::attach::state::{Attachment, Kept, Kind, full_text, has_room, settle};
+use crate::attach::state::{
+    Attachment, Kept, Kind, TOO_LONG_TEXT, full_text, has_room, settle, take_said,
+};
 use crate::attach::view::AttachButton;
+use crate::attach::{claims, preview};
 use crate::extras::mount::{self, Mounted};
 use crate::extras::{Ask, Surface};
 use crate::idgen::random_key;
@@ -34,12 +36,18 @@ thread_local! {
     /// whole app session, not the sheet's: closing and reopening the sheet
     /// after "no answer" must still retry with the same key.
     static ATTEMPT: RefCell<Attempt> = RefCell::new(Attempt::default());
+    /// What is picked. Outlives the sheet for its attachments: closing it
+    /// must not lose a video that took minutes to upload.
+    static FORM: ArcRwSignal<Form> = ArcRwSignal::new(Form::default());
 }
 
 /// Draws the sheet in `root`. Its feed is dictated text, appended to the
 /// prompt.
 pub fn mount(root: HtmlElement) -> Mounted {
-    let form = ArcRwSignal::new(Form::default());
+    let form = FORM.with(Clone::clone);
+    if form.with_untracked(|f| f.attached.is_empty()) {
+        form.set(Form::default());
+    }
     let dictated = form.clone();
     Mounted::new(
         root,
@@ -50,6 +58,13 @@ pub fn mount(root: HtmlElement) -> Mounted {
                 .is_some()
         },
     )
+}
+
+/// This device was forgotten: so is what it had picked and uploaded.
+pub fn forget() {
+    preview::forget_all();
+    ATTEMPT.take();
+    FORM.with(|form| form.set(Form::default()));
 }
 
 /// What the sheet's Start is doing.
@@ -88,10 +103,13 @@ fn Sheet(form: RwSignal<Form>) -> impl IntoView {
             }
             Ok(loaded) => {
                 // An undecided request comes back as it was sent.
-                let shown = ATTEMPT
-                    .with_borrow(Attempt::pending_form)
-                    .unwrap_or_else(|| Form::for_options(&loaded));
-                let _ = form.try_set(shown);
+                // So does one with attachments, when the sheet was closed.
+                if form.try_with_untracked(|f| f.attached.is_empty()) == Some(true) {
+                    let shown = ATTEMPT
+                        .with_borrow(Attempt::pending_form)
+                        .unwrap_or_else(|| Form::for_options(&loaded));
+                    let _ = form.try_set(shown);
+                }
                 let _ = notice.try_set(None);
                 let _ = options.try_set(Some(loaded));
             }
@@ -139,6 +157,11 @@ fn Sheet(form: RwSignal<Form>) -> impl IntoView {
                     // A new agent is running: the page opens it, then
                     // closes the sheet.
                     let _ = phase.try_set(Phase::Opening);
+                    // The next sheet starts afresh.
+                    for attachment in &attached {
+                        preview::sent(&attachment.id);
+                    }
+                    FORM.with(|f| f.update(|f| f.attached.clear()));
                     if let Ok(json) = serde_json::to_string(&opened) {
                         let _ = mount::ask_later(Ask::OpenAgent, &json.into(), &JsValue::UNDEFINED)
                             .await;
@@ -305,15 +328,15 @@ fn SpawnForm(options: SpawnOptions, form: RwSignal<Form>, phase: RwSignal<Phase>
 }
 
 /// Draws the attachments of an undecided request shown again in `slot`, and
-/// removes whatever previews are there when the sheet closes.
+/// removes whatever previews are there when the sheet closes (their uploads
+/// carry on).
 fn show_attachments(form: RwSignal<Form>, slot: NodeRef<leptos::html::Div>) {
     let drawn = StoredValue::new_local(None::<HtmlDivElement>);
     slot.on_load(move |slot| {
         drawn.set_value(Some(slot.clone()));
-        let kept: Vec<_> =
-            form.with_untracked(|f| f.attached.iter().filter_map(Kept::of).collect());
+        let kept: Vec<Kept> = form.with_untracked(|f| f.attached.iter().map(Kept::from).collect());
         for kept in kept {
-            let removed = removes(form, kept.id.clone());
+            let removed = removes(kept.id.clone());
             preview::show(kept, &slot, removed);
         }
     });
@@ -337,21 +360,34 @@ fn pick(form: RwSignal<Form>, file: &File, slot: HtmlDivElement) -> bool {
         return false;
     };
     let kind = Kind::of(&file.type_(), &file.name());
+    let id = if kind.is_video() {
+        claims::claim(file, id)
+    } else {
+        id
+    };
     form.update(|f| f.attached.push(Attachment::new(id.clone(), kind)));
     let file = file.clone();
     spawn_local(async move {
-        let removed = removes(form, id.clone());
+        let removed = removes(id.clone());
         let outcome = preview::attach(id.clone(), file, slot.into(), removed).await;
-        // The sheet may have closed meanwhile.
-        let _ = form.try_update(|f| settle(&mut f.attached, &id, outcome));
+        // Not `form`: the sheet may have closed meanwhile.
+        let form = FORM.with(Clone::clone);
+        let fits = form.try_update(|f| {
+            settle(&mut f.attached, &id, outcome);
+            take_said(&mut f.attached, &mut f.prompt)
+        });
+        if fits == Some(false) {
+            mount::toast(TOO_LONG_TEXT);
+        }
     });
     true
 }
 
 /// What the remove button of attachment `id`'s preview does.
-fn removes(form: RwSignal<Form>, id: AttachmentId) -> preview::Removed {
+fn removes(id: AttachmentId) -> preview::Removed {
     Box::new(move || {
-        let _ = form.try_update(|f| f.attached.retain(|a| a.id != id));
+        ATTEMPT.with_borrow_mut(|attempt| attempt.removed(&id));
+        FORM.with(|form| form.update(|f| f.attached.retain(|a| a.id != id)));
     })
 }
 

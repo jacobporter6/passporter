@@ -31,8 +31,9 @@ const UPLOAD_TIMEOUT_MS: u32 = 120_000;
 const RETRY_DELAYS_MS: [i32; 2] = [1_000, 4_000];
 
 thread_local! {
-    /// Settles once the latest upload to ask for a [`turn`] is over.
-    static LAST: RefCell<Option<Promise>> = const { RefCell::new(None) };
+    /// Settles once the latest upload to ask for a [`turn`] is over: of
+    /// photos and files, and of videos.
+    static LAST: RefCell<[Option<Promise>; 2]> = const { RefCell::new([None, None]) };
 }
 
 /// An upload's turn, over when dropped.
@@ -49,12 +50,14 @@ impl Drop for Turn {
 
 /// Waits for the uploads that asked before to be over. One at a time: a
 /// camera photo takes some 50 MB decoded, and ten uploads sharing a slow
-/// link could all run out of time.
-pub async fn turn() -> Turn {
+/// link could all run out of time. Videos wait only for each other: a
+/// photo need not wait minutes for one.
+pub async fn turn(video: bool) -> Turn {
     let mut done = None;
     let over = Promise::new(&mut |resolve, _| done = Some(resolve));
     let turn = Turn(done);
-    if let Some(before) = LAST.replace(Some(over)) {
+    let before = LAST.with_borrow_mut(|last| last[usize::from(video)].replace(over));
+    if let Some(before) = before {
         let _ = JsFuture::from(before).await;
     }
     turn

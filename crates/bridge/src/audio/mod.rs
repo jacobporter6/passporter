@@ -49,7 +49,7 @@ use tokio::time::MissedTickBehavior;
 
 use self::store::{Phase, Record, Store};
 pub use self::whisper::{
-    Recognized, TranscribeError, TranscribeFuture, Transcriber, WhisperClient,
+    Recognized, Segment, TranscribeError, TranscribeFuture, Transcriber, WhisperClient,
 };
 use crate::config::AudioConfig;
 use crate::server::detached;
@@ -1003,7 +1003,7 @@ fn task_failed(error: tokio::task::JoinError) -> UploadError {
 /// starts a new word begins with its own space, one that continues a word
 /// does not. So newlines are dropped, not turned into spaces, and only then
 /// do runs of spaces become one.
-fn clean_text(raw: &str) -> String {
+pub(crate) fn clean_text(raw: &str) -> String {
     let kept: String = raw
         .chars()
         .filter(|&c| !text::is_disallowed(c, false))
@@ -1114,6 +1114,7 @@ mod tests {
                 Ok(Recognized {
                     text: format!("  {}\u{200b}\u{7} ", String::from_utf8_lossy(&audio)),
                     duration: self.reported,
+                    segments: Vec::new(),
                 })
             })
         }

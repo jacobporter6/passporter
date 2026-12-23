@@ -57,7 +57,7 @@ web-build:
     eval "$remap"
     cd crates/web && trunk build --release --locked
 
-# Fail if the PWA's gzipped WASM is over budget (437 KiB).
+# Fail if the PWA's gzipped WASM is over budget (442 KiB).
 web-size: web-build
     crates/web/scripts/check-size.sh crates/web/dist
 

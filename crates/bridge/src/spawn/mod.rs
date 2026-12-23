@@ -512,6 +512,7 @@ async fn decide_and_spawn(
         tracing::error!(%error, "cannot write the audit log; refusing to spawn");
         return Outcome::undecided("The audit log is unavailable; nothing was started.");
     }
+    state.attachments.sent(&attached);
     // herdr's part: a tab in the project's folder, labelled with the
     // session's name (else the project's), the agent started there, first
     // prompt, listing.

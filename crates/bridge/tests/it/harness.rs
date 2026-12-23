@@ -29,6 +29,7 @@ use bridge::spawn::SpawnSettings;
 use bridge::threads::ThreadSettings;
 use bridge::tldr::TldrSettings;
 use bridge::tls::{CertStore, TlsListener};
+use bridge::videos::VideoSettings;
 use futures_util::{SinkExt, StreamExt};
 use herdr::fake::FakeEvents;
 use herdr::{
@@ -367,6 +368,7 @@ impl Transcriber for FakeWhisper {
             Ok(Recognized {
                 text: format!(" heard {} bytes ", audio.len()),
                 duration: Some(Duration::from_millis(1500)),
+                segments: Vec::new(),
             })
         })
     }
@@ -441,6 +443,7 @@ pub(crate) fn settings(static_dir: &Path) -> Settings {
         push: None,
         audio: AudioSettings::new(static_dir.with_file_name("audio"), FakeWhisper::open()),
         attachments: AttachmentSettings::new(static_dir.with_file_name("attachments")),
+        videos: VideoSettings::new(static_dir.with_file_name("videos"), FakeWhisper::open()),
         tldr: TldrSettings {
             settle: Duration::ZERO,
             ..TldrSettings::default()
