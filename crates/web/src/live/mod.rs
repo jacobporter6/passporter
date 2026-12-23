@@ -28,12 +28,11 @@ use std::collections::HashMap;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use protocol::{
-    Agent, AgentEvent, AgentId, AttachmentId, RunbookRun, ThreadCursor, ThreadEpoch, ThreadItem,
-    Timestamp,
+    Agent, AgentEvent, AgentId, RunbookRun, ThreadCursor, ThreadEpoch, ThreadItem, Timestamp,
 };
 
 use crate::agent::model::ThreadModel;
-use crate::attach::state::Kept;
+use crate::attach::state::Attachment;
 use crate::session;
 use crate::store::{AgentsKey, Snapshot};
 use crate::ui::{AppState, format};
@@ -79,8 +78,10 @@ pub struct Live {
     resyncs: RwSignal<u64>,
     save_pending: StoredValue<bool>,
     drafts: StoredValue<HashMap<AgentId, String>>,
-    /// The attachments of a new agent's first prompt that was not sent.
-    kept_attachments: StoredValue<Option<(AgentId, Vec<Kept>)>>,
+    /// Each composer's attachments.
+    attached: StoredValue<HashMap<AgentId, RwSignal<Vec<Attachment>>>>,
+    /// Where this was made: what is made for later outlives any screen.
+    owner: StoredValue<Owner>,
     app: StoredValue<AppState>,
 }
 
@@ -99,7 +100,8 @@ impl Live {
             resyncs: RwSignal::new(0),
             save_pending: StoredValue::new(false),
             drafts: StoredValue::new(HashMap::new()),
-            kept_attachments: StoredValue::new(None),
+            attached: StoredValue::new(HashMap::new()),
+            owner: StoredValue::new(Owner::current().unwrap_or_default()),
             app: StoredValue::new(app),
         }
     }
@@ -175,32 +177,20 @@ impl Live {
         });
     }
 
-    /// The attachments kept with `id`'s draft, if any
-    /// ([`Self::keep_attachments`]).
+    /// The attachments of `id`'s composer, kept (with their uploads) while
+    /// its screen is gone. The signal lives as long as the app.
     #[must_use]
-    pub fn kept_attachments(&self, id: &AgentId) -> Vec<Kept> {
-        self.kept_attachments.with_value(|kept| {
-            kept.as_ref()
-                .filter(|(agent, _)| agent == id)
-                .map(|(_, kept)| kept.clone())
-                .unwrap_or_default()
-        })
-    }
-
-    /// Keeps `attachments` with `id`'s draft, for its composer to offer:
-    /// only those of the agent started last.
-    pub fn keep_attachments(&self, id: &AgentId, attachments: Vec<Kept>) {
-        self.kept_attachments
-            .set_value(Some((id.clone(), attachments)));
-    }
-
-    /// `attachment` was sent or removed: it is not kept any more.
-    pub fn forget_attachment(&self, attachment: &AttachmentId) {
-        self.kept_attachments.update_value(|kept| {
-            if let Some((_, kept)) = kept {
-                kept.retain(|k| &k.id != attachment);
-            }
+    pub fn attached(&self, id: &AgentId) -> RwSignal<Vec<Attachment>> {
+        if let Some(known) = self.attached.with_value(|all| all.get(id).copied()) {
+            return known;
+        }
+        let new = self
+            .owner
+            .with_value(|owner| owner.with(|| RwSignal::new(Vec::new())));
+        self.attached.update_value(|all| {
+            all.insert(id.clone(), new);
         });
+        new
     }
 
     /// Applies one stream event.

@@ -21,5 +21,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       # Installs the tools pinned in mise.toml (just, nextest, cargo-deny, trunk).
       - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3.6.3
+      # The bridge's video tests run the real thing.
+      - run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends ffmpeg
       - run: rustup show active-toolchain
       - run: just gate

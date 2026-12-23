@@ -6,6 +6,8 @@ use protocol::{
     Action, ActionKind, AttachmentId, Attachments, MAX_ATTACHMENTS, PromptText, ValidationError,
 };
 
+use crate::voice::phase::append_transcript;
+
 /// Longest edge of the image the phone uploads, in pixels: plenty for an
 /// agent to read a screenshot or see a board, small over mobile data.
 pub const MAX_EDGE: u32 = 2048;
@@ -21,6 +23,20 @@ pub const PHOTOS_ONLY_TEXT: &str = "Please look at the attached images.";
 pub const FILE_ONLY_TEXT: &str = "Please look at the attached file.";
 /// What several attachments, not all photos, sent without words say.
 pub const FILES_ONLY_TEXT: &str = "Please look at the attached files.";
+/// What a video without speech, sent without words, says.
+pub const VIDEO_ONLY_TEXT: &str = "Please watch the attached video.";
+/// Most bytes a video's words may bring the composer's text to: the
+/// composer takes 16,000 characters, a prompt a little more.
+const MAX_TEXT: usize = 16_000;
+/// Declared types the bridge takes apart as videos.
+const VIDEO_TYPES: [&str; 6] = [
+    "video/mp4",
+    "video/quicktime",
+    "video/webm",
+    "video/3gpp",
+    "video/3gpp2",
+    "video/x-matroska",
+];
 /// Declared types the browser decodes, so they go as photos: shrunk to
 /// [`MAX_EDGE`] and re-encoded as JPEG. Anything else goes as a file.
 const PHOTO_TYPES: [&str; 6] = [
@@ -33,10 +49,15 @@ const PHOTO_TYPES: [&str; 6] = [
 ];
 
 /// What the user picked.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     /// A photo: shrunk and re-encoded here, re-encoded again by the bridge.
     Photo,
+    /// A video, sent in chunks; the bridge takes frames and speech from it.
+    Video {
+        /// Its name on the phone.
+        name: String,
+    },
     /// Any other file, sent as it is under its name.
     File {
         /// Its name on the phone (the bridge makes it safe).
@@ -48,12 +69,26 @@ impl Kind {
     /// What a picked file declared `media_type` and called `name` is.
     #[must_use]
     pub fn of(media_type: &str, name: &str) -> Self {
-        if PHOTO_TYPES.contains(&media_type.to_ascii_lowercase().as_str()) {
+        let media_type = media_type.to_ascii_lowercase();
+        // `video/webm;codecs=vp8`: only the type counts.
+        let media_type = media_type.split(';').next().unwrap_or_default();
+        let named = |fallback: &str| {
+            let name = if name.trim().is_empty() {
+                fallback
+            } else {
+                name
+            };
+            name.to_owned()
+        };
+        if PHOTO_TYPES.contains(&media_type) {
             Self::Photo
+        } else if VIDEO_TYPES.contains(&media_type) {
+            Self::Video {
+                name: named("video"),
+            }
         } else {
-            let name = if name.trim().is_empty() { "file" } else { name };
             Self::File {
-                name: name.to_owned(),
+                name: named("file"),
             }
         }
     }
@@ -63,13 +98,24 @@ impl Kind {
     pub const fn is_photo(&self) -> bool {
         matches!(self, Self::Photo)
     }
+
+    /// Whether this is a video.
+    #[must_use]
+    pub const fn is_video(&self) -> bool {
+        matches!(self, Self::Video { .. })
+    }
 }
 
-/// Where a photo's upload is.
+/// Where an attachment's upload is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Phase {
     /// Being shrunk and sent to the bridge.
     Uploading,
+    /// A video, this many percent of it on the bridge. Only its preview
+    /// knows.
+    Sending(u8),
+    /// A video the bridge is taking apart. Only its preview knows.
+    Reading,
     /// On the bridge: a prompt may carry it.
     Ready,
     /// It could not be sent; the text says why.
@@ -81,7 +127,7 @@ impl Phase {
     #[must_use]
     pub const fn class(&self) -> &'static str {
         match self {
-            Self::Uploading => "attach-preview attach-uploading",
+            Self::Uploading | Self::Sending(_) | Self::Reading => "attach-preview attach-uploading",
             Self::Ready => "attach-preview",
             Self::Failed(_) => "attach-preview attach-failed",
         }
@@ -91,16 +137,24 @@ impl Phase {
     #[must_use]
     pub fn status(&self, kind: &Kind) -> String {
         match (self, kind) {
-            (Self::Uploading, Kind::Photo) => "Uploading photo…".to_owned(),
-            (Self::Uploading, Kind::File { name }) => format!("Uploading {name}…"),
+            (Self::Sending(percent), Kind::File { name } | Kind::Video { name }) => {
+                format!("Uploading {name}… {percent}%")
+            }
+            (Self::Uploading | Self::Sending(_), Kind::Photo) => "Uploading photo…".to_owned(),
+            (Self::Uploading, Kind::File { name } | Kind::Video { name }) => {
+                format!("Uploading {name}…")
+            }
+            (Self::Reading, _) => "Reading the video…".to_owned(),
             (Self::Ready, Kind::Photo) => "Photo attached".to_owned(),
-            (Self::Ready, Kind::File { name }) => format!("{name} attached"),
+            (Self::Ready, Kind::File { name } | Kind::Video { name }) => {
+                format!("{name} attached")
+            }
             (Self::Failed(why), _) => why.clone(),
         }
     }
 }
 
-/// A photo or file attached to the composer.
+/// A photo, video or file attached to the composer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attachment {
     /// Its id, picked here: also the upload's idempotency key.
@@ -109,6 +163,9 @@ pub struct Attachment {
     pub kind: Kind,
     /// Its upload.
     pub phase: Phase,
+    /// What a video says, until it is added to the composer's text
+    /// ([`take_said`]).
+    pub said: Option<String>,
 }
 
 impl Attachment {
@@ -119,6 +176,7 @@ impl Attachment {
             id,
             kind,
             phase: Phase::Uploading,
+            said: None,
         }
     }
 
@@ -127,7 +185,7 @@ impl Attachment {
     pub fn failure(&self) -> Option<&str> {
         match &self.phase {
             Phase::Failed(why) => Some(why),
-            Phase::Uploading | Phase::Ready => None,
+            _ => None,
         }
     }
 }
@@ -144,38 +202,69 @@ pub const fn has_room(attached: &[Attachment]) -> bool {
     attached.len() < MAX_ATTACHMENTS
 }
 
-/// The upload of attachment `id` ended with `outcome` (a failure's text).
-/// Ignored unless it is still among `attached`: a removed one's late
-/// answer changes nothing.
-pub fn settle(attached: &mut [Attachment], id: &AttachmentId, outcome: Result<(), String>) {
+/// How an upload ended: what a video says (if anything), or a failure's
+/// text.
+pub type Outcome = Result<Option<String>, String>;
+
+/// The upload of attachment `id` ended with `outcome`. Ignored unless it
+/// is still among `attached`: a removed one's late answer changes nothing.
+pub fn settle(attached: &mut [Attachment], id: &AttachmentId, outcome: Outcome) {
     if let Some(attachment) = attached.iter_mut().find(|a| &a.id == id) {
-        attachment.phase = outcome.map_or_else(Phase::Failed, |()| Phase::Ready);
+        match outcome {
+            Ok(said) => {
+                attachment.phase = Phase::Ready;
+                attachment.said = said.filter(|said| !said.trim().is_empty());
+            }
+            Err(why) => attachment.phase = Phase::Failed(why),
+        }
     }
 }
 
-/// An uploaded attachment as it is handed between the page and the extras
-/// module, or kept for later: what a prompt needs, and what its preview
-/// says.
+/// Adds what the videos among `attached` say, once each, to the composer's
+/// `text`. False if some of it did not fit (the agent has it all in the
+/// video's notes anyway).
+pub fn take_said(attached: &mut [Attachment], text: &mut String) -> bool {
+    let mut fits = true;
+    for said in attached.iter_mut().filter_map(|a| a.said.take()) {
+        let longer = append_transcript(text, &said);
+        if longer.len() <= MAX_TEXT {
+            *text = longer;
+        } else {
+            fits = false;
+        }
+    }
+    fits
+}
+
+/// What to say when [`take_said`] could not add everything.
+pub const TOO_LONG_TEXT: &str =
+    "That video says too much for one message. The agent gets a transcript with it.";
+
+/// An attachment as it is handed between the page and the extras module:
+/// what a prompt needs, and what its preview says.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Kept {
     /// Its id on the bridge.
     pub id: AttachmentId,
-    /// A file's name; `None` for a photo.
-    pub name: Option<String>,
+    /// What it is.
+    pub kind: Kind,
 }
 
 impl Kept {
     /// `attached`, if it is on the bridge.
     #[must_use]
     pub fn of(attached: &Attachment) -> Option<Self> {
-        (attached.phase == Phase::Ready).then(|| Self {
+        (attached.phase == Phase::Ready).then(|| attached.into())
+    }
+}
+
+impl From<&Attachment> for Kept {
+    fn from(attached: &Attachment) -> Self {
+        Self {
             id: attached.id.clone(),
-            name: match &attached.kind {
-                Kind::Photo => None,
-                Kind::File { name } => Some(name.clone()),
-            },
-        })
+            kind: attached.kind.clone(),
+        }
     }
 }
 
@@ -183,8 +272,9 @@ impl From<Kept> for Attachment {
     fn from(kept: Kept) -> Self {
         Self {
             id: kept.id,
-            kind: kept.name.map_or(Kind::Photo, |name| Kind::File { name }),
+            kind: kept.kind,
             phase: Phase::Ready,
+            said: None,
         }
     }
 }
@@ -209,7 +299,7 @@ pub fn gate(text: &str, attached: &[Attachment]) -> Gate {
         Gate::Empty
     } else if attached.iter().any(|a| a.failure().is_some()) {
         Gate::Blocked
-    } else if attached.iter().any(|a| a.phase == Phase::Uploading) {
+    } else if attached.iter().any(|a| a.phase != Phase::Ready) {
         Gate::Waiting
     } else {
         Gate::Ready
@@ -231,6 +321,7 @@ pub fn prompt_text(text: &str, attached: &[Attachment]) -> Result<PromptText, Va
     PromptText::new(match attached {
         [] => text,
         [one] if one.kind.is_photo() => PHOTO_ONLY_TEXT,
+        [one] if one.kind.is_video() => VIDEO_ONLY_TEXT,
         [_] => FILE_ONLY_TEXT,
         many if many.iter().all(|a| a.kind.is_photo()) => PHOTOS_ONLY_TEXT,
         _ => FILES_ONLY_TEXT,
@@ -300,6 +391,13 @@ mod tests {
             id: id(s),
             kind: Kind::Photo,
             phase: Phase::Ready,
+            said: None,
+        }
+    }
+
+    fn clip() -> Kind {
+        Kind::Video {
+            name: "kitchen.mp4".to_owned(),
         }
     }
 
@@ -328,7 +426,7 @@ mod tests {
         let mut photo = [Attachment::new(id(A), Kind::Photo)];
         assert_eq!(gate("", &photo), Gate::Waiting);
         assert_eq!(gate("hi", &photo), Gate::Waiting);
-        settle(&mut photo, &id(A), Ok(()));
+        settle(&mut photo, &id(A), Ok(None));
         assert_eq!(gate("", &photo), Gate::Ready);
         settle(&mut photo, &id(A), Err("no".into()));
         assert_eq!(gate("hi", &photo), Gate::Blocked);
@@ -341,10 +439,10 @@ mod tests {
             Attachment::new(id(A), Kind::Photo),
             Attachment::new(id(B), pdf()),
         ];
-        settle(&mut two, &id(B), Ok(()));
+        settle(&mut two, &id(B), Ok(None));
         assert_eq!(two[0].phase, Phase::Uploading);
         assert_eq!(gate("hi", &two), Gate::Waiting);
-        settle(&mut two, &id(A), Ok(()));
+        settle(&mut two, &id(A), Ok(None));
         assert_eq!(gate("hi", &two), Gate::Ready);
         settle(&mut two, &id(B), Err("no".into()));
         assert_eq!(gate("hi", &two), Gate::Blocked);
@@ -390,9 +488,43 @@ mod tests {
     }
 
     #[test]
+    fn videos_the_bridge_reads_go_as_videos() {
+        assert_eq!(Kind::of("video/mp4", "kitchen.mp4"), clip());
+        assert!(Kind::of("video/webm;codecs=vp8", "a.webm").is_video());
+        assert!(!Kind::of("video/x-msvideo", "a.avi").is_video());
+        assert_eq!(
+            Phase::Sending(42).status(&clip()),
+            "Uploading kitchen.mp4… 42%"
+        );
+        assert_eq!(Phase::Reading.status(&clip()), "Reading the video…");
+        assert!(Phase::Reading.class().contains("attach-uploading"));
+        assert_eq!(Phase::Ready.status(&clip()), "kitchen.mp4 attached");
+    }
+
+    #[test]
+    fn what_a_video_says_joins_the_text_once() {
+        let mut videos = [
+            Attachment::new(id(A), clip()),
+            Attachment::new(id(B), clip()),
+        ];
+        let mut text = "In the kitchen:".to_owned();
+        settle(&mut videos, &id(A), Ok(Some("The wall is 4 m.".into())));
+        assert!(take_said(&mut videos, &mut text));
+        assert!(take_said(&mut videos, &mut text));
+        assert_eq!(text, "In the kitchen: The wall is 4 m.");
+        // Silence adds nothing; what would not fit is left out, whole.
+        settle(&mut videos, &id(B), Ok(Some(" ".into())));
+        assert_eq!(videos[1].said, None);
+        settle(&mut videos, &id(B), Ok(Some("a ".repeat(MAX_TEXT / 2))));
+        assert!(!take_said(&mut videos, &mut text));
+        assert_eq!(text, "In the kitchen: The wall is 4 m.");
+        assert_eq!(gate(&text, &videos), Gate::Ready);
+    }
+
+    #[test]
     fn a_late_answer_for_another_photo_changes_nothing() {
         let mut photo = [Attachment::new(id(B), Kind::Photo)];
-        settle(&mut photo, &id(A), Ok(()));
+        settle(&mut photo, &id(A), Ok(None));
         assert_eq!(photo[0].phase, Phase::Uploading);
         assert_eq!(photo[0].failure(), None);
     }
@@ -400,7 +532,7 @@ mod tests {
     #[test]
     fn only_an_uploaded_attachment_is_kept_and_comes_back_ready() {
         assert_eq!(Kept::of(&Attachment::new(id(A), pdf())), None);
-        for kind in [Kind::Photo, pdf()] {
+        for kind in [Kind::Photo, pdf(), clip()] {
             let attached = Attachment { kind, ..ready(A) };
             let kept = Kept::of(&attached).expect("uploaded");
             let json = serde_json::to_string(&kept).unwrap();
@@ -429,6 +561,11 @@ mod tests {
         assert_eq!(said("", &[ready(A), file]).unwrap(), FILES_ONLY_TEXT);
         assert_eq!(said("why?\n", &photo).unwrap(), "why?");
         assert_eq!(said("why?  ", &[]).unwrap(), "why?");
+        let video = Attachment {
+            kind: clip(),
+            ..ready(A)
+        };
+        assert_eq!(said("", &[video]).unwrap(), VIDEO_ONLY_TEXT);
         assert!(said("", &[]).is_err());
         assert!(said("\u{1b}[A", &photo).is_err());
     }

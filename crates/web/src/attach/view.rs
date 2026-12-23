@@ -8,11 +8,14 @@ use leptos::html::Div;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use protocol::{AgentId, AttachmentId};
-use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
+use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{File, HtmlDivElement, HtmlInputElement};
 
-use super::state::{Attachment, Kept, Kind, full_text, has_room, settle};
+use super::claims;
+use super::state::{
+    Attachment, Kept, Kind, Outcome, TOO_LONG_TEXT, full_text, has_room, settle, take_said,
+};
 use crate::extras::page::Exports;
 use crate::idgen::random_key;
 use crate::live::Live;
@@ -28,7 +31,9 @@ const PAPERCLIP: Paths = &[
 /// drawn in, and the module that draws and sends them.
 #[derive(Debug, Clone, Copy)]
 pub struct Attach {
-    /// The attached photos and files, in the order they were picked.
+    /// The attached photos, videos and files, in the order they were
+    /// picked: the agent's, kept while its screen is gone
+    /// ([`Live::attached`]).
     pub attached: RwSignal<Vec<Attachment>>,
     /// Where the extras module draws the previews.
     pub slot: NodeRef<Div>,
@@ -39,14 +44,13 @@ pub struct Attach {
 }
 
 impl Attach {
-    /// What was kept for `agent` ([`Live::kept_attachments`]: a first
-    /// prompt's that was not sent), else nothing yet. Made in a component,
-    /// for the app's handles; the previews are dropped with it.
+    /// The attachments of `agent`, whose composer has `text`. Made in a
+    /// component, for the app's handles; the previews are dropped with it,
+    /// the uploads carry on. What a video says joins `text` once it is
+    /// known, or when the user is back.
     #[must_use]
-    pub fn new(app: AppState, live: Live, agent: &AgentId) -> Self {
-        let kept = live.kept_attachments(agent);
-        let attached: RwSignal<Vec<_>> =
-            RwSignal::new(kept.iter().cloned().map(Attachment::from).collect());
+    pub fn new(app: AppState, live: Live, agent: &AgentId, text: RwSignal<String>) -> Self {
+        let attached = live.attached(agent);
         let removed = Closure::<dyn Fn(String)>::new(move |id: String| {
             let _ = attached.try_update(|all| all.retain(|a| a.id.as_str() != id));
         })
@@ -58,37 +62,41 @@ impl Attach {
             exports: Exports::current(),
             app,
         };
-        on_cleanup(move || {
-            let ids = attached.try_with_untracked(|all| all.iter().map(|a| a.id.clone()).collect());
-            attach.clear(&ids.unwrap_or_else(Vec::new));
+        let drawn = StoredValue::new_local(None::<HtmlDivElement>);
+        attach.slot.on_load(move |slot| {
+            for kept in
+                attached.with_untracked(|all| all.iter().map(Kept::from).collect::<Vec<_>>())
+            {
+                attach.show(&kept, &slot);
+            }
+            drawn.set_value(Some(slot));
         });
-        if !kept.is_empty() {
-            let ids: Vec<_> = kept.iter().map(|k| k.id.clone()).collect();
-            attach.slot.on_load(move |slot| {
-                for kept in kept {
-                    attach.show(kept, &slot);
-                }
-            });
-            // Each is kept until it is sent or removed.
-            Effect::new(move |_| {
-                attached.with(|all| {
-                    for id in ids.iter().filter(|id| all.iter().all(|a| &a.id != *id)) {
-                        live.forget_attachment(id);
-                    }
-                });
-            });
-        }
+        on_cleanup(move || {
+            if let Some(slot) = drawn.try_get_value().flatten() {
+                let args = js_sys::Array::of1(&slot);
+                attach.exports.call_loaded("extras_attach_clear", &args);
+            }
+        });
+        Effect::new(move |_| {
+            if attached.with(|all| all.iter().all(|a| a.said.is_none())) {
+                return;
+            }
+            let mut words = text.get_untracked();
+            let fits = attached.try_update(|all| take_said(all, &mut words));
+            text.set(words);
+            if fits == Some(false) {
+                app.toast(TOO_LONG_TEXT);
+            }
+        });
         attach
     }
 
     /// Draws the preview of `kept` in `slot`.
-    fn show(self, kept: Kept, slot: &HtmlDivElement) {
-        let args = js_sys::Array::of4(
-            &JsValue::from_str(kept.id.as_str()),
-            &kept.name.map_or(JsValue::UNDEFINED, JsValue::from),
-            slot,
-            &self.removed.get_value(),
-        );
+    fn show(self, kept: &Kept, slot: &HtmlDivElement) {
+        let Ok(kept) = serde_json::to_string(kept) else {
+            return;
+        };
+        let args = js_sys::Array::of3(&JsValue::from_str(&kept), slot, &self.removed.get_value());
         spawn_local(async move {
             if let Err(error) = self.exports.call("extras_attach_show", &args).await {
                 crate::platform::log_error("could not show the attachment", &error);
@@ -114,6 +122,11 @@ impl Attach {
             return false;
         };
         let kind = Kind::of(&file.type_(), &file.name());
+        let id = if kind.is_video() {
+            claims::claim(file, id)
+        } else {
+            id
+        };
         self.attached
             .update(|all| all.push(Attachment::new(id.clone(), kind)));
         let args = js_sys::Array::of4(
@@ -124,7 +137,7 @@ impl Attach {
         );
         spawn_local(async move {
             let outcome = match self.exports.call("extras_attach", &args).await {
-                Ok(answer) => answer.as_string().map_or(Ok(()), Err),
+                Ok(answer) => answered(&answer),
                 Err(error) => {
                     crate::platform::log_error("could not attach the file", &error);
                     Err("Couldn't start the upload. Check the connection and try again.".to_owned())
@@ -144,15 +157,21 @@ impl Attach {
         let _ = self
             .attached
             .try_update(|all| all.retain(|a| !ids.contains(&a.id)));
-        self.clear(ids);
-    }
-
-    /// Removes the previews of `ids`, those the extras module drew.
-    fn clear(self, ids: &[AttachmentId]) {
         for id in ids {
             let args = js_sys::Array::of1(&JsValue::from_str(id.as_str()));
-            self.exports.call_loaded("extras_attach_clear", &args);
+            self.exports.call_loaded("extras_attach_sent", &args);
         }
+    }
+}
+
+/// The answer of the module's `extras_attach`: a failure's text, or an
+/// array with what a video says, if anything.
+fn answered(answer: &JsValue) -> Outcome {
+    match answer.as_string() {
+        Some(why) => Err(why),
+        None => Ok(answer
+            .dyn_ref::<js_sys::Array>()
+            .and_then(|said| said.get(0).as_string())),
     }
 }
 
@@ -177,12 +196,12 @@ pub fn AttachButton(
         input.set_value("");
     };
     view! {
-        <label class="icon-button attach-button" title="Attach photos or files">
+        <label class="icon-button attach-button" title="Attach photos, videos or files">
             <input
                 type="file"
                 multiple
                 class="visually-hidden"
-                aria-label="Attach photos or files"
+                aria-label="Attach photos, videos or files"
                 disabled=disabled
                 on:change=on_change
             />

@@ -19,13 +19,13 @@ use tokio::net::TcpStream;
 
 use crate::harness::{self, Bridge, CuttableHerdr, HttpResponse};
 
-const PHONE: &str = "dev-00000000000000aa";
-const TABLET: &str = "dev-00000000000000bb";
+pub(crate) const PHONE: &str = "dev-00000000000000aa";
+pub(crate) const TABLET: &str = "dev-00000000000000bb";
 const PHOTO: &str = "00000000-0000-4000-8000-00000000a771";
 const OTHER: &str = "00000000-0000-4000-8000-00000000a772";
 const DOC: &str = "00000000-0000-4000-8000-00000000d0c1";
-const KEY1: &str = "00000000-0000-4000-8000-000000000001";
-const KEY2: &str = "00000000-0000-4000-8000-000000000002";
+pub(crate) const KEY1: &str = "00000000-0000-4000-8000-000000000001";
+pub(crate) const KEY2: &str = "00000000-0000-4000-8000-000000000002";
 const KEY3: &str = "00000000-0000-4000-8000-000000000003";
 /// Planted in the photo's EXIF GPS block and in a JPEG comment.
 const PLANTED: &[u8] = b"GPS 51.5007N 0.1246W";
@@ -97,8 +97,8 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-struct Fixture {
-    bridge: Bridge,
+pub(crate) struct Fixture {
+    pub(crate) bridge: Bridge,
     pane: PaneId,
     agent_id: String,
     dir: PathBuf,
@@ -106,7 +106,7 @@ struct Fixture {
     _tmp: tempfile::TempDir,
 }
 
-async fn fixture(kind: &str, adjust: impl FnOnce(&mut bridge::Settings)) -> Fixture {
+pub(crate) async fn fixture(kind: &str, adjust: impl FnOnce(&mut bridge::Settings)) -> Fixture {
     let tmp = tempfile::tempdir().expect("tmp");
     let dir = tmp.path().join("attachments");
     let audit = tmp.path().join("audit.jsonl");
@@ -133,7 +133,7 @@ async fn fixture(kind: &str, adjust: impl FnOnce(&mut bridge::Settings)) -> Fixt
 }
 
 impl Fixture {
-    async fn send(
+    pub(crate) async fn send(
         &self,
         device: &str,
         method: &str,
@@ -160,7 +160,7 @@ impl Fixture {
             .await
     }
 
-    async fn prompt(
+    pub(crate) async fn prompt(
         &self,
         device: &str,
         key: &str,
@@ -231,7 +231,7 @@ impl Fixture {
             .count()
     }
 
-    fn prompts(&self) -> Vec<String> {
+    pub(crate) fn prompts(&self) -> Vec<String> {
         self.bridge
             .fake()
             .calls()
@@ -243,7 +243,7 @@ impl Fixture {
             .collect()
     }
 
-    fn audit_lines(&self) -> Vec<Value> {
+    pub(crate) fn audit_lines(&self) -> Vec<Value> {
         std::fs::read_to_string(&self.audit)
             .unwrap_or_default()
             .lines()
@@ -290,7 +290,7 @@ fn refusal(result: &ActionResult) -> Option<RefusalReason> {
     }
 }
 
-fn mode(path: &Path) -> u32 {
+pub(crate) fn mode(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).expect("meta").permissions().mode() & 0o777
 }

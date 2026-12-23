@@ -562,7 +562,7 @@ pub fn ReplyBar(
     let sender = Sender {
         app,
         outbox,
-        attach: Attach::new(app, live, &id),
+        attach: Attach::new(app, live, &id, text),
         id,
         prompt_seq: seq,
         key_seq,

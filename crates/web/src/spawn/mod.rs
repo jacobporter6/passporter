@@ -27,6 +27,7 @@ use leptos::prelude::*;
 use protocol::AgentId;
 use web_sys::HtmlElement;
 
+use crate::attach::state::Attachment;
 use crate::extras::Surface;
 use crate::extras::page::{self, Extra};
 use crate::live::Live;
@@ -112,7 +113,8 @@ pub(crate) async fn open_agent(app: AppState, live: Live, nav: Nav, opened: shee
         );
     }
     if !attachments.is_empty() {
-        live.keep_attachments(&agent, attachments);
+        live.attached(&agent)
+            .set(attachments.into_iter().map(Attachment::from).collect());
     }
     // The bridge waits for its own list first, so the stream usually has
     // the agent already.

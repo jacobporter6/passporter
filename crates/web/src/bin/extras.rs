@@ -12,7 +12,7 @@
 //! ([`web::attach::preview`]) and the read-only view's Resume
 //! ([`web::history::resume`]).
 
-use js_sys::{Function, Promise};
+use js_sys::{Array, Function, Promise};
 use protocol::AttachmentId;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -60,8 +60,8 @@ pub fn extras_unmount(surface: &str) {
 /// [`attach::preview::attach`]: draws attachment `id`'s preview in `slot`,
 /// then uploads `file` (a photo shrunk first); `removed` is called
 /// with `id` if the user removes it.
-/// A promise of `undefined` once it is on the bridge, or of the failure's
-/// text.
+/// A promise of an array once it is on the bridge, with what a video says
+/// (if anything) in it, or of the failure's text.
 #[wasm_bindgen]
 pub fn extras_attach(id: &str, file: File, slot: HtmlElement, removed: Function) -> Promise {
     let id = AttachmentId::new(id);
@@ -73,18 +73,25 @@ pub fn extras_attach(id: &str, file: File, slot: HtmlElement, removed: Function)
             }
             Err(error) => Err(error.to_string()),
         };
-        Ok(outcome.map_or_else(|why| JsValue::from_str(&why), |()| JsValue::UNDEFINED))
+        Ok(match outcome {
+            Ok(said) => said
+                .into_iter()
+                .map(JsValue::from)
+                .collect::<Array>()
+                .into(),
+            Err(why) => why.into(),
+        })
     })
 }
 
-/// [`attach::preview::show`]: draws the preview of attachment `id`, already
-/// on the bridge (a photo, or the file `name`), in `slot`; `removed` as for
+/// [`attach::preview::show`]: draws the preview of an attachment picked
+/// before (`kept`: a [`Kept`] as JSON) in `slot`; `removed` as for
 /// [`extras_attach`].
 #[wasm_bindgen]
-pub fn extras_attach_show(id: &str, name: Option<String>, slot: &HtmlElement, removed: Function) {
-    if let Ok(id) = AttachmentId::new(id) {
-        let removed = calls(removed, &id);
-        attach::preview::show(Kept { id, name }, slot, removed);
+pub fn extras_attach_show(kept: &str, slot: &HtmlElement, removed: Function) {
+    if let Ok(kept) = serde_json::from_str::<Kept>(kept) {
+        let removed = calls(removed, &kept.id);
+        attach::preview::show(kept, slot, removed);
     }
 }
 
@@ -104,11 +111,17 @@ pub fn extras_resume(kind: String, id: String) -> Promise {
     future_to_promise(async move { Ok(history::resume::run_named(&kind, &id).await) })
 }
 
-/// [`attach::preview::clear`]: removes attachment `id`'s preview.
+/// [`attach::preview::clear_in`]: removes the previews drawn in `slot`.
 #[wasm_bindgen]
-pub fn extras_attach_clear(id: &str) {
+pub fn extras_attach_clear(slot: &HtmlElement) {
+    attach::preview::clear_in(slot);
+}
+
+/// [`attach::preview::sent`]: attachment `id` is on its way to the agent.
+#[wasm_bindgen]
+pub fn extras_attach_sent(id: &str) {
     if let Ok(id) = AttachmentId::new(id) {
-        attach::preview::clear(&id);
+        attach::preview::sent(&id);
     }
 }
 

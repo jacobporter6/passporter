@@ -18,10 +18,10 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-use protocol::{Action, ActionKind, ActionResult, AttachmentContent, Origin, Timestamp};
+use protocol::{Action, ActionKind, ActionResult, Origin, Timestamp};
 use serde::Serialize;
 
-use crate::attachments::Attached;
+use crate::attachments::{Attached, Content};
 
 /// Longest prompt excerpt written to the log, in characters.
 pub(crate) const MAX_AUDIT_TEXT_CHARS: usize = 200;
@@ -72,7 +72,8 @@ pub(crate) struct Entry<'a> {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AuditAttachment {
     id: String,
-    /// A photo's stored type; `None` for a file (whose name is not audited).
+    /// A photo's stored type, or `video`; `None` for a file (whose name is
+    /// not audited).
     #[serde(skip_serializing_if = "Option::is_none")]
     media_type: Option<&'static str>,
     bytes: u64,
@@ -82,9 +83,10 @@ impl From<&Attached> for AuditAttachment {
     fn from(attached: &Attached) -> Self {
         Self {
             id: attached.id.to_string(),
-            media_type: match &attached.content {
-                AttachmentContent::Image { media_type, .. } => Some(media_type.media_type()),
-                AttachmentContent::File { .. } => None,
+            media_type: match attached.content {
+                Content::Image(media_type) => Some(media_type.media_type()),
+                Content::Video => Some("video"),
+                Content::File => None,
             },
             bytes: attached.bytes,
         }

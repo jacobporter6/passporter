@@ -651,6 +651,7 @@ mod tests {
                 name: "notes.txt".to_owned(),
             },
             phase: Phase::Ready,
+            said: None,
         }
     }
 

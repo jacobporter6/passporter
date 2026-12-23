@@ -47,6 +47,7 @@ pub mod threads;
 pub mod tldr;
 pub mod tls;
 pub mod version;
+pub mod videos;
 
 mod private;
 #[cfg(test)]
@@ -85,6 +86,7 @@ use crate::spawn::{SpawnControl, SpawnSettings, Spawner};
 use crate::threads::{ThreadSettings, Threads};
 use crate::tldr::{TldrDeps, TldrSettings, Tldrs};
 use crate::tls::CertStore;
+use crate::videos::{VideoSettings, Videos};
 
 /// How many events a stream client may fall behind before it is resynced
 /// with a snapshot.
@@ -123,6 +125,8 @@ pub struct Settings {
     pub audio: AudioSettings,
     /// Photo attachments.
     pub attachments: AttachmentSettings,
+    /// Videos.
+    pub videos: VideoSettings,
     /// TL;DRs; disabled unless a summarizer is set (the binary sets one).
     pub tldr: TldrSettings,
     /// Plain HTTP off loopback, by explicit opt-in (MVP mode): the binary
@@ -181,6 +185,9 @@ pub enum Error {
     /// The attachments directory could not be opened.
     #[error("opening the attachments directory: {0}")]
     Attachments(#[source] io::Error),
+    /// The videos directory could not be opened.
+    #[error("opening the videos directory: {0}")]
+    Videos(#[source] io::Error),
     /// The HTTP server failed.
     #[error("serving HTTP: {0}")]
     Serve(#[source] io::Error),
@@ -224,6 +231,7 @@ impl Settings {
             }
             None => None,
         };
+        let audio = AudioSettings::from_config(&config.audio, &config.state_dir);
         Ok(Self {
             server,
             registry: RegistrySettings {
@@ -243,7 +251,11 @@ impl Settings {
                 ..PendingSettings::default()
             },
             push,
-            audio: AudioSettings::from_config(&config.audio, &config.state_dir),
+            videos: VideoSettings::new(
+                config.state_dir.join(videos::DIR),
+                Arc::clone(&audio.transcriber),
+            ),
+            audio,
             attachments: AttachmentSettings::new(config.state_dir.join(attachments::DIR)),
             tldr: TldrSettings {
                 // A backstop: the summarizer's own timeout (which kills and
@@ -290,13 +302,42 @@ pub(crate) fn transport(config: &Config) -> Result<Transport, Error> {
     Ok(Transport::PlainOverWireguard)
 }
 
+/// Opens the videos directory, off the async threads.
+async fn open_videos(settings: VideoSettings) -> Result<Arc<Videos>, Error> {
+    tokio::task::spawn_blocking(move || Videos::open(settings))
+        .await
+        .map_err(|error| Error::Videos(io::Error::other(error)))?
+        .map(Arc::new)
+        .map_err(Error::Videos)
+}
+
 /// Opens the attachments directory, off the async threads.
-async fn open_attachments(settings: AttachmentSettings) -> Result<Arc<Attachments>, Error> {
-    tokio::task::spawn_blocking(move || Attachments::open(settings))
+async fn open_attachments(
+    settings: AttachmentSettings,
+    videos: Arc<Videos>,
+) -> Result<Arc<Attachments>, Error> {
+    tokio::task::spawn_blocking(move || Attachments::open(settings, videos))
         .await
         .map_err(|error| Error::Attachments(io::Error::other(error)))?
         .map(Arc::new)
         .map_err(Error::Attachments)
+}
+
+/// The workers and retention of what phones upload.
+fn spawn_upload_tasks(
+    audio: &Arc<Audio>,
+    attachments: &Arc<Attachments>,
+    videos: &Arc<Videos>,
+    shutdown: &Shutdown,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let [video_worker, video_sweeper] = videos.spawn(shutdown);
+    vec![
+        audio.spawn_worker(shutdown.clone()),
+        audio.spawn_sweeper(shutdown.clone()),
+        attachments.spawn_sweeper(shutdown.clone()),
+        video_worker,
+        video_sweeper,
+    ]
 }
 
 /// The registry's settings, completed from the adapters and `[spawn]` in
@@ -403,7 +444,8 @@ where
         tracing::warn!(path = %index.display(), "no PWA build found; only the API will work");
     }
     let audio = Arc::new(Audio::open(settings.audio).await.map_err(Error::Audio)?);
-    let attachments = open_attachments(settings.attachments).await?;
+    let videos = open_videos(settings.videos).await?;
+    let attachments = open_attachments(settings.attachments, Arc::clone(&videos)).await?;
     let hub = Arc::new(Hub::new(settings.stream_queue));
     let registry = registry::spawn(
         Arc::clone(&herdr),
@@ -436,9 +478,7 @@ where
     let dispatcher = push
         .as_ref()
         .map(|push| push.spawn(&hub, lookup, shutdown.clone()));
-    let transcriber = audio.spawn_worker(shutdown.clone());
-    let sweeper = audio.spawn_sweeper(shutdown.clone());
-    let photo_sweeper = attachments.spawn_sweeper(shutdown.clone());
+    let upload_tasks = spawn_upload_tasks(&audio, &attachments, &videos, &shutdown);
     let tldrs = Arc::new(Tldrs::new(
         settings.tldr,
         TldrDeps {
@@ -481,6 +521,7 @@ where
         push,
         audio,
         attachments,
+        videos,
         tldrs,
     };
     let state =
@@ -488,9 +529,9 @@ where
     let served = server::serve(listener, state, shutdown).await;
     watching.stop();
     // Background tasks stop on the same signal; abort covers a server failure.
-    for task in [registry, poller, pending_poller, transcriber, sweeper]
+    for task in [registry, poller, pending_poller]
         .into_iter()
-        .chain([photo_sweeper])
+        .chain(upload_tasks)
         .chain(dispatcher)
         .chain(forgetter)
         .chain(tldr_watcher)

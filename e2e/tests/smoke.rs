@@ -854,6 +854,177 @@ async fn file(page: &Page<'_>, bridge: &Bridge, herdr: &FakeHerdr, state_dir: &P
     .await;
 }
 
+/// What the video scenario types before the video's own words arrive.
+const VIDEO_PROMPT: &str = "In the kitchen:";
+
+/// Hands the composer's attach button a video of just over two chunks: a
+/// real clip, padded with an (ignored) `free` box. The same file each time.
+async fn pick_video(page: &Page<'_>, clip: &str) {
+    page.eval(&format!(
+        "(() => {{
+            const clip = Uint8Array.from(atob('{clip}'), (c) => c.charCodeAt(0));
+            const free = new Uint8Array(9 * 1024 * 1024);
+            new DataView(free.buffer).setUint32(0, free.length);
+            free.set([0x66, 0x72, 0x65, 0x65], 4);
+            const file = new File([clip, free], 'my kitchen.mp4', {{ type: 'video/mp4', lastModified: 1762500000000 }});
+            const picked = new DataTransfer();
+            picked.items.add(file);
+            const input = document.querySelector('.composer .attach-button input[type=file]');
+            input.files = picked.files;
+            input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            return true;
+        }})()"
+    ))
+    .await
+    .expect("picks a video");
+}
+
+/// Has every chunk's offset noted in `sessionStorage`, and those `fails`
+/// (script, of `offset` and `tries`, the chunks before) is true for dropped
+/// like a lost connection.
+async fn watch_chunks(page: &Page<'_>, fails: &str) {
+    page.eval(&format!(
+        "(() => {{
+            const real = window.fetch;
+            sessionStorage.chunks = '';
+            let tries = 0;
+            window.fetch = (request, ...rest) => {{
+                if (request.method === 'PATCH') {{
+                    const offset = Number(request.headers.get('Upload-Offset'));
+                    sessionStorage.chunks += offset + ' ';
+                    if (((offset, tries) => {fails})(offset, tries++))
+                        return Promise.reject(new TypeError('dropped'));
+                }}
+                return real.call(window, request, ...rest);
+            }};
+            return true;
+        }})()"
+    ))
+    .await
+    .expect("watches the chunks");
+}
+
+/// A video from the composer. It uploads in chunks, over a dropped
+/// connection and while the user looks at another screen; what is said in
+/// it joins the typed words, once, for the user to send; and the agent is
+/// pointed at its page. One cut short by the app going away carries on
+/// where it was when it is picked again.
+async fn video(page: &Page<'_>, bridge: &Bridge, herdr: &FakeHerdr, state_dir: &Path) {
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error"])
+        .args(["-f", "lavfi", "-i", "testsrc2=s=320x240:r=5:d=3"])
+        .args(["-f", "lavfi", "-i", "sine=f=300:d=3"])
+        .args(["-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "-"])
+        .output()
+        .expect("ffmpeg runs");
+    assert!(made.status.success(), "{made:?}");
+    let clip = base64(&made.stdout);
+    let attached = visible(".attach-status", "my kitchen.mp4 attached", true);
+
+    type_draft(page, VIDEO_PROMPT).await;
+    watch_chunks(page, "tries === 1").await;
+    pick_video(page, &clip).await;
+    expect(
+        page,
+        bridge,
+        "!!document.querySelector('.attach-uploading') \
+         && document.querySelector('.send-button').disabled",
+        "Send waits for the video",
+    )
+    .await;
+    fits_narrow(page, bridge, "a video uploading").await;
+    // The prompts before left the agent working.
+    herdr.set_status(DONE_PANE, Status::Done);
+    leave_and_reopen(page, bridge, DONE_PANE).await;
+    expect(page, bridge, &attached, "it uploaded meanwhile").await;
+    let words = format!("{VIDEO_PROMPT} {DICTATED}");
+    let shows_words = format!(
+        "document.querySelector('#reply-text')?.value === {}",
+        js(&words)
+    );
+    expect(page, bridge, &shows_words, "its words join the draft").await;
+    expect(
+        page,
+        bridge,
+        "sessionStorage.chunks === '0 4194304 4194304 8388608 '",
+        "the dropped chunk alone was sent again",
+    )
+    .await;
+    click(page, ".send-button").await;
+    let sent = sent_with(bridge, herdr, &words).await;
+    let notes = attached_path(&sent, "Attached video: ", &words);
+    let dir = std::fs::canonicalize(state_dir.join("videos")).expect("videos dir");
+    assert!(
+        notes.starts_with(&dir) && notes.ends_with("my_kitchen/index.md"),
+        "{sent}"
+    );
+    let page_text = std::fs::read_to_string(&notes).expect("the page");
+    assert!(page_text.contains(DICTATED), "{page_text}");
+
+    // The app goes away while the second chunk can't get through.
+    watch_chunks(page, "offset > 0").await;
+    pick_video(page, &clip).await;
+    expect(
+        page,
+        bridge,
+        &visible(".attach-status", "44%", true),
+        "one chunk is through",
+    )
+    .await;
+    herdr.set_status(DONE_PANE, Status::Done);
+    page.eval("location.href = '/'").await.expect("restarts");
+    expect(
+        page,
+        bridge,
+        "!!document.querySelector('.agent-card') && !document.querySelector('#reply-text')",
+        "the app is back, without the file",
+    )
+    .await;
+    open_done(page, bridge, DONE_PANE).await;
+    expect(
+        page,
+        bridge,
+        "!!document.querySelector('#reply-text') && !document.querySelector('.attach-preview')",
+        "the agent again",
+    )
+    .await;
+    watch_chunks(page, "false").await;
+    pick_video(page, &clip).await;
+    expect(page, bridge, &attached, "the rest uploads").await;
+    expect(
+        page,
+        bridge,
+        "sessionStorage.chunks === '4194304 8388608 '",
+        "only the rest",
+    )
+    .await;
+    // Removed, the bridge deletes it: only the one that was sent is left.
+    click(page, ".attach-preview button").await;
+    until(bridge, "the bridge deletes the removed video", || {
+        std::fs::read_dir(&dir).is_ok_and(|all| all.count() == 1)
+    })
+    .await;
+}
+
+/// `bytes` in base64, for a script.
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for group in bytes.chunks(3) {
+        let at = |i: usize| u32::from(group.get(i).copied().unwrap_or(0));
+        let bits = at(0) << 16 | at(1) << 8 | at(2);
+        for i in 0..4 {
+            let digit = DIGITS[(bits >> (18 - 6 * i) & 63) as usize];
+            text.push(if i > group.len() {
+                '='
+            } else {
+                char::from(digit)
+            });
+        }
+    }
+    text
+}
+
 /// What the scenario with several attachments types with them.
 const SEVERAL_PROMPT: &str = "Compare all of these";
 
@@ -1096,6 +1267,7 @@ async fn phone_secure() {
     several(&page, bridge, &rig.herdr).await;
     command_from_message(&page, bridge, &rig.herdr).await;
     assert_eq!(rig.whisper.served(), 1, "the take was transcribed once");
+    video(&page, bridge, &rig.herdr, &rig.state_dir).await;
     rig.assert_no_problems();
 }
 
@@ -1122,6 +1294,11 @@ async fn photo_on_sheet(page: &Page<'_>, bridge: &Bridge) {
 async fn leave_and_reopen(page: &Page<'_>, bridge: &Bridge, agent_pane: &str) {
     click(page, ".agent-header .back-link").await;
     expect(page, bridge, "location.pathname === '/'", "back to agents").await;
+    open_done(page, bridge, agent_pane).await;
+}
+
+/// Opens the agent in `pane` from the agent list's Done tab.
+async fn open_done(page: &Page<'_>, bridge: &Bridge, agent_pane: &str) {
     click(page, "#tab-done").await;
     expect(
         page,

@@ -75,8 +75,8 @@ export function chainRoutes(chain, { prefix = '', authLayer = /^require_auth/ } 
     const later = calls.slice(i + 1);
     const authed = later.some((l) => l.kind === 'layer' && authLayer.test(l.args.trim()));
     if (c.kind === 'merge') {
-      // `.merge(crate::m::router())`: a module's own routes, under the layers that follow.
-      const m = /^\s*(crate::[\w:]+)::router\(\)\s*$/.exec(c.args);
+      // `.merge(crate::m::router())`, or of the state: a module's own routes, under the layers that follow.
+      const m = /^\s*(crate::[\w:]+)::router\((?:&state)?\)\s*$/.exec(c.args);
       if (!m) continue;
       routes.push(...moduleRoutes(m[1], prefix).map((r) => ({ ...r, auth: r.auth || authed })));
       continue;
@@ -204,7 +204,7 @@ export function bridgeRoutes() {
   const body = fnBody(readText(SERVER), 'router');
   const routes = [];
   const nests = [];
-  for (const block of body.matchAll(/let \w+ = (Router::new\(\)|crate::[\w:]+::router\(\))([\s\S]*?);\n/g)) {
+  for (const block of body.matchAll(/let \w+ = (Router::new\(\)|crate::[\w:]+::router\((?:&state)?\))([\s\S]*?);\n/g)) {
     // A chain that starts from a module's router reads as one that merges it.
     const head = block[1].startsWith('crate::') ? `.merge(${block[1]})` : '';
     const r = chainRoutes(head + block[2], { prefix: '/v1' });

@@ -318,6 +318,7 @@ tail -f ~/.local/state/passporter/audit.jsonl     # every action a phone sent
 | `…/state/passporter/push-subscriptions.json` | `0600` | push subscriptions per device |
 | `…/state/passporter/audio/` | `0700` | dictation clips (see Transcription) |
 | `…/state/passporter/attachments/` | `0700` | photos (re-encoded without metadata) and files sent with prompts, `0600` each (see Attachments) |
+| `…/state/passporter/videos/` | `0700` | videos sent with prompts, with their stills and transcripts, `0600` each (see Videos) |
 | `…/state/passporter/history.sqlite` | `0600` | the past-session search index, a deletable cache holding sessions' message text (`[history]`; [History index](operations/history.md)) |
 
 
@@ -822,6 +823,37 @@ with a symlink.
   and the phone says to attach it again.
 
 There is no way to read an attachment back over the API.
+
+## Videos
+
+A video picked with the paperclip takes its own way: it is too big for one
+request, and no agent can watch it. The bridge needs `ffmpeg` and `ffprobe`
+on its `PATH` (`sudo pacman -S ffmpeg`, `sudo apt install ffmpeg`); without
+them the phone says so when a video is sent. Speech goes to the same
+[whisper-server](#transcription-whisper-server) as dictation. Limits are
+fixed in `VideoSettings` (`crates/bridge/src/videos/mod.rs`).
+
+1. `POST /v1/videos` with `{videoId, name, totalBytes}` declares it: `201`
+   and its status, or `200` if this device declared it before. `413` over
+   2 GiB, `409` if the id is another video's, `429` for more than 30 per
+   device per 10 minutes, `507` when 64 videos or 20 GiB are held.
+2. `PATCH /v1/videos/:id` with `Upload-Offset: <n>` and at most 4 MiB of raw
+   bytes appends them. At the wrong offset it is a `409` whose status says
+   the right one, so an interrupted upload resumes, also across restarts of
+   either side.
+3. Once complete, one worker takes videos apart in turn (`GET
+   /v1/videos/:id` says how it goes): the container is recognised by its
+   first bytes and `ffmpeg` held to it, then come a copy without metadata
+   (no re-encoding), the stills, and the transcript, five minutes of sound
+   at a time so dictation is not kept waiting.
+4. A prompt names it in `attachments` like any other, and the agent gets
+   `Attached video: @…/videos/<uuid>/<name>/index.md`.
+5. `DELETE /v1/videos/:id` (removed from the message) deletes it, unless a
+   prompt has carried it.
+
+Everything is in `<state_dir>/videos/<uuid>/`. A video is deleted 7 days
+after it was declared; one never finished, or that failed, a day after its
+last byte.
 
 ## Transcription (whisper-server)
 

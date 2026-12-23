@@ -64,6 +64,7 @@ use axum::serve::{IncomingStream, Listener};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 
+pub(crate) use audio::UPLOAD_OFFSET;
 pub use auth::{AuthFuture, AuthRejection, AuthRequest, Authenticator, Principal, Revocation};
 pub use client_addr::ClientAddr;
 pub(crate) use detach::detached;
@@ -90,6 +91,7 @@ use crate::shutdown::Shutdown;
 use crate::spawn::Spawner;
 use crate::threads::Threads;
 use crate::tldr::Tldrs;
+use crate::videos::Videos;
 
 /// HTTP-level settings.
 #[derive(Debug, Clone)]
@@ -137,11 +139,12 @@ pub struct AppState {
     pub(crate) push: Option<Arc<Push>>,
     pub(crate) audio: Arc<Audio>,
     pub(crate) attachments: Arc<Attachments>,
+    pub(crate) videos: Arc<Videos>,
     pub(crate) tldrs: Arc<Tldrs>,
     /// Past-session search and reading; `None` while `[history]` is off
     /// (its routes answer 404).
     pub(crate) history: Option<Arc<History>>,
-    settings: Arc<ServerSettings>,
+    pub(crate) settings: Arc<ServerSettings>,
     pub(crate) shutdown: Shutdown,
     files: StaticFiles,
     streams: OpenStreams,
@@ -178,6 +181,8 @@ pub struct Services {
     pub audio: Arc<Audio>,
     /// Photo attachments.
     pub attachments: Arc<Attachments>,
+    /// Videos.
+    pub videos: Arc<Videos>,
     /// TL;DRs of long turns.
     pub tldrs: Arc<Tldrs>,
 }
@@ -211,6 +216,7 @@ impl AppState {
             push: services.push,
             audio: services.audio,
             attachments: services.attachments,
+            videos: services.videos,
             tldrs: services.tldrs,
             history: None,
             files: StaticFiles::new(&settings.static_dir),
@@ -252,6 +258,7 @@ fn router(state: AppState) -> Router {
     let photo_settings = state.attachments.settings();
     let photo_limit = photo_settings.max_upload_bytes;
     let photo_timeout = photo_settings.upload_timeout;
+    let video_limit = state.videos.settings().max_chunk_bytes;
     let timeout = |after| TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, after);
     let require_auth = from_fn_with_state(state.clone(), auth::require_auth);
     // `require_auth` also refuses car-scoped sessions (Android Auto) on
@@ -308,6 +315,7 @@ fn router(state: AppState) -> Router {
         )
         .layer(require_auth.clone())
         .layer(timeout(audio.chunk_timeout));
+    let videos = crate::videos::http::router(&state).layer(require_auth.clone());
     // Photos: their own body limit and timeout.
     let photos = Router::new()
         .route(
@@ -333,13 +341,18 @@ fn router(state: AppState) -> Router {
             api.merge(native)
                 .merge(chunks)
                 .merge(photos)
+                .merge(videos)
                 .merge(spawns)
                 .layer(map_response(headers::no_store)),
         )
         .fallback(static_files::serve.layer(timeout(settings.request_timeout)))
         .layer(DefaultBodyLimit::max(settings.body_limit))
         .layer(RequestBodyLimitLayer::new(
-            settings.body_limit.max(chunk_limit).max(photo_limit),
+            settings
+                .body_limit
+                .max(chunk_limit)
+                .max(photo_limit)
+                .max(video_limit),
         ))
         .layer(map_response(headers::security))
         .layer(from_fn_with_state(

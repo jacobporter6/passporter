@@ -21,6 +21,7 @@ wasm-bindgen-futures = "0.4.80"
 version = "0.3.107"
 features = [
   "AbortSignal",
+  "Performance",
   "console",
   "AnalyserNode",
   "AudioContext",

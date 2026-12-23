@@ -42,6 +42,17 @@ pub struct Recognized {
     pub text: String,
     /// The clip's length as the backend decoded it, when it says.
     pub duration: Option<Duration>,
+    /// The text in pieces, each with when it was said, when it says.
+    pub segments: Vec<Segment>,
+}
+
+/// A stretch of recognized speech.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Segment {
+    /// When it starts, from the start of the clip.
+    pub start: Duration,
+    /// What was said. One that starts a new word begins with a space.
+    pub text: String,
 }
 
 /// Why a transcription failed. Logged on the bridge; clients only learn
@@ -178,7 +189,16 @@ struct Reply {
     text: Option<String>,
     /// Seconds of decoded audio.
     duration: Option<f64>,
+    #[serde(default)]
+    segments: Vec<ReplySegment>,
     error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReplySegment {
+    /// Seconds from the start.
+    start: f64,
+    text: String,
 }
 
 fn parse_reply(body: &[u8]) -> Result<Recognized, TranscribeError> {
@@ -193,7 +213,21 @@ fn parse_reply(body: &[u8]) -> Result<Recognized, TranscribeError> {
     let duration = reply
         .duration
         .and_then(|secs| Duration::try_from_secs_f64(secs).ok());
-    Ok(Recognized { text, duration })
+    let segments = reply
+        .segments
+        .into_iter()
+        .filter_map(|segment| {
+            Some(Segment {
+                start: Duration::try_from_secs_f64(segment.start).ok()?,
+                text: segment.text,
+            })
+        })
+        .collect();
+    Ok(Recognized {
+        text,
+        duration,
+        segments,
+    })
 }
 
 /// A random multipart boundary: 128 random bits make a collision with
@@ -317,7 +351,7 @@ mod tests {
     async fn posts_the_clip_as_a_form_and_reads_verbose_json() {
         let (addr, seen) = fake_server(
             StatusCode::OK,
-            r#"{"task":"transcribe","language":"en","duration":2.5,"text":" yes, go ahead","segments":[]}"#,
+            r#"{"task":"transcribe","language":"en","duration":2.5,"text":" yes, go ahead","segments":[{"id":0,"text":" yes, go ahead","start":0.5,"end":2.5}]}"#,
         )
         .await;
         let client = WhisperClient::new(addr, Duration::from_secs(5));

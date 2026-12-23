@@ -77,7 +77,7 @@ flowchart LR
 | `commands`, `runbooks` | [Terminal mode](../app/terminal-mode.md), [runbooks](../app/runbooks.md) |
 | `spawn` | Agents in spawn tabs ([new agents](../app/new-agents.md)): `launch` is the one launch core (open the tab, start the agent, replay, first prompt); `resume` is its only caller with native arguments, the adapter's `resume_args`. `end` holds `close_spawned`, the only code that closes an agent's tab, used by `POST /v1/agents/:id/end` and by the idle reaper (`end::reap`, `[spawn] reap_after_secs`). `spawn::router()` holds all three routes, with their own timeout |
 | `history` | [Past sessions](../app/history.md): the `session_index` index, synced in the background (at start, then every `reindex_secs`, in budgeted batches; a search never syncs) over the spawnable kinds only, through three connections (sync, lookup, search) so a search never holds up a page, a resume or a sync; a search gives way to a newer one and is stopped after `search_time` (503), `GET /v1/history` and the read-only `GET /v1/history/:kind/:id/thread`, served by an archive of at most 3 readers kept apart from `threads` and never published. A path comes only from `Index::lookup` and is opened only if its adapter `owns` it. Off (404) when `[history]` is disabled or its index cannot be opened |
-| `attachments`, `audio` | [Photo uploads](../app/attachments.md); [dictation](../app/dictation.md) uploads, the transcription queue and retention |
+| `attachments`, `videos`, `audio` | [Photo, file and video uploads](../app/attachments.md), videos taken apart with `ffmpeg`; [dictation](../app/dictation.md) uploads, the transcription queue and retention |
 | `push` | Content-free [Web Push](../operations/push.md) pings and device subscriptions |
 | `control` | The herdr calls handlers make, behind a trait so tests use `FakeHerdr` |
 | `tls` | HTTPS for the reverse proxy, with leaf reloads on change or SIGHUP |
@@ -114,7 +114,7 @@ Adding an agent kind touches `agents` (its `Profile`) and the
 | `~/.local/state/passporter/audit.jsonl` | Append-only action log |
 | `~/.local/state/passporter/devices.json` | Paired devices (public keys only) |
 | `~/.local/state/passporter/admin.sock` | How `passporter pair` and `devices` reach the running bridge |
-| `~/.local/state/passporter/{audio,attachments,runbooks}/` | Dictation clips, photos, runbook runs |
+| `~/.local/state/passporter/{audio,attachments,videos,runbooks}/` | Dictation clips, photos, videos, runbook runs |
 | `~/.local/state/passporter/history.sqlite` | The past-session index (`0600`), a deletable cache ([History index](../operations/history.md)) |
 
 Every file mode and the systemd sandbox: [Deploy › Files and modes](../deploy.md#files-and-modes).
