@@ -38,6 +38,32 @@ pub(crate) async fn start_agent(
     pane
 }
 
+/// After a restart herdr still lists an agent whose folder is gone, though
+/// nothing runs in its pane: it is not listed until an agent does.
+#[tokio::test]
+async fn an_agent_herdr_could_not_restore_is_not_listed() {
+    let herdr = CuttableHerdr::new();
+    let session = AgentSession {
+        source: "herdr:claude".to_owned(),
+        agent: "claude".to_owned(),
+        kind: "id".to_owned(),
+        value: SESSION.to_owned(),
+    };
+    let ghost = herdr.fake.add_unrestored_agent("ghost", session);
+    herdr.fake.add_agent("docs", "claude", AgentStatus::Idle);
+
+    let bridge = Bridge::start(herdr).await;
+    let agents = bridge.wait_for_agents("agents", |a| !a.is_empty()).await;
+    let titles: Vec<&str> = agents.iter().map(|a| a.title.as_str()).collect();
+    assert_eq!(titles, ["docs"]);
+
+    bridge
+        .fake()
+        .detect_agent(&ghost, "claude", AgentStatus::Working);
+    bridge.wait_for_agents("both", |a| a.len() == 2).await;
+    bridge.stop().await.expect("clean stop");
+}
+
 #[tokio::test]
 async fn lists_agents_with_repo_worktree_and_session() {
     let repos = tempfile::tempdir().expect("tmp");

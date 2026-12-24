@@ -27,7 +27,10 @@ flowchart TB
 Three segments sit just above the dock, in thumb reach: **Blocked ·
 Working · Done**, blocked first. herdr's `idle` and `done` both count as
 Done; an agent whose state herdr reports as `unknown` is shown with Working,
-since it is neither waiting on you nor known to be finished.
+since it is neither waiting on you nor known to be finished. An agent herdr
+could not bring back after a restart (its folder is gone) is not running, so
+it is not listed; its session is still in
+[past sessions](history.md).
 
 Each state has its own hue: blocked is warm orange, working blue, done
 green. Blocked is the only loud one, and the only state ever shown as a

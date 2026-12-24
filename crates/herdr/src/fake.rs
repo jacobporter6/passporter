@@ -218,7 +218,8 @@ struct FakePane {
 #[derive(Debug, Clone)]
 struct FakeAgent {
     name: Option<AgentName>,
-    kind: String,
+    /// `None` for one herdr could not restore: no agent runs in its pane.
+    kind: Option<String>,
     status: AgentStatus,
     seq: u64,
     session: Option<AgentSession>,
@@ -298,10 +299,33 @@ impl FakeHerdr {
         let (_, _, pane) = state.new_workspace(name.as_str(), None);
         state.pane_mut(&pane).agent = Some(FakeAgent {
             name: Some(name),
-            kind: kind.to_owned(),
+            kind: Some(kind.to_owned()),
             status,
             seq: 1,
             session: None,
+            title: None,
+        });
+        pane
+    }
+
+    /// A pane herdr restored after a restart without its agent, because the
+    /// agent's folder is gone: herdr 0.9.5 still lists it as an agent, with
+    /// its name and session but no kind, and its status is `unknown` for
+    /// good.
+    ///
+    /// # Panics
+    /// If `name` isn't a valid agent name (a test bug).
+    pub fn add_unrestored_agent(&self, name: &str, session: AgentSession) -> PaneId {
+        let name =
+            AgentName::new(name).unwrap_or_else(|e| panic!("FakeHerdr::add_unrestored_agent: {e}"));
+        let mut state = self.state();
+        let (_, _, pane) = state.new_workspace(name.as_str(), None);
+        state.pane_mut(&pane).agent = Some(FakeAgent {
+            name: Some(name),
+            kind: None,
+            status: AgentStatus::Unknown,
+            seq: 0,
+            session: Some(session),
             title: None,
         });
         pane
@@ -318,7 +342,7 @@ impl FakeHerdr {
             let p = state.pane_mut(pane);
             p.agent = Some(FakeAgent {
                 name: None,
-                kind: kind.to_owned(),
+                kind: Some(kind.to_owned()),
                 status,
                 seq: 1,
                 session: None,
@@ -351,7 +375,7 @@ impl FakeHerdr {
             Event::PaneAgentDetected {
                 pane_id: p.pane_id.clone(),
                 workspace_id: p.workspace_id.clone(),
-                agent: Some(agent.kind),
+                agent: agent.kind,
                 released: true,
                 final_status: Some(agent.status),
             }
@@ -383,7 +407,7 @@ impl FakeHerdr {
                 pane_id: p.pane_id.clone(),
                 workspace_id: p.workspace_id.clone(),
                 agent_status: status,
-                agent: Some(agent.kind.clone()),
+                agent: agent.kind.clone(),
                 title: None,
             }
         };
@@ -703,7 +727,7 @@ impl State {
             tab_id: p.tab_id.clone(),
             workspace_id: p.workspace_id.clone(),
             name: a.name.clone(),
-            kind: Some(a.kind.clone()),
+            kind: a.kind.clone(),
             agent_status: a.status,
             agent_session: a.session.clone(),
             state_change_seq: a.seq,
@@ -724,7 +748,7 @@ impl State {
             terminal_id: p.terminal_id.clone(),
             tab_id: p.tab_id.clone(),
             workspace_id: p.workspace_id.clone(),
-            agent_kind: p.agent.as_ref().map(|a| a.kind.clone()),
+            agent_kind: p.agent.as_ref().and_then(|a| a.kind.clone()),
             agent_status: p.agent.as_ref().map_or(AgentStatus::Unknown, |a| a.status),
             cwd: p.cwd.clone(),
             focused: false,
@@ -974,7 +998,7 @@ impl Herdr for FakeHerdr {
             }
             p.agent = Some(FakeAgent {
                 name: Some(spec.name.clone()),
-                kind: spec.kind.clone(),
+                kind: Some(spec.kind.clone()),
                 status,
                 seq: 1,
                 session,

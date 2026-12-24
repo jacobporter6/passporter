@@ -69,6 +69,7 @@ with the token stored where the form stores it.
 | `smoke::phone_thread_shows_messages_as_they_come` | the finished agent's thread shows on opening, and three turns written while it stays open (prompt while working, reply once done) each show in the thread first mounted, without switching to Screen and back |
 | `smoke::phone_back_before_the_thread_settles` | Back tapped while the thread lays out (a long message still to measure) leaves cleanly: nothing scheduled by the agent screen touches it once gone |
 | `reality::agents_as_herdr_reports_them` | unnamed and session-less agents, the swarm's agent listed; status line on tap and on the card; live status changes move cards |
+| `reality::agents_after_a_restart` | an agent herdr lists but could not restore (its folder is gone) is not listed; one still booting when the bridge first saw it gets its card headline once idle |
 | `reality::a_codex_agent` | Codex thread from its rollout; approval chips with Codex risk rules; approve sends its key |
 | `reality::chips_and_keypad_answer_a_dialog` | elevated chip locked and explained; Yes sends its key; keypad on the screen view |
 | `reality::the_outbox_offline_and_stale` | a prompt waits offline and sends once; a stale one becomes a decision, never sent silently; send anyway |

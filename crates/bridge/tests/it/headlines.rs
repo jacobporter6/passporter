@@ -570,6 +570,43 @@ async fn an_agent_already_done_when_the_bridge_starts_gets_its_card_headline() {
     bridge.stop().await.expect("clean stop");
 }
 
+/// After a reboot the bridge connects while herdr is still resuming its
+/// agents: each is `unknown` until Claude has booted, then idle.
+#[tokio::test]
+async fn an_agent_still_booting_when_first_seen_gets_its_card_headline() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let projects = tmp.path().join("projects");
+    let text = user("fix it") + &assistant("Fixed.");
+    let (cwd, _) = workdir(tmp.path(), &projects, "repo", DONE_SESSION, &text);
+    let herdr = CuttableHerdr::new();
+    let pane = agent_in(&herdr, "worker", &cwd, DONE_SESSION, AgentStatus::Unknown).await;
+    let fake = Arc::new(FakeSummarizer::new().with_headline(HEADLINE));
+    let bridge = bridge_with(herdr, projects, &fake).await;
+    let _stream = live_stream(&bridge).await;
+    bridge
+        .wait_for_agents("the booting agent", |agents| {
+            agents
+                .iter()
+                .any(|a| a.status == protocol::AgentStatus::Unknown)
+        })
+        .await;
+
+    bridge.fake().set_status(&pane, AgentStatus::Idle);
+    bridge
+        .wait_for_agents("the resumed agent's card headline", |agents| {
+            pane_headline(agents, &pane).as_deref() == Some(HEADLINE)
+        })
+        .await;
+
+    // herdr losing track of it for a moment is not another turn.
+    bridge.fake().set_status(&pane, AgentStatus::Unknown);
+    bridge.fake().set_status(&pane, AgentStatus::Idle);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fake.headline_calls(), 1);
+    assert_eq!(fake.tldr_calls(), 0);
+    bridge.stop().await.expect("clean stop");
+}
+
 #[tokio::test]
 async fn a_turn_finishing_live_goes_ahead_of_the_backfill() {
     let tmp = tempfile::tempdir().expect("tmp");

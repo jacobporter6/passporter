@@ -48,6 +48,12 @@ pub enum Status {
     Done,
     /// At its prompt (a freshly started agent).
     Idle,
+    /// Running, but herdr cannot tell what it is doing yet (Claude booting).
+    Unknown,
+    /// Not running: herdr restarted and could not restore it (its folder
+    /// is gone). Still listed, with its name and session, but with no kind
+    /// or title, `unknown`, and with no screen to read.
+    Unrestored,
 }
 
 impl Status {
@@ -57,6 +63,7 @@ impl Status {
             Self::Working => "working",
             Self::Done => "done",
             Self::Idle => "idle",
+            Self::Unknown | Self::Unrestored => "unknown",
         }
     }
 }
@@ -154,6 +161,18 @@ fn info(state: &State, agent: &FakeAgent, seq: u64) -> Value {
             "kind": "id",
             "value": session,
         });
+    }
+    if agent.status == Status::Unrestored
+        && let Some(info) = info.as_object_mut()
+    {
+        for unknown in [
+            "agent",
+            "terminal_title",
+            "terminal_title_stripped",
+            "foreground_cwd",
+        ] {
+            info.remove(unknown);
+        }
     }
     info
 }
@@ -462,6 +481,7 @@ fn answer(shared: &Arc<Shared>, method: &str, params: &Value) -> Reply {
             .ok_or("agent_not_found"),
         "agent.send_keys" => send_keys(&mut state, target, params),
         "agent.read" => find(&state)
+            .filter(|(agent, _)| agent.status != Status::Unrestored)
             .map(|(agent, _)| {
                 json!({"type": "pane_read", "read": {
                     "pane_id": agent.pane,
