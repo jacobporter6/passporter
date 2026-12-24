@@ -125,6 +125,13 @@ pub const CODEX: &str = "codex-hello";
 /// [`CODEX`]'s pane.
 pub const CODEX_PANE: &str = "w6:p9";
 
+/// [`World::restarted`]: an agent herdr could not restore, its folder gone.
+pub const UNRESTORED: &str = "old-checkout";
+/// [`World::restarted`]: a resumed agent, still booting.
+pub const RESUMED: &str = "greenhouse-notes";
+/// [`RESUMED`]'s pane.
+pub const RESUMED_PANE: &str = "w1:p21";
+
 /// [`World::long_threads`]: a finished agent whose thread is long enough
 /// to scroll through many screens (and more than one page of items).
 pub const LONG: &str = "sweep-errors";
@@ -424,6 +431,34 @@ impl World {
         )?;
         std::fs::create_dir_all(&swarm.cwd)?;
         world.agents.extend([no_session, swarm, user_done, codex]);
+        Ok(world)
+    }
+
+    /// The everyday world as herdr reports it just after a restart, plus
+    /// [`UNRESTORED`] (listed, but not running) and [`RESUMED`] (its turn
+    /// finished before the restart; `unknown` until Claude has booted).
+    pub fn restarted(root: &Path) -> std::io::Result<Self> {
+        let mut world = Self::create(root)?;
+        let repos = root.join("repos");
+        let unrestored = FakeAgent::claude(
+            "w1:p20",
+            UNRESTORED,
+            Status::Unrestored,
+            "0e2e0000-0000-4000-8000-0000000000d0",
+            repos.join("old-checkout"),
+        );
+        let resumed = FakeAgent::claude(
+            RESUMED_PANE,
+            RESUMED,
+            Status::Unknown,
+            "0e2e0000-0000-4000-8000-0000000000d1",
+            repos.join("greenhouse"),
+        );
+        world.claude_transcript(
+            &resumed,
+            &simple_transcript(&resumed, "Add the soil sensor.", "The soil sensor reports."),
+        )?;
+        world.agents.extend([unrestored, resumed]);
         Ok(world)
     }
 

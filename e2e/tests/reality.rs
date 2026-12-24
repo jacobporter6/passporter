@@ -13,8 +13,9 @@ use e2e::app::{
 };
 use e2e::herdr::{Keyed, Status};
 use e2e::{
-    BLOCKED, BLOCKED_PANE, CODEX, DICTATED, DONE, DONE_PANE, DONE_REPLY, NO_SESSION,
-    NO_SESSION_REPLY, STATUS_LINE, SWARM, USER_DONE, WORKING, WORKING_PANE, World,
+    BLOCKED, BLOCKED_PANE, CODEX, DICTATED, DONE, DONE_PANE, DONE_REPLY, HEADLINE, NO_SESSION,
+    NO_SESSION_REPLY, RESUMED, RESUMED_PANE, STATUS_LINE, SWARM, UNRESTORED, USER_DONE, WORKING,
+    WORKING_PANE, World,
 };
 use serde_json::{Value, json};
 
@@ -133,6 +134,44 @@ async fn agents_as_herdr_reports_them() {
             js(NO_SESSION_REPLY)
         ),
         "a session-less, unnamed agent's thread, matched by folder",
+    )
+    .await;
+    rig.assert_no_problems();
+}
+
+/// Just after a restart: an agent herdr lists but could not restore (its
+/// folder is gone) is not shown as working, and one that was still booting
+/// when the bridge first saw it gets its card headline once it is idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chromium and a web build: run `just e2e`"]
+async fn agents_after_a_restart() {
+    let Some(rig) = Rig::start_with(RigSpec::default(), World::restarted).await else {
+        return;
+    };
+    let page = rig.page().await;
+    let bridge = &rig.bridge;
+    connect_secure(&page, &rig).await;
+
+    segment_lists(&page, bridge, "working", RESUMED).await;
+    let titles = card_titles(&page).await;
+    assert!(
+        !titles.iter().any(|title| title == UNRESTORED),
+        "an agent that is not running is listed: {titles:?}"
+    );
+
+    rig.herdr.set_status(RESUMED_PANE, Status::Idle);
+    segment_lists(&page, bridge, "done", RESUMED).await;
+    expect(
+        &page,
+        bridge,
+        &format!(
+            "[...document.querySelectorAll('.agent-card')].some(c => \
+               c.querySelector('.agent-title')?.textContent === {} \
+               && c.textContent.includes({}))",
+            js(RESUMED),
+            js(HEADLINE)
+        ),
+        "the resumed agent's card carries its headline",
     )
     .await;
     rig.assert_no_problems();

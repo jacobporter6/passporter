@@ -50,7 +50,9 @@
 //!   ([`Tldrs::page_headlines`]). A request for the latest turn queues a
 //!   headline-only job for a short turn that has no headline yet.
 //! - **Backfill.** An agent first seen already idle or done (every one
-//!   at startup, and any that arrives finished) finished its turn where
+//!   at startup, and any that arrives finished; one herdr could not
+//!   classify until then counts, like an agent still booting after a
+//!   reboot) finished its turn where
 //!   the watcher could not see it, so the watcher queues it for a
 //!   *backfilled* headline: its latest finished turn is recorded and gets
 //!   a headline-only job (no TL;DR; those stay on request), unless it has
@@ -1858,13 +1860,16 @@ fn departed(statuses: &HashMap<AgentId, AgentStatus>, event: &AgentEvent) -> Vec
 }
 
 /// The agents that may have a transcript (see [`has_transcript`])
-/// that `event` shows for the first time, given the statuses tracked so
-/// far, already idle or done: the bridge saw no turn of theirs finish (it
-/// just started, or they arrived finished), so their latest finished turn
-/// gets a backfilled headline.
+/// that `event` shows idle or done, given the statuses tracked so far, when
+/// nothing was known of them before: seen for the first time, or `unknown`
+/// until now (an agent still booting after a reboot). The bridge saw no
+/// turn of theirs finish, so their latest finished turn gets a backfilled
+/// headline.
 fn arrived_finished(statuses: &HashMap<AgentId, AgentStatus>, event: &AgentEvent) -> Vec<AgentId> {
     let arrived = |agent: &&Agent| {
-        has_transcript(agent) && agent.status.is_ready() && !statuses.contains_key(&agent.id)
+        has_transcript(agent)
+            && agent.status.is_ready()
+            && matches!(statuses.get(&agent.id), None | Some(AgentStatus::Unknown))
     };
     match event {
         AgentEvent::Snapshot { agents } => agents

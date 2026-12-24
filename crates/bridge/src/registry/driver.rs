@@ -30,6 +30,10 @@
 //! [`RegistrySettings::resync_every`] and when a tab or workspace closes.
 //! That catches what herdr has no event for (e.g. a session id appearing).
 //!
+//! An agent herdr lists but that is not running (one it could not restore
+//! after a restart, see [`herdr::Agent::is_running`]) is left out until
+//! herdr detects one in its pane.
+//!
 //! Each agent's workspace label comes from `workspace.list`, read on every
 //! resync and when an agent turns up in a workspace not seen yet (at most
 //! once per workspace between resyncs). It is handed to the hub with the
@@ -386,6 +390,8 @@ impl<H: Herdr + 'static> Driver<H> {
 
     async fn apply_read(&mut self, pane: &PaneId, read: Result<herdr::Agent, herdr::Error>) {
         match read {
+            // Read again once herdr detects an agent there.
+            Ok(agent) if !agent.is_running() => self.forget(pane),
             Ok(agent) => {
                 self.retries.remove(pane);
                 self.ensure_watcher(pane);
@@ -448,7 +454,8 @@ impl<H: Herdr + 'static> Driver<H> {
 
     /// Replaces the hub's list with herdr's, and the watchers to match.
     async fn resync(&mut self) -> Result<(), herdr::Error> {
-        let agents = self.herdr.agents().await?;
+        let mut agents = self.herdr.agents().await?;
+        agents.retain(herdr::Agent::is_running);
         self.unlabeled.clear();
         self.refresh_labels().await;
         // Re-check every repo in the background; old answers serve meanwhile.

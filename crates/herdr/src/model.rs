@@ -80,6 +80,18 @@ pub struct Agent {
     pub interactive_ready: bool,
 }
 
+impl Agent {
+    /// Whether an agent runs in the pane, as far as herdr can tell. After a
+    /// restart herdr keeps listing an agent it could not restore (its folder
+    /// is gone) with its name and session, but with no kind and an unknown
+    /// status, for good. One herdr has not detected yet looks the same
+    /// until `pane.agent_detected`.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.kind.is_some() || self.agent_status != AgentStatus::Unknown
+    }
+}
+
 /// A pane, whether or not an agent is in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pane {
@@ -210,6 +222,23 @@ mod tests {
         assert_eq!(agent.name, None);
         assert_eq!(agent.kind, None);
         assert_eq!(agent.state_change_seq, 0, "schema default");
+    }
+
+    #[test]
+    fn an_agent_herdr_could_not_restore_is_not_running() {
+        // As herdr 0.9.5 lists it, ids replaced.
+        let json = r#"{"terminal_id":"t","name":"pp-1","agent_status":"unknown",
+            "agent_session":{"source":"herdr:claude","agent":"claude","kind":"id",
+                             "value":"00000000-0000-4000-8000-000000000000"},
+            "workspace_id":"w6","tab_id":"w6:t1","pane_id":"w6:p2","focused":false,
+            "interactive_ready":true,"state_change_seq":0,"revision":0,"cwd":"/gone"}"#;
+        let mut agent: Agent = serde_json::from_str(json).expect("decodes");
+        assert!(!agent.is_running());
+        agent.kind = Some("claude".to_owned());
+        assert!(agent.is_running(), "booting: detected, status not known");
+        agent.kind = None;
+        agent.agent_status = AgentStatus::Idle;
+        assert!(agent.is_running(), "an agent of a kind herdr does not know");
     }
 
     #[test]
