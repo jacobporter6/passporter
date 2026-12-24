@@ -10,7 +10,8 @@
 //! otherwise, prompts the next one with it, whoever sent it. A clip can then
 //! come back as another clip's words, repeated to its end. So every request
 //! asks for `no_context`, and a transcript that still gets stuck repeating
-//! itself is tried again at higher temperatures, never returned.
+//! itself is tried again at higher temperatures, then handed back as
+//! [`TranscribeError::Repeating`] for the caller to keep the good parts of.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -18,6 +19,7 @@ use std::fmt::{self, Write as _};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -87,9 +89,10 @@ pub enum TranscribeError {
     #[error("whisper-server reported: {0}")]
     Server(String),
     /// Every attempt came back as one phrase over and over, which is
-    /// whisper losing the speech, not what was said.
+    /// whisper losing the speech, not what was said. Carries the first
+    /// attempt, which may be sound elsewhere.
     #[error("whisper-server kept repeating one phrase")]
-    Repeating,
+    Repeating(Recognized),
     /// The reply was not the JSON we expect.
     #[error("unreadable whisper-server reply: {0}")]
     Reply(String),
@@ -112,7 +115,7 @@ impl TranscribeError {
             Self::Http(_)
             | Self::Timeout(_)
             | Self::Server(_)
-            | Self::Repeating
+            | Self::Repeating(_)
             | Self::Reply(_)
             | Self::Request(_) => false,
         }
@@ -195,6 +198,7 @@ impl WhisperClient {
 impl Transcriber for WhisperClient {
     fn transcribe(&self, audio: Bytes) -> TranscribeFuture<'_> {
         Box::pin(async move {
+            let mut first = None;
             for temperature in TEMPERATURES {
                 let exchange = self.exchange(audio.clone(), temperature);
                 let recognized = tokio::time::timeout(self.timeout, exchange)
@@ -204,38 +208,95 @@ impl Transcriber for WhisperClient {
                     return Ok(recognized);
                 }
                 tracing::warn!(?temperature, "whisper-server repeated one phrase");
+                first.get_or_insert(recognized);
             }
-            Err(TranscribeError::Repeating)
+            Err(first.map_or_else(
+                || TranscribeError::Reply("no attempt was made".to_owned()),
+                TranscribeError::Repeating,
+            ))
         })
     }
 }
 
-/// Whether `text` gets stuck: a phrase of up to [`MAX_PHRASE`] words said at
-/// least [`MIN_REPEATS`] times in a row, over at least [`MIN_STUCK`] words (so
-/// "no, no, no, no, no" is still speech). Case and punctuation don't count.
+/// Stands in a transcript for a stretch whisper got stuck on.
+pub(crate) const LOST: &str = "[part of the speech could not be transcribed]";
+
+impl Recognized {
+    /// What was heard apart from the stretches whisper got stuck on, each
+    /// replaced by [`LOST`], so one bad stretch does not cost a long
+    /// recording the rest. `None` if hardly anything else was heard. The
+    /// segments go, as they no longer match the text.
+    pub(crate) fn without_repeats(&self) -> Option<Self> {
+        /// Fewer words than this around the stuck ones are not worth keeping.
+        const MIN_KEPT: usize = 20;
+
+        let text = unwrapped(&self.text);
+        let mut rest: Vec<&str> = text.split_whitespace().collect();
+        let mut kept = Vec::new();
+        let mut words = 0;
+        while let Some(stuck) = stuck(&rest) {
+            words += stuck.start;
+            kept.extend_from_slice(&rest[..stuck.start]);
+            kept.push(LOST);
+            rest.drain(..stuck.end);
+        }
+        words += rest.len();
+        kept.extend(rest);
+        (words >= MIN_KEPT).then(|| Self {
+            text: kept.join(" "),
+            duration: self.duration,
+            segments: Vec::new(),
+        })
+    }
+}
+
+/// Whether whisper got stuck anywhere in `text`.
 fn repeats_itself(text: &str) -> bool {
+    stuck(&unwrapped(text).split_whitespace().collect::<Vec<_>>()).is_some()
+}
+
+/// `text` on one line. whisper.cpp ends every segment with a newline, and a
+/// segment that starts a new word begins with its own space.
+fn unwrapped(text: &str) -> String {
+    text.replace('\n', "")
+}
+
+/// The first stretch of `words` that is stuck: a phrase of up to
+/// [`MAX_PHRASE`] words said at least [`MIN_REPEATS`] times in a row, over at
+/// least [`MIN_STUCK`] words (so "no, no, no, no, no" is still speech). Case
+/// and punctuation don't count.
+fn stuck(words: &[&str]) -> Option<Range<usize>> {
     const MAX_PHRASE: usize = 16;
     const MIN_REPEATS: usize = 5;
     const MIN_STUCK: usize = 20;
 
-    let words: Vec<String> = text
-        .split_whitespace()
+    let plain: Vec<String> = words
+        .iter()
         .map(|word| {
             word.chars()
                 .filter(|c| c.is_alphanumeric())
                 .flat_map(char::to_lowercase)
                 .collect()
         })
-        .filter(|word: &String| !word.is_empty())
         .collect();
-    (1..=MAX_PHRASE).any(|phrase| {
-        let needed = MIN_STUCK.max(phrase * MIN_REPEATS) - phrase;
-        let mut matched = 0;
-        words.iter().zip(words.iter().skip(phrase)).any(|(a, b)| {
-            matched = if a == b { matched + 1 } else { 0 };
-            matched >= needed
+    (1..=MAX_PHRASE)
+        .filter_map(|phrase| {
+            let needed = MIN_STUCK.max(phrase * MIN_REPEATS);
+            let mut start = 0;
+            while start + needed <= plain.len() {
+                let again = plain[start..]
+                    .iter()
+                    .zip(&plain[start + phrase..])
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if again + phrase >= needed {
+                    return Some(start..start + again + phrase);
+                }
+                start += again + 1;
+            }
+            None
         })
-    })
+        .min_by_key(|stretch| stretch.start)
 }
 
 /// The parts of `whisper-server`'s `verbose_json` reply we use. It also
@@ -496,8 +557,29 @@ mod tests {
             .transcribe(Bytes::from_static(b"x"))
             .await
             .expect_err("repeating");
-        assert!(matches!(error, TranscribeError::Repeating), "{error}");
+        assert!(matches!(error, TranscribeError::Repeating(_)), "{error}");
         assert_eq!(seen.lock().expect("lock").requests, TEMPERATURES.len());
+    }
+
+    fn heard(text: &str) -> Recognized {
+        Recognized {
+            text: text.to_owned(),
+            duration: None,
+            segments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_the_stuck_stretches_are_lost() {
+        let before = "one two three four five six seven eight nine ten eleven twelve";
+        let after = "And then we carried on talking about something else entirely.";
+        let stuck = "I want to walk. ".repeat(9);
+        let kept = heard(&format!("{before}\n {stuck}\n {after} {stuck}"))
+            .without_repeats()
+            .expect("worth keeping");
+        assert_eq!(kept.text, format!("{before} {LOST} {after} {LOST}"));
+        assert_eq!(heard(&stuck).without_repeats(), None);
+        assert_eq!(heard(&format!("So. {stuck}")).without_repeats(), None);
     }
 
     #[test]
@@ -590,7 +672,7 @@ mod tests {
         assert!(TranscribeError::Status(StatusCode::SERVICE_UNAVAILABLE).is_transient());
         assert!(!TranscribeError::Status(StatusCode::INTERNAL_SERVER_ERROR).is_transient());
         assert!(!TranscribeError::Server("bad audio".into()).is_transient());
-        assert!(!TranscribeError::Repeating.is_transient());
+        assert!(!TranscribeError::Repeating(heard("")).is_transient());
         assert!(!TranscribeError::Timeout(Duration::from_secs(1)).is_transient());
     }
 

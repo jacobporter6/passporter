@@ -325,7 +325,9 @@ fn placed(heard: Recognized, offset: Duration, last: bool) -> (Vec<Said>, Option
     (said, resume)
 }
 
-/// Calls whisper, waiting out the retry delays while it is unreachable.
+/// Calls whisper, waiting out the retry delays while it is unreachable. A
+/// piece it gets stuck on is marked as lost where it is, and the rest of the
+/// video is still transcribed.
 async fn recognize(settings: &VideoSettings, wav: Bytes) -> Result<Recognized, TranscribeError> {
     let mut delays = settings.retry_delays.iter();
     loop {
@@ -335,6 +337,14 @@ async fn recognize(settings: &VideoSettings, wav: Bytes) -> Result<Recognized, T
                     return Err(error);
                 };
                 tokio::time::sleep(*delay).await;
+            }
+            Err(TranscribeError::Repeating(heard)) => {
+                tracing::warn!("whisper got stuck on part of a video");
+                return Ok(heard.without_repeats().unwrap_or_else(|| Recognized {
+                    text: crate::audio::whisper::LOST.to_owned(),
+                    duration: heard.duration,
+                    segments: Vec::new(),
+                }));
             }
             outcome => return outcome,
         }
@@ -450,6 +460,42 @@ mod tests {
         only_text.text = " Hello.".to_owned();
         let (said, _) = placed(only_text, Duration::from_secs(5), true);
         assert_eq!(texts(&said), [(5, " Hello.")]);
+    }
+
+    /// Gets stuck on its second call, and hears "Fine." on every other.
+    #[derive(Debug, Default)]
+    struct StuckOnce(std::sync::atomic::AtomicUsize);
+
+    impl crate::audio::Transcriber for StuckOnce {
+        fn transcribe(&self, _: Bytes) -> crate::audio::TranscribeFuture<'_> {
+            let call = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if call == 1 {
+                    let stuck = "I want to walk. ".repeat(9);
+                    return Err(TranscribeError::Repeating(heard(&[(0, &stuck)])));
+                }
+                Ok(heard(&[(0, " Fine.")]))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stuck_piece_costs_a_long_video_only_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sound = tmp.path().join("sound");
+        // Two whole pieces and a second of a third, none of it silent.
+        let seconds = 2 * PIECE_SECS + 1;
+        std::fs::write(&sound, vec![0x20; seconds * BYTES_PER_SEC]).unwrap();
+        let settings = VideoSettings::new(tmp.path(), std::sync::Arc::new(StuckOnce::default()));
+        let said = transcribe(&settings, &sound).await.unwrap();
+        assert_eq!(
+            texts(&said),
+            [
+                (0, " Fine."),
+                (300, crate::audio::whisper::LOST),
+                (600, " Fine.")
+            ]
+        );
     }
 
     #[test]

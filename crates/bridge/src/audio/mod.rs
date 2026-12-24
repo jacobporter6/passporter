@@ -767,7 +767,13 @@ impl Audio {
             }
         };
         let started = std::time::Instant::now();
-        let outcome = match self.transcribe_with_retries(id, audio).await {
+        let recognized = match self.transcribe_with_retries(id, audio).await {
+            Err(TranscribeError::Repeating(heard)) => heard
+                .without_repeats()
+                .ok_or(TranscribeError::Repeating(heard)),
+            outcome => outcome,
+        };
+        let outcome = match recognized {
             Ok(recognized) => {
                 let duration = recognized.duration.unwrap_or(declared);
                 tracing::info!(
@@ -1062,6 +1068,8 @@ mod tests {
     #[derive(Debug)]
     struct Echo {
         fail: bool,
+        /// What every call gets stuck on, if it does.
+        stuck: Option<String>,
         unreachable: AtomicUsize,
         reported: Option<Duration>,
         calls: AtomicUsize,
@@ -1072,6 +1080,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 fail: false,
+                stuck: None,
                 unreachable: AtomicUsize::new(0),
                 reported: None,
                 calls: AtomicUsize::new(0),
@@ -1110,6 +1119,13 @@ mod tests {
                 }
                 if self.fail {
                     return Err(TranscribeError::Server("no".to_owned()));
+                }
+                if let Some(text) = &self.stuck {
+                    return Err(TranscribeError::Repeating(Recognized {
+                        text: text.clone(),
+                        duration: self.reported,
+                        segments: Vec::new(),
+                    }));
                 }
                 Ok(Recognized {
                     text: format!("  {}\u{200b}\u{7} ", String::from_utf8_lossy(&audio)),
@@ -1470,6 +1486,31 @@ mod tests {
         };
         let status = failed_with(failing, Duration::from_secs(60)).await;
         assert_eq!(status.state, ClipState::Failed);
+        assert_eq!(status.failure, Some(AudioFailure::Transcription));
+    }
+
+    #[tokio::test]
+    async fn a_stuck_stretch_costs_a_long_clip_only_itself() {
+        let speech = (0..30).map(|n| format!("word{n}")).collect::<Vec<_>>();
+        let speech = speech.join(" ");
+        let stuck = "I want to walk. ".repeat(9);
+        let echo = Echo {
+            stuck: Some(format!("{speech} {stuck}")),
+            ..Echo::default()
+        };
+        let f = fixture_with(Arc::new(echo), |_| {}).await;
+        let id = upload_all(&f.audio, b"x").await;
+        match transcript(&f.audio, &id).await {
+            TranscriptView::Ready(t) => {
+                assert_eq!(t.text, format!("{speech} {}", whisper::LOST));
+            }
+            other => panic!("{other:?}"),
+        }
+        let nothing_else = Echo {
+            stuck: Some(stuck),
+            ..Echo::default()
+        };
+        let status = failed_with(nothing_else, Duration::from_secs(60)).await;
         assert_eq!(status.failure, Some(AudioFailure::Transcription));
     }
 
