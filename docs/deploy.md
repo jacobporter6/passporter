@@ -952,7 +952,11 @@ Uploads and the queue survive a bridge restart. While whisper-server is
 not listening or answers 503 (restarting, loading its model after a boot)
 the worker retries for about four minutes before failing the clip. A
 connection that breaks mid-request is not retried: the clip may be what
-crashed the server. Chunks are written at their offset, so a chunk the
+crashed the server. Every request sets `no_context`, because
+whisper-server otherwise prompts each clip with the text of the one before.
+A transcript that still repeats one phrase over and over is tried twice more
+at higher temperatures; if all three repeat, the clip fails, and its audio is
+kept so the phone can retry it. Chunks are written at their offset, so a chunk the
 bridge could not store (or a last chunk whose completion it could not
 record) is simply sent again by the phone and overwrites whatever part of
 it landed. Each chunk may take up to two minutes (a full 1 MiB chunk at

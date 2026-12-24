@@ -5,6 +5,12 @@
 //! endpoint as `multipart/form-data` and reads its `verbose_json` reply.
 //! The server is started with `--convert` (deploy/whisper), so it accepts
 //! whatever container the phone recorded (`WebM`/Opus, AAC, WAV).
+//!
+//! `whisper-server` keeps the text of the last request and, unless told
+//! otherwise, prompts the next one with it, whoever sent it. A clip can then
+//! come back as another clip's words, repeated to its end. So every request
+//! asks for `no_context`, and a transcript that still gets stuck repeating
+//! itself is tried again at higher temperatures, never returned.
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -80,6 +86,10 @@ pub enum TranscribeError {
     /// The reply carried an `error` (e.g. an undecodable clip).
     #[error("whisper-server reported: {0}")]
     Server(String),
+    /// Every attempt came back as one phrase over and over, which is
+    /// whisper losing the speech, not what was said.
+    #[error("whisper-server kept repeating one phrase")]
+    Repeating,
     /// The reply was not the JSON we expect.
     #[error("unreadable whisper-server reply: {0}")]
     Reply(String),
@@ -102,6 +112,7 @@ impl TranscribeError {
             Self::Http(_)
             | Self::Timeout(_)
             | Self::Server(_)
+            | Self::Repeating
             | Self::Reply(_)
             | Self::Request(_) => false,
         }
@@ -111,6 +122,11 @@ impl TranscribeError {
 /// Largest reply read from `whisper-server`: an hour-long clip's
 /// `verbose_json` (text plus segments) is well under a MiB.
 const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
+
+/// The sampling temperature of each attempt at a clip: the server's default,
+/// then hotter ones while the transcript repeats itself. The same request
+/// again would mostly get the same answer.
+const TEMPERATURES: [Option<&str>; 3] = [None, Some("0.4"), Some("0.8")];
 
 /// A [`Transcriber`] backed by `whisper-server` over plain HTTP. The bridge
 /// only ever points it at loopback (see [`crate::config`]), so audio never
@@ -122,14 +138,18 @@ pub struct WhisperClient {
 }
 
 impl WhisperClient {
-    /// A client of the `whisper-server` at `addr`; each transcription,
+    /// A client of the `whisper-server` at `addr`; each attempt at a clip,
     /// connect to last byte, must finish within `timeout`.
     #[must_use]
     pub fn new(addr: SocketAddr, timeout: Duration) -> Self {
         Self { addr, timeout }
     }
 
-    async fn exchange(&self, audio: Bytes) -> Result<Recognized, TranscribeError> {
+    async fn exchange(
+        &self,
+        audio: Bytes,
+        temperature: Option<&str>,
+    ) -> Result<Recognized, TranscribeError> {
         let stream =
             TcpStream::connect(self.addr)
                 .await
@@ -156,7 +176,7 @@ impl WhisperClient {
                 CONTENT_TYPE,
                 format!("multipart/form-data; boundary={boundary}"),
             )
-            .body(multipart_body(&boundary, audio))
+            .body(multipart_body(&boundary, temperature, audio))
             .map_err(|error| TranscribeError::Request(error.to_string()))?;
         let response = sender.send_request(request).await?;
         let status = response.status();
@@ -175,11 +195,47 @@ impl WhisperClient {
 impl Transcriber for WhisperClient {
     fn transcribe(&self, audio: Bytes) -> TranscribeFuture<'_> {
         Box::pin(async move {
-            tokio::time::timeout(self.timeout, self.exchange(audio))
-                .await
-                .unwrap_or(Err(TranscribeError::Timeout(self.timeout)))
+            for temperature in TEMPERATURES {
+                let exchange = self.exchange(audio.clone(), temperature);
+                let recognized = tokio::time::timeout(self.timeout, exchange)
+                    .await
+                    .unwrap_or(Err(TranscribeError::Timeout(self.timeout)))?;
+                if !repeats_itself(&recognized.text) {
+                    return Ok(recognized);
+                }
+                tracing::warn!(?temperature, "whisper-server repeated one phrase");
+            }
+            Err(TranscribeError::Repeating)
         })
     }
+}
+
+/// Whether `text` gets stuck: a phrase of up to [`MAX_PHRASE`] words said at
+/// least [`MIN_REPEATS`] times in a row, over at least [`MIN_STUCK`] words (so
+/// "no, no, no, no, no" is still speech). Case and punctuation don't count.
+fn repeats_itself(text: &str) -> bool {
+    const MAX_PHRASE: usize = 16;
+    const MIN_REPEATS: usize = 5;
+    const MIN_STUCK: usize = 20;
+
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(|word| {
+            word.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect()
+        })
+        .filter(|word: &String| !word.is_empty())
+        .collect();
+    (1..=MAX_PHRASE).any(|phrase| {
+        let needed = MIN_STUCK.max(phrase * MIN_REPEATS) - phrase;
+        let mut matched = 0;
+        words.iter().zip(words.iter().skip(phrase)).any(|(a, b)| {
+            matched = if a == b { matched + 1 } else { 0 };
+            matched >= needed
+        })
+    })
 }
 
 /// The parts of `whisper-server`'s `verbose_json` reply we use. It also
@@ -246,14 +302,28 @@ fn random_boundary() -> io::Result<String> {
     Ok(boundary)
 }
 
-/// The `/inference` form: the reply format, then the clip as `file`. The
-/// clip's buffer is sent as is, between a small head and tail.
-fn multipart_body(boundary: &str, audio: Bytes) -> Parts {
-    let head = format!(
+/// The `/inference` form: the settings, then the clip as `file`. The clip's
+/// buffer is sent as is, between a small head and tail.
+fn multipart_body(boundary: &str, temperature: Option<&str>, audio: Bytes) -> Parts {
+    let mut head = String::new();
+    let settings = [
+        ("response_format", Some("verbose_json")),
+        ("no_context", Some("true")),
+        ("temperature", temperature),
+    ];
+    for (name, value) in settings {
+        if let Some(value) = value {
+            let _ = write!(
+                head,
+                "--{boundary}\r\n\
+                 Content-Disposition: form-data; name=\"{name}\"\r\n\r\n\
+                 {value}\r\n"
+            );
+        }
+    }
+    let _ = write!(
+        head,
         "--{boundary}\r\n\
-         Content-Disposition: form-data; name=\"response_format\"\r\n\r\n\
-         verbose_json\r\n\
-         --{boundary}\r\n\
          Content-Disposition: form-data; name=\"file\"; filename=\"clip\"\r\n\
          Content-Type: application/octet-stream\r\n\r\n"
     );
@@ -317,6 +387,7 @@ mod tests {
     struct Seen {
         content_type: Option<String>,
         body: Vec<u8>,
+        requests: usize,
     }
 
     /// Serves `reply` (with `status`) on `/inference` from loopback.
@@ -324,26 +395,37 @@ mod tests {
         status: StatusCode,
         reply: &'static str,
     ) -> (SocketAddr, Arc<Mutex<Seen>>) {
+        fake_server_in_turn(status, vec![reply]).await
+    }
+
+    /// Serves `replies` in turn, then the last one for good.
+    async fn fake_server_in_turn(
+        status: StatusCode,
+        replies: Vec<&'static str>,
+    ) -> (SocketAddr, Arc<Mutex<Seen>>) {
         let seen = Arc::new(Mutex::new(Seen::default()));
-        let app =
-            Router::new()
-                .route(
-                    "/inference",
-                    post(
-                        move |State(seen): State<Arc<Mutex<Seen>>>,
-                              headers: HeaderMap,
-                              body: Bytes| async move {
+        let replies: Arc<[&'static str]> = replies.into();
+        let app = Router::new()
+            .route(
+                "/inference",
+                post(
+                    move |State(seen): State<Arc<Mutex<Seen>>>, headers: HeaderMap, body: Bytes| {
+                        let replies = Arc::clone(&replies);
+                        async move {
                             let mut seen = seen.lock().expect("lock");
                             seen.content_type = headers
                                 .get(CONTENT_TYPE)
                                 .and_then(|v| v.to_str().ok())
                                 .map(str::to_owned);
                             seen.body = body.to_vec();
+                            let reply = replies[seen.requests.min(replies.len() - 1)];
+                            seen.requests += 1;
                             (status, reply)
-                        },
-                    ),
-                )
-                .with_state(Arc::clone(&seen));
+                        }
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&seen));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -376,7 +458,64 @@ mod tests {
         assert!(body.contains("name=\"file\""), "{body}");
         assert!(body.contains("RIFF fake audio"), "{body}");
         assert!(body.contains("verbose_json"), "{body}");
+        assert!(
+            body.contains("name=\"no_context\"\r\n\r\ntrue\r\n"),
+            "{body}"
+        );
+        assert!(!body.contains("temperature"), "{body}");
         assert!(body.ends_with(&format!("--{boundary}--\r\n")), "{body}");
+    }
+
+    const STUCK: &str = r#"{"text":" Ask what you can do. Ask what you can do. Ask what you can do. Ask what you can do. Ask what you can do."}"#;
+
+    #[tokio::test]
+    async fn a_repeating_transcript_is_tried_again_hotter() {
+        let (addr, seen) =
+            fake_server_in_turn(StatusCode::OK, vec![STUCK, r#"{"text":" yes, go ahead"}"#]).await;
+        let client = WhisperClient::new(addr, Duration::from_secs(5));
+        let recognized = client
+            .transcribe(Bytes::from_static(b"AUDIO"))
+            .await
+            .expect("transcribed");
+        assert_eq!(recognized.text, " yes, go ahead");
+        let seen = seen.lock().expect("lock");
+        assert_eq!(seen.requests, 2);
+        let body = String::from_utf8_lossy(&seen.body);
+        assert!(
+            body.contains("name=\"temperature\"\r\n\r\n0.4\r\n"),
+            "{body}"
+        );
+        assert!(body.contains("AUDIO"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_transcript_that_never_stops_repeating_is_an_error() {
+        let (addr, seen) = fake_server(StatusCode::OK, STUCK).await;
+        let client = WhisperClient::new(addr, Duration::from_secs(5));
+        let error = client
+            .transcribe(Bytes::from_static(b"x"))
+            .await
+            .expect_err("repeating");
+        assert!(matches!(error, TranscribeError::Repeating), "{error}");
+        assert_eq!(seen.lock().expect("lock").requests, TEMPERATURES.len());
+    }
+
+    #[test]
+    fn only_a_stuck_phrase_repeats_itself() {
+        let stuck = "I want to walk. ".repeat(5);
+        assert!(repeats_itself(&stuck));
+        assert!(repeats_itself(&format!(
+            "So, first. {stuck} And then more."
+        )));
+        assert!(repeats_itself(&"no ".repeat(20)));
+        for speech in [
+            "",
+            "No, no, no, no, no, stop.",
+            "Run it. Run it. Run it again, then run it on dev and run it on the laptop.",
+            &"I want to walk. ".repeat(4),
+        ] {
+            assert!(!repeats_itself(speech), "{speech}");
+        }
     }
 
     #[tokio::test]
@@ -424,7 +563,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_body_is_the_parts_in_order_with_an_exact_length() {
-        let body = multipart_body("b", Bytes::from_static(b"AUDIO"));
+        let body = multipart_body("b", None, Bytes::from_static(b"AUDIO"));
         assert_eq!(body.size_hint().exact(), Some(body.remaining));
         let expected = body.remaining;
         let bytes = body.collect().await.expect("infallible").to_bytes();
@@ -451,6 +590,7 @@ mod tests {
         assert!(TranscribeError::Status(StatusCode::SERVICE_UNAVAILABLE).is_transient());
         assert!(!TranscribeError::Status(StatusCode::INTERNAL_SERVER_ERROR).is_transient());
         assert!(!TranscribeError::Server("bad audio".into()).is_transient());
+        assert!(!TranscribeError::Repeating.is_transient());
         assert!(!TranscribeError::Timeout(Duration::from_secs(1)).is_transient());
     }
 
