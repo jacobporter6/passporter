@@ -294,6 +294,7 @@ fn answer(ctx: &Ctx, ask: Ask, a: JsValue, b: JsValue) -> JsValue {
             }
             JsValue::UNDEFINED
         }
+        Ask::FinishDictation => spawn::finish_dictation(),
         Ask::RunbooksListed => {
             runbooks.listed(&text);
             JsValue::UNDEFINED

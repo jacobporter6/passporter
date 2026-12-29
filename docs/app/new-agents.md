@@ -33,7 +33,11 @@ bridge config has a `[spawn]` table.
    attaches photos, videos or files to it, as in an agent's composer; Start waits
    for the upload. With an attachment and no words, the prompt asks the
    agent to look at it.
-4. **Start.** Once the agent appears in the live list, the app opens it.
+4. **Start agent.** If you are still dictating, the recording stops, and the
+   agent starts once its words are in the first prompt (without review, even
+   with **Review dictation before sending** on). If they can't be
+   transcribed, nothing was heard, or you cancel the note, nothing starts and
+   the sheet says why. Once the agent appears in the live list, the app opens it.
 
 The name labels the agent's tab in herdr, and the phone lists the agent
 under its tab's label. Without a name the tab is labelled with the project.

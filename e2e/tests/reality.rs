@@ -682,6 +682,141 @@ async fn dictations_queue_while_one_is_on_its_way() {
     rig.assert_no_problems();
 }
 
+/// Cancel on the recording strip throws the take away: nothing is uploaded
+/// or sent, a draft in the composer stays, and the mic records again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chromium and a web build: run `just e2e`"]
+async fn a_recording_can_be_cancelled() {
+    let Some(rig) = rig(RigSpec::default()).await else {
+        return;
+    };
+    let page = rig.page().await;
+    let bridge = &rig.bridge;
+    connect_secure(&page, &rig).await;
+    segment_shows(&page, bridge, "done", DONE).await;
+    open_card(&page, bridge, DONE).await;
+    type_draft(&page, "Half a thought").await;
+
+    tap_mic(&page).await;
+    expect(&page, bridge, RECORDING, "the take records").await;
+    fits_narrow(&page, bridge, "recording strip").await;
+    click_text(&page, ".dictation-live button", "Cancel").await;
+    expect(
+        &page,
+        bridge,
+        "!document.querySelector('.dictation-row') && wake.held === 0 \
+         && document.querySelector('.mic-fab')?.getAttribute('aria-pressed') === 'false' \
+         && !document.querySelector('.mic-fab')?.disabled \
+         && document.querySelector('#reply-text')?.value === 'Half a thought'",
+        "the take is gone, the draft is not",
+    )
+    .await;
+
+    // The next take is the only one the bridge ever hears.
+    type_draft(&page, "").await;
+    tap_mic(&page).await;
+    expect(&page, bridge, RECORDING, "the mic records again").await;
+    tap_mic(&page).await;
+    prompt_reaches_bridge(bridge, DICTATED, "the second take").await;
+    assert_eq!(prompts_executed(bridge, DICTATED), 1, "sent once");
+    assert_eq!(rig.whisper.served(), 1, "the cancelled take never left");
+    rig.assert_no_problems();
+}
+
+/// Start on the new-agent sheet while a recording runs: the recording
+/// stops, and the agent starts once its words are in the first prompt,
+/// after what was typed. Cancelling the note meanwhile starts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Chromium and a web build: run `just e2e`"]
+async fn start_takes_the_dictation_still_running() {
+    const LIVE: &str = "document.querySelector('.new-agent-sheet .mic-button')?.getAttribute('aria-pressed') === 'true' \
+         && !['', '0:00'].includes(document.querySelector('.new-agent-sheet .dictation-live:not(.dictation-opening) .rec-time')?.textContent ?? '')";
+    const TAP: &str = "{
+        const mic = document.querySelector('.new-agent-sheet .mic-button');
+        const at = { bubbles: true, button: 0, pointerId: 1, isPrimary: true };
+        mic.dispatchEvent(new PointerEvent('pointerdown', at));
+        mic.dispatchEvent(new PointerEvent('pointerup', at));
+    }";
+    let Some(rig) = rig(RigSpec::default()).await else {
+        return;
+    };
+    let page = rig.page().await;
+    let bridge = &rig.bridge;
+    connect_secure(&page, &rig).await;
+    click(&page, ".new-agent-button").await;
+    expect(
+        &page,
+        bridge,
+        "!!document.querySelector('.new-agent-sheet .mic-button:not([disabled])') \
+         && document.querySelector('.new-agent-start')?.disabled === false",
+        "the sheet, ready to start",
+    )
+    .await;
+    page.eval(
+        "{
+            const box = document.querySelector('#new-agent-prompt');
+            box.value = 'First:';
+            box.dispatchEvent(new Event('input', { bubbles: true }));
+            audioNet = 'hold';
+        }",
+    )
+    .await
+    .expect("types, on a slow link");
+
+    page.eval(TAP).await.expect("taps the sheet's mic");
+    expect(&page, bridge, LIVE, "the sheet records").await;
+    fits_narrow(&page, bridge, "recording on the sheet").await;
+    click(&page, ".new-agent-start").await;
+    let on_its_way = "audioHeld.length > 0 \
+         && !document.querySelector('.dictation-live') \
+         && document.querySelector('.new-agent-sheet .mic-button')?.disabled \
+         && document.querySelector('.new-agent-start')?.textContent.includes('Starting')";
+    expect(
+        &page,
+        bridge,
+        on_its_way,
+        "Start stops the take and waits for its words",
+    )
+    .await;
+    click_text(&page, ".new-agent-sheet .dictation-status button", "Cancel").await;
+    expect(
+        &page,
+        bridge,
+        "document.querySelector('#new-agent-error')?.textContent.includes('not started') \
+         && document.querySelector('.new-agent-start')?.disabled === false \
+         && document.querySelector('#new-agent-prompt')?.value === 'First:'",
+        "cancelling the note starts nothing",
+    )
+    .await;
+    page.eval("releaseAudio(); audioNet = 'hold'")
+        .await
+        .expect("lets the cancelled upload go");
+
+    page.eval(TAP).await.expect("taps the sheet's mic");
+    expect(&page, bridge, LIVE, "the sheet records again").await;
+    click(&page, ".new-agent-start").await;
+    expect(&page, bridge, on_its_way, "Start waits again").await;
+    assert!(rig.herdr.prompted().is_empty(), "nothing started yet");
+    page.eval("releaseAudio()").await.expect("sends uploads on");
+    expect(
+        &page,
+        bridge,
+        "location.pathname.startsWith('/agent/') && !document.querySelector('.new-agent-sheet')",
+        "the new agent opens",
+    )
+    .await;
+    until(bridge, "the first prompt reaches the new agent", || {
+        rig.herdr.prompted().len() == 1
+    })
+    .await;
+    assert_eq!(
+        rig.herdr.prompted()[0].text,
+        format!("First: {DICTATED}"),
+        "typed, then said"
+    );
+    rig.assert_no_problems();
+}
+
 /// The projects of the search's hits, top to bottom, once the bridge is
 /// done indexing and they are `want`; fails with the page otherwise.
 async fn search_lists(

@@ -156,6 +156,10 @@ pub enum Ask {
     /// Mounts the "New agent" prompt's dictation (the page's): its strip
     /// in element `a`, its mic button in element `b`.
     MountDictation,
+    /// Stops the "New agent" prompt's recording, if any, and feeds what was
+    /// said to the sheet. A promise of `undefined` once it was, or the
+    /// message for the user if some of it wasn't.
+    FinishDictation,
     /// The bridge's runbooks, freshly fetched (`a`: a `RunbookList` as
     /// JSON): what dictation matches against.
     RunbooksListed,
@@ -195,13 +199,14 @@ pub enum Ask {
 
 impl Ask {
     /// Every ask.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Token,
         Self::Unauthorized,
         Self::Toast,
         Self::Close,
         Self::OpenAgent,
         Self::MountDictation,
+        Self::FinishDictation,
         Self::RunbooksListed,
         Self::RunbookStarted,
         Self::Declined,
@@ -226,6 +231,7 @@ impl Ask {
             Self::Close => "close",
             Self::OpenAgent => "open-agent",
             Self::MountDictation => "mount-dictation",
+            Self::FinishDictation => "finish-dictation",
             Self::RunbooksListed => "runbooks-listed",
             Self::RunbookStarted => "runbook-started",
             Self::Declined => "declined",

@@ -72,7 +72,7 @@ pub fn forget() {
 enum Phase {
     /// Waiting for the user.
     Idle,
-    /// The request is out.
+    /// The dictation is finishing, then the request is out.
     Starting,
     /// The agent is running; the sheet opens it.
     Opening,
@@ -131,19 +131,30 @@ fn Sheet(form: RwSignal<Form>) -> impl IntoView {
         if phase.get_untracked() != Phase::Idle {
             return;
         }
-        let built =
-            ATTEMPT.with_borrow_mut(|a| a.request(&form.get_untracked(), random_key, now()));
-        let request = match built {
-            Ok(request) => request,
-            Err(why) => {
-                error.set(Some(why.to_string()));
-                return;
-            }
-        };
-        let attached = form.with_untracked(|f| f.attached.clone());
         phase.set(Phase::Starting);
         error.set(None);
         spawn_local(async move {
+            // What is still being said, or transcribed, is part of the
+            // prompt: it joins the form before the request is made.
+            let said = mount::ask_outcome(Ask::FinishDictation).await;
+            // The sheet may have gone meanwhile: then nothing starts.
+            let Some(form) = form.try_get_untracked() else {
+                return;
+            };
+            let built = said.and_then(|()| {
+                ATTEMPT
+                    .with_borrow_mut(|a| a.request(&form, random_key, now()))
+                    .map_err(|why| why.to_string())
+            });
+            let request = match built {
+                Ok(request) => request,
+                Err(why) => {
+                    let _ = phase.try_set(Phase::Idle);
+                    let _ = error.try_set(Some(why));
+                    return;
+                }
+            };
+            let attached = form.attached;
             let next = sheet::next(
                 mount::api().spawn(&request).await,
                 request.prompt.clone(),

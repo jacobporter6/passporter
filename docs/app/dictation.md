@@ -20,7 +20,8 @@ Dictation is a primary input, not an add-on ([design §6.3](../design.md#63-dict
   tap again. Or **hold** to talk and let go.
 - The transcript is sent to the agent as a prompt, after anything already
   typed in the composer.
-- **Cancel** while it transcribes discards the clip. If nothing was heard,
+- **Cancel** beside the meter throws the recording away: nothing is saved,
+  uploaded or sent. **Cancel** while it transcribes discards the clip. If nothing was heard,
   nothing is sent.
 - You can record the next note while the last one is still on its way.
   Each note waiting to go shows as a row above the composer, with its
@@ -86,6 +87,10 @@ sequenceDiagram
   (`[audio] retention_hours`, a week by default; `0` deletes it as soon as it
   is transcribed). The transcript you send is a prompt in the audit log like
   any other.
+
+On the [new-agent sheet](new-agents.md) the words join the first prompt
+instead of being sent. Tapping **Start agent** while you are still recording,
+or while a note is on its way, finishes it first.
 
 Setting up the server: [Speech-to-text](../operations/whisper.md). Upload
 caps, retries and the queue: [Deploy › Transcription](../deploy.md#transcription-whisper-server).

@@ -7,7 +7,7 @@
 //! it is then uploaded in resumable chunks, and the bridge's transcript
 //! is sent to the agent as a prompt through the outbox, after anything
 //! typed in the composer. Tap to start, tap again (or the strip's Send,
-//! or let go of a hold) to send; Cancel while it transcribes discards it;
+//! or let go of a hold) to send; Cancel while recording or transcribing discards it;
 //! nothing heard sends nothing. With "Review dictation before sending"
 //! on (Settings), the transcript comes back as a card whose "Use" fills
 //! the composer instead.

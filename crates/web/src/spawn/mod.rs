@@ -4,7 +4,8 @@
 //! pick a project from the bridge's allowlist (`GET /v1/projects`), the
 //! agent kind, and optionally a first prompt, typed or dictated with the
 //! same dictation as the composer, with photos or files attached as there
-//! ([`crate::attach`]). Start sends one request; once the
+//! ([`crate::attach`]). Start finishes a recording still running and waits
+//! for its words, then sends one request; once the
 //! bridge answers with the new agent and the live list shows it, the app
 //! opens it. The phone never sends a path or a flag: only a project name
 //! and a kind the bridge offered.
@@ -25,6 +26,7 @@ use core::cell::RefCell;
 use leptos::mount::{UnmountHandle, mount_to};
 use leptos::prelude::*;
 use protocol::AgentId;
+use wasm_bindgen::JsValue;
 use web_sys::HtmlElement;
 
 use crate::attach::state::Attachment;
@@ -36,6 +38,7 @@ use crate::pair::scanner::sleep;
 use crate::routes::AppRoute;
 use crate::ui::AppState;
 use crate::ui::icons::{self, Icon};
+use crate::voice::module;
 use crate::voice::phase::append_transcript;
 use crate::voice::view::{Dictation, DictationStrip, MicButton};
 
@@ -128,6 +131,12 @@ pub(crate) async fn open_agent(app: AppState, live: Live, nav: Nav, opened: shee
     }
     nav.go(&AppRoute::Agent(agent), History::Push);
     page::close(Surface::NewAgent);
+}
+
+/// Stops the sheet's recording and waits for what was said to join the
+/// prompt ([`crate::voice::module::flush`] says what it answers).
+pub(crate) fn finish_dictation() -> JsValue {
+    module::flush(DICTATION_KEY)
 }
 
 /// Mounts the sheet's dictation into the module's view: picked up where

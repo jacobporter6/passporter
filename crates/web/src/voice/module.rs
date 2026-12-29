@@ -60,6 +60,16 @@ pub fn send(app: AppState, name: &'static str, args: Array, load: bool) {
     }
 }
 
+/// Finishes what is being said to `agent` ([`super::engine::Dictation::flush`]):
+/// a promise of `undefined`, or the message for the user if some of it was
+/// not taken. Without the module nothing was said: `undefined`.
+pub fn flush(agent: &str) -> JsValue {
+    VOICE.with(LazyModule::get).map_or(JsValue::UNDEFINED, |m| {
+        lazy::call(&m, "voice_flush", &Array::of1(&agent.into()))
+            .unwrap_or_else(|_| CALL_FAILED.into())
+    })
+}
+
 /// Whether the module is loaded (a tap now runs inside the gesture).
 #[must_use]
 pub fn ready() -> bool {

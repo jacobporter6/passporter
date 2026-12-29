@@ -288,12 +288,16 @@ PendingInput = {
   the transcript is sent to the agent as a prompt through the outbox (§6.5),
   after anything typed in the composer. A take that sends never stops on
   silence (a pause mid-thought would send half a sentence); only the length
-  cap ends it early, and then it sends with a note. Cancel while it
+  cap ends it early, and then it sends with a note. Cancel while recording
+  keeps nothing; Cancel while it
   transcribes discards the clip; nothing heard sends nothing; while the
   agent waits at a dialog the words go into the composer instead of a
   prompt the bridge would refuse.
   "Review dictation before sending" (Settings, per device, off by default)
   brings back the editable card with Use / Re-record / Discard.
+- **Start includes it**: Start on the new-agent sheet stops a take still
+  recording and waits for the words said on this visit to join the first
+  prompt, without review; if any don't, no agent is started.
 - **Notes queue**: the mic is free again as soon as a take is saved, so a
   slow link or a dead zone never stops the next take. Each note waiting to
   go gets a row on the strip, labelled with its length, and stays there

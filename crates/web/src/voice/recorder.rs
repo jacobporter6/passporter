@@ -69,8 +69,8 @@ pub trait CaptureSession {
     /// `Ended`. Calling it again is harmless.
     fn stop(&self);
 
-    /// Ends the capture without keeping anything: the take was cancelled
-    /// before it was ever shown. A capture that keeps nothing of its own
+    /// Ends the capture without keeping anything: the user cancelled the
+    /// take. A capture that keeps nothing of its own
     /// just stops (its events go nowhere by then).
     fn cancel(&self) {
         self.stop();
@@ -513,6 +513,23 @@ impl<C: AudioCapture> Dictaphone<C> {
         observer(Update::Stopping(StopReason::User));
         session.stop();
         Halt::Stopping
+    }
+
+    /// Cancels the take: the microphone closes, nothing is kept and
+    /// nothing more is reported. A new take can start at once.
+    pub fn cancel(&self) {
+        let Some(take) = self.current.borrow_mut().take() else {
+            return;
+        };
+        let session = {
+            let mut take = take.borrow_mut();
+            // Without a session yet, `start` cancels the one it opens.
+            take.discard = true;
+            take.session.clone()
+        };
+        if let Some(session) = session {
+            session.cancel();
+        }
     }
 }
 
@@ -1008,6 +1025,49 @@ pub(crate) mod tests {
         assert!(mic.stops.get() >= 1);
         assert_eq!(mic.cancels.get(), 1);
         assert!(!phone.is_recording());
+        assert!(log.borrow().is_empty(), "{:?}", log.borrow());
+    }
+
+    #[test]
+    fn a_cancelled_take_keeps_nothing_and_frees_the_mic() {
+        let mic = FakeMic::default();
+        let (phone, log) = record(&mic, RecorderConfig::default());
+        mic.emit(CaptureEvent::Data(vec![1, 2]));
+        mic.frame(900.0, 0.2);
+        mic.tail.borrow_mut().extend([3]);
+        let before = log.borrow().len();
+        phone.cancel();
+        assert_eq!(mic.cancels.get(), 1, "the capture drops its own copy too");
+        assert!(!phone.is_recording());
+        assert_eq!(log.borrow().len(), before, "nothing more is reported");
+        assert_eq!(finished(&log), None);
+        phone.cancel();
+        assert_eq!(mic.cancels.get(), 1, "nothing left to cancel");
+        // The next take is its own.
+        mic.stops.set(0);
+        let (phone, log) = record(&mic, RecorderConfig::default());
+        mic.emit(CaptureEvent::Data(vec![9]));
+        phone.stop();
+        assert_eq!(finished(&log).map(|r| r.bytes), Some(vec![9]));
+    }
+
+    #[test]
+    fn a_take_cancelled_during_the_permission_prompt_closes_the_mic_it_opens() {
+        use core::pin::pin;
+        use core::task::{Context, Waker};
+        let mic = FakeMic::default();
+        mic.granted.set(false);
+        let phone = Dictaphone::new(&mic, RecorderConfig::default());
+        let log: Log = Rc::default();
+        let sink = log.clone();
+        let mut start = pin!(phone.start(move |u| sink.borrow_mut().push(u)));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(start.as_mut().poll(&mut cx).is_pending());
+        phone.cancel();
+        assert!(!phone.is_recording());
+        mic.granted.set(true);
+        assert!(start.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(mic.cancels.get(), 1);
         assert!(log.borrow().is_empty(), "{:?}", log.borrow());
     }
 

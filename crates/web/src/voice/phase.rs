@@ -131,6 +131,12 @@ pub struct Note {
     /// Why its take stopped, for its transcript card, when the user may
     /// not know (see [`SCREEN_OFF`]).
     pub stopped: Option<&'static str>,
+    /// Whether an earlier visit left it: the user wasn't there when it was
+    /// said, so [`flush`] neither waits for it nor takes it unreviewed.
+    pub left_over: bool,
+    /// Whether a [`flush`] waits for it: its transcript is taken without
+    /// review, whatever is ahead of it.
+    pub awaited: bool,
     /// Where it is.
     pub state: NoteState,
 }
@@ -143,6 +149,18 @@ impl Note {
             self.state,
             NoteState::Uploading(_) | NoteState::Transcribing
         )
+    }
+
+    /// Whether a [`flush`] starting now waits for it: it is on its way,
+    /// and was said on this visit. One that failed, or waits for review,
+    /// is the user's to deal with first.
+    #[must_use]
+    pub const fn joins_flush(&self) -> bool {
+        !self.left_over
+            && !matches!(
+                self.state,
+                NoteState::Failed { .. } | NoteState::Ready { .. }
+            )
     }
 
     /// Whether it has a transcript waiting for review.
@@ -206,6 +224,71 @@ pub fn next_to_deliver(notes: &[Note]) -> Option<u32> {
         .find(|note| !note.is_ready())
         .filter(|note| note.state == NoteState::Queued)
         .map(|note| note.key)
+}
+
+/// Why a [`flush`] fell short: something said was not taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Miss {
+    /// The user discarded a note it waited for.
+    Discarded,
+    /// A note had no speech in it.
+    NothingHeard,
+    /// The recording failed, or a note can't be transcribed now.
+    Stuck,
+}
+
+impl Miss {
+    /// What to tell the user, on the new-agent sheet.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Discarded => "Dictation discarded. The agent was not started.",
+            Self::NothingHeard => "No speech was heard. Tap Start again to go without it.",
+            Self::Stuck => "The dictation couldn't be added, so the agent was not started.",
+        }
+    }
+}
+
+/// Where a flush is: every word said so far on its way into the text it was
+/// dictated for, before that text is used (the new-agent sheet's Start).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flush {
+    /// Still saving, uploading or transcribing.
+    Pending,
+    /// Everything said was taken.
+    Done,
+    /// Something was not.
+    Short(Miss),
+}
+
+/// Where the flush of `take` and the [`Note::awaited`] ones of `notes` is;
+/// `miss` is what it lost so far. A note that was taken is gone from
+/// `notes`. It never waits on a retry: an unreachable bridge ends it.
+#[must_use]
+pub fn flush(take: &Take, notes: &[Note], miss: Option<Miss>) -> Flush {
+    if let Some(miss) = miss {
+        return Flush::Short(miss);
+    }
+    match take {
+        Take::Failed(_) => return Flush::Short(Miss::Stuck),
+        Take::Opening | Take::Recording | Take::Saving => return Flush::Pending,
+        Take::Idle => {}
+    }
+    let Some(last) = notes.iter().rposition(|note| note.awaited) else {
+        return Flush::Done;
+    };
+    // A note that is stuck holds back the ones behind it.
+    let stuck = notes[..=last].iter().any(|note| match note.state {
+        NoteState::Waiting { .. } | NoteState::Failed { .. } => true,
+        // No screen took it.
+        NoteState::Ready { .. } => note.awaited,
+        NoteState::Queued | NoteState::Uploading(_) | NoteState::Transcribing => false,
+    });
+    if stuck {
+        Flush::Short(Miss::Stuck)
+    } else {
+        Flush::Pending
+    }
 }
 
 /// Whether the screen is kept on: from the tap until the take is saved,
@@ -285,9 +368,9 @@ impl Mic {
 pub enum Strip {
     /// Nothing.
     Empty,
-    /// The meter and a stop button; `opening` while the microphone opens
-    /// (no meter yet, and the button cancels). With `send`, stopping sends
-    /// the transcript, and the button says so.
+    /// The meter, a cancel and a stop button; `opening` while the
+    /// microphone opens (no meter yet, and only the cancel). With `send`,
+    /// stopping sends the transcript, and the button says so.
     Live {
         /// The microphone is still opening.
         opening: bool,
@@ -443,7 +526,16 @@ mod tests {
             duration_ms: 42_000,
             send: true,
             stopped: None,
+            left_over: false,
+            awaited: false,
             state,
+        }
+    }
+
+    fn awaited(key: u32, state: NoteState) -> Note {
+        Note {
+            awaited: true,
+            ..note(key, state)
         }
     }
 
@@ -639,6 +731,73 @@ mod tests {
                 "{ahead:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_flush_waits_for_the_take_and_the_notes_it_awaits() {
+        assert_eq!(flush(&Take::Idle, &[], None), Flush::Done);
+        for take in [Take::Opening, Take::Recording, Take::Saving] {
+            assert_eq!(flush(&take, &[], None), Flush::Pending, "{take:?}");
+        }
+        for state in [
+            NoteState::Queued,
+            NoteState::Uploading(Progress { sent: 0, total: 1 }),
+            NoteState::Transcribing,
+        ] {
+            assert_eq!(
+                flush(&Take::Idle, &[awaited(1, state)], None),
+                Flush::Pending
+            );
+        }
+        assert_eq!(
+            flush(
+                &Take::Idle,
+                &[note(1, ready("old")), note(2, failed(true))],
+                None
+            ),
+            Flush::Done,
+            "notes it doesn't await don't hold it"
+        );
+    }
+
+    /// A flush never hangs on a note that needs the user or the network.
+    #[test]
+    fn a_flush_ends_short_when_words_would_be_lost() {
+        let short = Flush::Short(Miss::Stuck);
+        assert_eq!(flush(&Take::Failed("No.".into()), &[], None), short);
+        let waiting = || NoteState::Waiting {
+            message: "Offline.".into(),
+        };
+        for state in [waiting(), failed(true), failed(false), ready("untaken")] {
+            assert_eq!(flush(&Take::Idle, &[awaited(1, state)], None), short);
+        }
+        for ahead in [waiting(), failed(false)] {
+            assert_eq!(
+                flush(
+                    &Take::Idle,
+                    &[note(1, ahead), awaited(2, NoteState::Queued)],
+                    None
+                ),
+                short,
+                "stuck behind an older note"
+            );
+        }
+        for miss in [Miss::Discarded, Miss::NothingHeard] {
+            assert_eq!(flush(&Take::Idle, &[], Some(miss)), Flush::Short(miss));
+        }
+    }
+
+    #[test]
+    fn only_notes_said_now_and_on_their_way_join_a_flush() {
+        assert!(note(1, NoteState::Queued).joins_flush());
+        assert!(note(1, NoteState::Transcribing).joins_flush());
+        assert!(!note(1, ready("hi")).joins_flush());
+        assert!(!note(1, failed(true)).joins_flush());
+        let left_over = Note {
+            left_over: true,
+            ..note(1, NoteState::Transcribing)
+        };
+        assert!(!left_over.joins_flush(), "it waits for review");
     }
 
     /// The screen stays on from the tap until the take is saved, and while
