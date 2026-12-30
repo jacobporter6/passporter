@@ -2,8 +2,8 @@
 //! app hands it (design §6.3): a stack of rows, one per note on its way
 //! (upload and transcription progress with a Cancel, a card to retry, or
 //! with review on the transcript card, whose "Use" fills the composer
-//! through the app), then the live meter while recording (its button
-//! sends).
+//! through the app), then the live meter while recording (its buttons
+//! cancel and send).
 //!
 //! Plain DOM, not Leptos: this module has no Leptos in it, which is what
 //! keeps it small. What to show is decided by the pure [`rows`]; this
@@ -34,9 +34,9 @@ const PRIMARY_BUTTON: &str = "button button-primary button-small";
 /// What a button on the strip does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Act {
-    /// Stop (or cancel) the recording.
+    /// Stop the recording and keep it.
     Stop,
-    /// Stop delivering the note and forget it.
+    /// Discard the recording, or stop delivering the note and forget it.
     Cancel,
     /// Retry the stored clip.
     Retry,
@@ -271,14 +271,15 @@ impl Panel {
         match strip {
             Strip::Empty => {}
             Strip::Live { opening, send } => {
-                let (class, hint, label) = match (*opening, *send) {
+                let (class, hint, stop) = match (*opening, *send) {
+                    // Nothing is recorded yet, so there is nothing to stop.
                     (true, _) => (
                         "dictation-live dictation-opening",
                         "Waiting for the microphone…",
-                        "Cancel",
+                        None,
                     ),
-                    (false, true) => ("dictation-live", "Tap the mic to send", "Send"),
-                    (false, false) => ("dictation-live", "Stops when you pause", "Stop"),
+                    (false, true) => ("dictation-live", "Tap the mic to send", Some("Send")),
+                    (false, false) => ("dictation-live", "Stops when you pause", Some("Stop")),
                 };
                 let live = self.add(&root, "div", class, None)?;
                 live.set_attribute("role", "status")?;
@@ -294,7 +295,10 @@ impl Panel {
                 }
                 self.time = Some(self.add(&live, "span", "rec-time", Some("0:00"))?);
                 self.add(&live, "span", "rec-hint", Some(hint))?;
-                self.button(&live, SMALL_BUTTON, label, Act::Stop)?;
+                self.button(&live, SMALL_BUTTON, "Cancel", Act::Cancel)?;
+                if let Some(stop) = stop {
+                    self.button(&live, SMALL_BUTTON, stop, Act::Stop)?;
+                }
             }
             Strip::Status { text, busy, cancel } => {
                 let class = if *busy {

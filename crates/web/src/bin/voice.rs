@@ -37,6 +37,14 @@ pub fn voice_leave(agent: &str) {
     with(agent, |d| d.leave());
 }
 
+/// [`Dictation::flush`]. A promise of `undefined`, or why it fell short.
+#[wasm_bindgen]
+pub async fn voice_flush(agent: String) -> Option<String> {
+    let agent = agent.parse::<AgentId>().ok()?;
+    let miss = engine::dictation(&agent).flush().await.err()?;
+    Some(miss.message().to_owned())
+}
+
 /// [`Dictation::resume`].
 #[wasm_bindgen]
 pub fn voice_resume(agent: &str) {

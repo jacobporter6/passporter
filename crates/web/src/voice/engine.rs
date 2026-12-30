@@ -34,8 +34,8 @@ use super::courier::{Courier, DeliverError, Delivery};
 use super::native::{self, Backend};
 use super::panel::{Act, Panel};
 use super::phase::{
-    Arrival, NOTHING_HEARD, Note, NoteState, RowKey, SCREEN_OFF, Take, keeps_awake,
-    next_to_deliver, rows,
+    Arrival, Flush, Mic, Miss, NOTHING_HEARD, Note, NoteState, RowKey, SCREEN_OFF, Take, flush,
+    keeps_awake, next_to_deliver, rows,
 };
 use super::recorder::{
     CaptureError, Dictaphone, Halt, MicGesture, MicIntent, RecorderConfig, Recording, StopReason,
@@ -68,6 +68,8 @@ const RETRIES_LATER: &str =
 const ONLINE: &str = "online";
 /// A waiting retry checks for "Retry now" this often, in ms.
 const WAKE_CHECK_MS: i32 = 250;
+/// A flush checks whether everything was taken this often, in ms.
+const FLUSH_CHECK_MS: i32 = 50;
 
 #[wasm_bindgen]
 extern "C" {
@@ -207,6 +209,8 @@ pub fn dictation(agent: &AgentId) -> Rc<Dictation> {
                     wake: Cell::new(false),
                     takes: Cell::new(0),
                     send: Cell::new(true),
+                    flushing: Cell::new(false),
+                    miss: Cell::new(None),
                     awake: Cell::new(false),
                     loaded: Cell::new(false),
                 })
@@ -250,6 +254,10 @@ pub struct Dictation {
     takes: Cell<u32>,
     /// Whether the current take sends its transcript without review.
     send: Cell<bool>,
+    /// Whether a [`Self::flush`] is under way: no new take starts.
+    flushing: Cell<bool>,
+    /// What the flush under way lost, if anything.
+    miss: Cell<Option<Miss>>,
     /// Whether this agent is keeping the screen on ([`wake`]).
     awake: Cell<bool>,
     /// Whether the notes stored by earlier visits have been loaded.
@@ -275,7 +283,11 @@ impl Dictation {
             let notes = self.notes.borrow();
             (
                 keeps_awake(&take, &notes),
-                take.mic(),
+                if self.flushing.get() {
+                    Mic::Busy
+                } else {
+                    take.mic()
+                },
                 rows(&take, &notes, self.send.get()),
             )
         };
@@ -371,7 +383,13 @@ impl Dictation {
             (Act::Stop, _) => self.stop(),
             (Act::Dismiss, _) => self.dismiss(),
             (Act::Retry, RowKey::Note(key)) => self.retry(key),
-            (Act::Cancel | Act::Discard, RowKey::Note(key)) => self.finish(key),
+            (Act::Cancel, RowKey::Take) => self.cancel(),
+            (Act::Cancel | Act::Discard, RowKey::Note(key)) => {
+                if self.note(key).is_some_and(|note| note.awaited) {
+                    self.miss.set(Some(Miss::Discarded));
+                }
+                self.finish(key);
+            }
             (Act::Use, RowKey::Note(key)) => {
                 let text = self
                     .panel
@@ -392,7 +410,7 @@ impl Dictation {
                 self.finish(key);
                 self.start();
             }
-            (Act::Retry | Act::Cancel | Act::Discard | Act::Use | Act::Rerecord, RowKey::Take) => {}
+            (Act::Retry | Act::Discard | Act::Use | Act::Rerecord, RowKey::Take) => {}
         }
     }
 
@@ -430,7 +448,7 @@ impl Dictation {
     /// Notes on their way don't stop it. Call it from a user gesture: the
     /// meter's audio can only start inside one.
     pub fn start(self: &Rc<Self>) {
-        if !self.take_is(Take::can_start) || self.phone.is_recording() {
+        if !self.take_is(Take::can_start) || self.phone.is_recording() || self.flushing.get() {
             return;
         }
         self.phone.capture().prime();
@@ -470,6 +488,54 @@ impl Dictation {
         if self.phone.stop() == Halt::Cancelled {
             self.set_take(Take::Idle);
         }
+    }
+
+    /// Discards the take being recorded (or opened): nothing is stored,
+    /// uploaded or sent. One already stopped is a note, with its own Cancel.
+    pub fn cancel(&self) {
+        if !self.take_is(Take::is_live) {
+            return;
+        }
+        self.release_mic();
+        self.phone.cancel();
+        self.set_take(Take::Idle);
+    }
+
+    /// Stops the take, if one is recording, and waits until everything said
+    /// on this visit was taken by the page, without review: the text it was
+    /// dictated for is about to be used. Notes from earlier visits, failed
+    /// ones and transcripts already up for review stay on the strip.
+    ///
+    /// # Errors
+    ///
+    /// Something said was not taken; what is still on its way is then
+    /// handled as if this was never called.
+    pub async fn flush(&self) -> Result<(), Miss> {
+        if self.flushing.replace(true) {
+            return Err(Miss::Stuck);
+        }
+        self.miss.set(None);
+        // An old failure's card must not look like this take's.
+        self.dismiss();
+        for note in self.notes.borrow_mut().iter_mut() {
+            note.awaited = note.joins_flush();
+        }
+        self.stop();
+        self.redraw();
+        let outcome = loop {
+            match flush(&self.take.borrow(), &self.notes.borrow(), self.miss.get()) {
+                Flush::Pending => {}
+                Flush::Done => break Ok(()),
+                Flush::Short(miss) => break Err(miss),
+            }
+            sleep(FLUSH_CHECK_MS).await;
+        };
+        for note in self.notes.borrow_mut().iter_mut() {
+            note.awaited = false;
+        }
+        self.flushing.set(false);
+        self.redraw();
+        outcome
     }
 
     /// The screen is going away: a recording stops (and is kept).
@@ -558,6 +624,8 @@ impl Dictation {
                         duration_ms,
                         send,
                         stopped,
+                        left_over: false,
+                        awaited: self.flushing.get(),
                         state: NoteState::Queued,
                     },
                     true,
@@ -632,6 +700,8 @@ impl Dictation {
                         duration_ms: meta.duration_ms,
                         send: false,
                         stopped: None,
+                        left_over: true,
+                        awaited: false,
                         state,
                     },
                     false,
@@ -756,7 +826,8 @@ impl Dictation {
 
     /// Note `key`'s transcript is in: sent (the note is then forgotten),
     /// or shown for review. It is sent only if its take sends and no older
-    /// note waits for review ahead of it, so prompts keep their order. One
+    /// note waits for review ahead of it, so prompts keep their order, or
+    /// if a [flush](Self::flush) awaits it. One
     /// no screen took (the user left meanwhile) waits as a card for their
     /// return.
     fn arrive(self: &Rc<Self>, key: u32, text: String) {
@@ -764,10 +835,13 @@ impl Dictation {
             return;
         };
         let first = self.notes.borrow().first().map(|n| n.key) == Some(key);
-        match Arrival::of(text, note.send && first, note.stopped) {
+        let send = note.awaited || (note.send && first);
+        match Arrival::of(text, send, note.stopped) {
             Arrival::Review(state) => self.set_state(key, state),
             Arrival::Empty => {
-                if let Some(host) = host() {
+                if note.awaited {
+                    self.miss.set(Some(Miss::NothingHeard));
+                } else if let Some(host) = host() {
                     host.toast(NOTHING_HEARD);
                 }
                 self.finish(key);
